@@ -1,0 +1,527 @@
+import { computeModelDimensions } from '../shared/depth_preprocess';
+import {
+  computeQuickFrameSignature,
+  isFrameVisuallyBlank,
+  resolveBestImageUrl,
+  type MediaKind,
+} from '../shared/media_patterns';
+import { IMAGE_DEPTH_MAX_DIM, type NormalizedRect } from '../shared/types';
+import type { DetectedMedia } from './media_detector';
+
+export type FrameSourceInput =
+  | DetectedMedia
+  | { kind: 'page'; initialSnapshotDataUrl: string };
+
+export interface CapturedFrame {
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
+export interface DepthCaptureResult {
+  frame: CapturedFrame | null;
+  tainted: boolean;
+  blank?: boolean;
+  unchanged?: boolean;
+}
+
+/**
+ * Unifies frame extraction and WebGL texture sourcing across `<video>`, `<img>`,
+ * `<canvas>`, `<svg><image>`, CSS `background-image`, and full-page snapshots.
+ */
+export class FrameSource {
+  public readonly kind: MediaKind | 'page';
+  public readonly element: Element | null;
+  private readonly sourceUrl: string | undefined;
+
+  private readonly captureCanvas: HTMLCanvasElement;
+  private readonly captureCtx: CanvasRenderingContext2D;
+  private fallbackImage: HTMLImageElement | null = null;
+  private fallbackCapturedOnce = false;
+  private lastCanvasSignature: number | null = null;
+  private consecutiveBlankFrames = 0;
+  private imageLoadPromise: Promise<HTMLImageElement | null> | null = null;
+  private disposed = false;
+
+  constructor(target: FrameSourceInput) {
+    this.captureCanvas = document.createElement('canvas');
+    const ctx = this.captureCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('Failed to create capture canvas 2D context');
+    }
+    this.captureCtx = ctx;
+
+    if (target.kind === 'page') {
+      this.kind = 'page';
+      this.element = null;
+      this.sourceUrl = undefined;
+      const img = new Image();
+      img.src = target.initialSnapshotDataUrl;
+      this.fallbackImage = img;
+    } else {
+      this.kind = target.kind;
+      this.element = target.element;
+      this.sourceUrl = target.sourceUrl;
+
+      if (target.kind === 'video') {
+        const video = target.element as HTMLVideoElement;
+        const posterUrl = video.poster || target.sourceUrl;
+        if (video.readyState < 2 && posterUrl) {
+          void this.ensureLoadedFallbackImage(posterUrl);
+        }
+      } else if (target.kind === 'svg-image' || target.kind === 'css-bg') {
+        if (target.sourceUrl) {
+          void this.ensureLoadedFallbackImage(target.sourceUrl);
+        }
+      }
+    }
+  }
+
+  public get isVideo(): boolean {
+    return this.kind === 'video';
+  }
+
+  public get isCanvas(): boolean {
+    return this.kind === 'canvas';
+  }
+
+  public get isLive(): boolean {
+    return this.kind === 'video' || this.kind === 'canvas';
+  }
+
+  public get isPage(): boolean {
+    return this.kind === 'page';
+  }
+
+  public getTitle(): string {
+    if (this.element instanceof HTMLImageElement && this.element.alt) {
+      return this.element.alt;
+    }
+    const aria = this.element?.getAttribute('aria-label');
+    if (aria) {
+      return aria;
+    }
+    return document.title || 'Web Page';
+  }
+
+  public async setSnapshotDataUrl(dataUrl: string): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    const img = await loadDataUrlImage(dataUrl);
+    if (!this.disposed) {
+      this.fallbackImage = img;
+      this.fallbackCapturedOnce = false;
+      this.lastCanvasSignature = null;
+    }
+  }
+
+  /**
+   * Crops a full-tab visible screenshot to a normalized sub-rectangle and stores it
+   * as the local texture/depth fallback source.
+   */
+  public async setCroppedSnapshotDataUrl(
+    fullTabDataUrl: string,
+    crop: NormalizedRect,
+  ): Promise<boolean> {
+    if (this.disposed) {
+      return false;
+    }
+    try {
+      const fullImg = await loadDataUrlImage(fullTabDataUrl);
+      if (this.disposed || fullImg.naturalWidth === 0 || fullImg.naturalHeight === 0) {
+        return false;
+      }
+      const sx = Math.max(0, Math.floor(crop.x * fullImg.naturalWidth));
+      const sy = Math.max(0, Math.floor(crop.y * fullImg.naturalHeight));
+      const sw = Math.max(
+        1,
+        Math.min(fullImg.naturalWidth - sx, Math.ceil(crop.width * fullImg.naturalWidth)),
+      );
+      const sh = Math.max(
+        1,
+        Math.min(fullImg.naturalHeight - sy, Math.ceil(crop.height * fullImg.naturalHeight)),
+      );
+
+      const cropCanvas = document.createElement('canvas');
+      cropCanvas.width = sw;
+      cropCanvas.height = sh;
+      const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+      if (!cropCtx) {
+        return false;
+      }
+      cropCtx.drawImage(fullImg, sx, sy, sw, sh, 0, 0, sw, sh);
+
+      const sampleW = Math.min(64, sw);
+      const sampleH = Math.min(64, sh);
+      this.captureCanvas.width = sampleW;
+      this.captureCanvas.height = sampleH;
+      this.captureCtx.clearRect(0, 0, sampleW, sampleH);
+      this.captureCtx.drawImage(cropCanvas, 0, 0, sampleW, sampleH);
+      const sampleRgba = this.captureCtx.getImageData(0, 0, sampleW, sampleH).data;
+      if (isFrameVisuallyBlank(sampleRgba)) {
+        return false;
+      }
+
+      const croppedUrl = cropCanvas.toDataURL('image/png');
+      const croppedImg = await loadDataUrlImage(croppedUrl);
+      if (this.disposed) {
+        return false;
+      }
+      this.fallbackImage = croppedImg;
+      this.fallbackCapturedOnce = false;
+      this.lastCanvasSignature = null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public getColorTextureSource(): {
+    source: TexImageSource;
+    width: number;
+    height: number;
+  } | null {
+    if (this.kind === 'video' && this.element instanceof HTMLVideoElement) {
+      if (this.element.readyState >= 2 && this.element.videoWidth > 0) {
+        return {
+          source: this.element,
+          width: this.element.videoWidth,
+          height: this.element.videoHeight,
+        };
+      }
+      if (this.fallbackImage?.complete && this.fallbackImage.naturalWidth > 0) {
+        return {
+          source: this.fallbackImage,
+          width: this.fallbackImage.naturalWidth,
+          height: this.fallbackImage.naturalHeight,
+        };
+      }
+      return null;
+    }
+
+    if (this.kind === 'canvas' && this.element instanceof HTMLCanvasElement) {
+      if (this.fallbackImage?.complete && this.fallbackImage.naturalWidth > 0) {
+        return {
+          source: this.fallbackImage,
+          width: this.fallbackImage.naturalWidth,
+          height: this.fallbackImage.naturalHeight,
+        };
+      }
+      if (this.element.width === 0 || this.element.height === 0) {
+        return null;
+      }
+      return {
+        source: this.element,
+        width: this.element.width,
+        height: this.element.height,
+      };
+    }
+
+    const img =
+      this.fallbackImage ??
+      (this.element instanceof HTMLImageElement ? this.element : null);
+    if (!img || !img.complete || img.naturalWidth === 0) {
+      return null;
+    }
+    return {
+      source: img,
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+    };
+  }
+
+  public async captureForDepth(maxDim?: number): Promise<DepthCaptureResult> {
+    if (this.disposed) {
+      return { frame: null, tainted: false };
+    }
+
+    if (this.kind === 'video' && this.element instanceof HTMLVideoElement) {
+      return this.captureVideoFrame(this.element, maxDim ?? 252);
+    }
+
+    if (this.kind === 'canvas' && this.element instanceof HTMLCanvasElement) {
+      return this.captureCanvasElement(this.element, maxDim ?? 252);
+    }
+
+    if (this.kind === 'img' && this.element instanceof HTMLImageElement) {
+      return this.captureHtmlImage(this.element, maxDim ?? IMAGE_DEPTH_MAX_DIM);
+    }
+
+    // `svg-image`, `css-bg`, or `page`: backed by `fallbackImage`.
+    const loaded =
+      this.fallbackImage ??
+      (this.sourceUrl ? await this.ensureLoadedFallbackImage(this.sourceUrl) : null);
+    if (!loaded) {
+      return { frame: null, tainted: Boolean(this.sourceUrl) };
+    }
+    if (!loaded.complete) {
+      await waitForImageLoad(loaded).catch(() => {});
+    }
+    if (this.disposed || !loaded.complete || loaded.naturalWidth === 0) {
+      return { frame: null, tainted: true };
+    }
+    return this.captureDrawableImage(loaded, maxDim ?? IMAGE_DEPTH_MAX_DIM);
+  }
+
+  private async captureVideoFrame(
+    video: HTMLVideoElement,
+    maxDim: number,
+  ): Promise<DepthCaptureResult> {
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    if (video.readyState < 2 || w === 0 || h === 0) {
+      if (this.fallbackImage?.complete && this.fallbackImage.naturalWidth > 0) {
+        if (this.fallbackCapturedOnce) {
+          return { frame: null, tainted: false, unchanged: true };
+        }
+        const res = await this.captureDrawableImage(this.fallbackImage, maxDim);
+        if (res.frame) {
+          this.fallbackCapturedOnce = true;
+        }
+        return res;
+      }
+      return { frame: null, tainted: false };
+    }
+
+    const dims = computeModelDimensions(w, h, maxDim);
+    this.captureCanvas.width = dims.width;
+    this.captureCanvas.height = dims.height;
+    try {
+      this.captureCtx.clearRect(0, 0, dims.width, dims.height);
+      this.captureCtx.drawImage(video, 0, 0, dims.width, dims.height);
+      const rgba = this.captureCtx.getImageData(0, 0, dims.width, dims.height).data;
+      if (!video.paused && video.currentTime > 0 && isFrameVisuallyBlank(rgba)) {
+        this.consecutiveBlankFrames++;
+        if (this.consecutiveBlankFrames >= 2) {
+          return { frame: null, tainted: true, blank: true };
+        }
+        return { frame: null, tainted: false };
+      }
+      this.consecutiveBlankFrames = 0;
+      const dataUrl = this.captureCanvas.toDataURL('image/jpeg', 0.85);
+      return {
+        frame: { dataUrl, width: dims.width, height: dims.height },
+        tainted: false,
+      };
+    } catch {
+      return { frame: null, tainted: true };
+    }
+  }
+
+  private async captureCanvasElement(
+    canvas: HTMLCanvasElement,
+    maxDim: number,
+  ): Promise<DepthCaptureResult> {
+    if (this.fallbackImage) {
+      if (this.fallbackCapturedOnce) {
+        return { frame: null, tainted: false, unchanged: true };
+      }
+      if (!this.fallbackImage.complete) {
+        await waitForImageLoad(this.fallbackImage).catch(() => {});
+      }
+      if (!this.fallbackImage.complete || this.fallbackImage.naturalWidth === 0) {
+        return { frame: null, tainted: true };
+      }
+      const res = await this.captureDrawableImage(this.fallbackImage, maxDim);
+      if (res.frame) {
+        this.fallbackCapturedOnce = true;
+      }
+      return res;
+    }
+
+    if (canvas.width === 0 || canvas.height === 0) {
+      return { frame: null, tainted: false };
+    }
+    const dims = computeModelDimensions(canvas.width, canvas.height, maxDim);
+    this.captureCanvas.width = dims.width;
+    this.captureCanvas.height = dims.height;
+    try {
+      this.captureCtx.clearRect(0, 0, dims.width, dims.height);
+      this.captureCtx.drawImage(canvas, 0, 0, dims.width, dims.height);
+      const rgba = this.captureCtx.getImageData(0, 0, dims.width, dims.height).data;
+      if (isFrameVisuallyBlank(rgba)) {
+        return { frame: null, tainted: true, blank: true };
+      }
+      const sig = computeQuickFrameSignature(rgba);
+      if (sig === this.lastCanvasSignature) {
+        return { frame: null, tainted: false, unchanged: true };
+      }
+      this.lastCanvasSignature = sig;
+      const dataUrl = this.captureCanvas.toDataURL('image/jpeg', 0.85);
+      return {
+        frame: { dataUrl, width: dims.width, height: dims.height },
+        tainted: false,
+      };
+    } catch {
+      return { frame: null, tainted: true };
+    }
+  }
+
+  private async captureHtmlImage(
+    imgEl: HTMLImageElement,
+    maxDim: number,
+  ): Promise<DepthCaptureResult> {
+    if (this.fallbackImage) {
+      if (!this.fallbackImage.complete) {
+        await waitForImageLoad(this.fallbackImage).catch(() => {});
+      }
+      if (this.fallbackImage.complete && this.fallbackImage.naturalWidth > 0) {
+        return this.captureDrawableImage(this.fallbackImage, maxDim);
+      }
+    }
+
+    if (!imgEl.complete) {
+      await waitForImageLoad(imgEl).catch(() => {});
+    }
+
+    if (imgEl.complete && imgEl.naturalWidth > 0) {
+      const dims = computeModelDimensions(imgEl.naturalWidth, imgEl.naturalHeight, maxDim);
+      this.captureCanvas.width = dims.width;
+      this.captureCanvas.height = dims.height;
+      try {
+        this.captureCtx.clearRect(0, 0, dims.width, dims.height);
+        this.captureCtx.drawImage(imgEl, 0, 0, dims.width, dims.height);
+        const dataUrl = this.captureCanvas.toDataURL('image/jpeg', 0.9);
+        return {
+          frame: { dataUrl, width: dims.width, height: dims.height },
+          tainted: false,
+        };
+      } catch {
+        // Cross-origin tainted <img>: fall through to CORS/background proxy load below.
+      }
+    }
+
+    const bestUrl =
+      resolveBestImageUrl({
+        currentSrc: imgEl.currentSrc,
+        src: imgEl.getAttribute('src') ?? imgEl.src,
+        srcset: imgEl.getAttribute('srcset') ?? undefined,
+        dataSrc: imgEl.getAttribute('data-src') ?? undefined,
+        dataOriginal: imgEl.getAttribute('data-original') ?? undefined,
+        dataLazySrc: imgEl.getAttribute('data-lazy-src') ?? undefined,
+        dataHiResSrc: imgEl.getAttribute('data-hi-res-src') ?? undefined,
+        dataSrcset: imgEl.getAttribute('data-srcset') ?? undefined,
+        dataUrl: imgEl.getAttribute('data-url') ?? undefined,
+        baseUrl: document.baseURI,
+      }) ?? this.sourceUrl;
+
+    if (!bestUrl) {
+      return { frame: null, tainted: true };
+    }
+
+    const proxied = await this.ensureLoadedFallbackImage(bestUrl);
+    if (!proxied || this.disposed) {
+      return { frame: null, tainted: true };
+    }
+    return this.captureDrawableImage(proxied, maxDim);
+  }
+
+  private async captureDrawableImage(
+    img: HTMLImageElement,
+    maxDim: number,
+  ): Promise<DepthCaptureResult> {
+    if (!img.complete) {
+      await waitForImageLoad(img).catch(() => {});
+    }
+    if (this.disposed || !img.complete || img.naturalWidth === 0) {
+      return { frame: null, tainted: true };
+    }
+    const dims = computeModelDimensions(img.naturalWidth, img.naturalHeight, maxDim);
+    this.captureCanvas.width = dims.width;
+    this.captureCanvas.height = dims.height;
+    try {
+      this.captureCtx.clearRect(0, 0, dims.width, dims.height);
+      this.captureCtx.drawImage(img, 0, 0, dims.width, dims.height);
+      const dataUrl = this.captureCanvas.toDataURL('image/jpeg', 0.9);
+      return {
+        frame: { dataUrl, width: dims.width, height: dims.height },
+        tainted: false,
+      };
+    } catch {
+      return { frame: null, tainted: true };
+    }
+  }
+
+  private ensureLoadedFallbackImage(url: string): Promise<HTMLImageElement | null> {
+    if (this.fallbackImage?.complete && this.fallbackImage.naturalWidth > 0) {
+      return Promise.resolve(this.fallbackImage);
+    }
+    if (!this.imageLoadPromise) {
+      this.imageLoadPromise = loadImageWithProxy(url)
+        .then((img) => {
+          if (this.disposed || !img) {
+            return null;
+          }
+          this.fallbackImage = img;
+          this.fallbackCapturedOnce = false;
+          return img;
+        })
+        .catch(() => null);
+    }
+    return this.imageLoadPromise;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.fallbackImage = null;
+    this.imageLoadPromise = null;
+  }
+}
+
+async function loadImageWithProxy(url: string): Promise<HTMLImageElement | null> {
+  const lower = url.trim().toLowerCase();
+  if (lower.startsWith('data:') || lower.startsWith('blob:')) {
+    return loadDirectImage(url, false).catch(() => null);
+  }
+  try {
+    return await loadDirectImage(url, true);
+  } catch {
+    // Fall back to background service worker fetch when site CDN lacks CORS headers.
+  }
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'FETCH_IMAGE_DATA_URL',
+      url,
+    })) as { dataUrl?: string; error?: string };
+    if (!res?.dataUrl) {
+      return null;
+    }
+    return await loadDataUrlImage(res.dataUrl);
+  } catch {
+    return null;
+  }
+}
+
+function loadDirectImage(url: string, anonymousCors: boolean): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    if (anonymousCors) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Image load error'));
+    img.src = url;
+  });
+}
+
+function waitForImageLoad(img: HTMLImageElement): Promise<void> {
+  if (img.complete) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    img.addEventListener('load', () => resolve(), { once: true });
+    img.addEventListener('error', () => reject(new Error('Image load error')), {
+      once: true,
+    });
+  });
+}
+
+function loadDataUrlImage(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to decode fetched image'));
+    img.src = dataUrl;
+  });
+}

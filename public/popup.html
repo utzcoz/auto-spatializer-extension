@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Auto Spatializer Settings</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        width: 350px;
+        background: #0b1120;
+        color: #f8fafc;
+        font: 13px/1.45 system-ui, -apple-system, sans-serif;
+        padding: 14px;
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-size: 15px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .badge {
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #1e293b;
+        color: #38bdf8;
+        border: 1px solid #334155;
+        white-space: nowrap;
+      }
+      .card {
+        background: #111827;
+        border: 1px solid #1e293b;
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 10px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin: 6px 0;
+      }
+      label { color: #cbd5e1; }
+      input[type="range"] { width: 140px; accent-color: #38bdf8; }
+      select, input[type="text"] {
+        background: #0f172a;
+        color: #f8fafc;
+        border: 1px solid #334155;
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 12px;
+      }
+      input[type="text"] { width: 100%; margin-top: 4px; }
+      button {
+        padding: 6px 10px;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #f8fafc;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary {
+        background: #2563eb;
+        border-color: #60a5fa;
+      }
+      .hint {
+        color: #94a3b8;
+        font-size: 11px;
+        margin-top: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>
+      <span>Auto Spatializer 3D</span>
+      <span class="badge" id="model-badge">Checking cache...</span>
+    </h1>
+
+    <div class="card">
+      <div class="row">
+        <label for="enabled"><strong>Enable on-page 3D controls</strong></label>
+        <input type="checkbox" id="enabled" />
+      </div>
+      <div class="row">
+        <label for="auto-spatialize-page">Auto-spatialize entire page on load</label>
+        <input type="checkbox" id="auto-spatialize-page" />
+      </div>
+      <div class="hint">
+        Shows the default bottom-right page toggle + per-media "3D WebXR" buttons without altering page streams.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <label for="preview-mode">Preview Mode</label>
+        <select id="preview-mode">
+          <option value="parallax">3D Parallax</option>
+          <option value="sbs">Side-by-Side</option>
+          <option value="anaglyph">Anaglyph</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="video-res">Video Depth Quality</label>
+        <select id="video-res">
+          <option value="fast">Fast (196px)</option>
+          <option value="balanced">Balanced (252px)</option>
+          <option value="quality">Quality (336px)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="depth">Depth Relief</label>
+        <input type="range" id="depth" min="0.05" max="0.55" step="0.01" />
+      </div>
+      <div class="row">
+        <label for="curve">Screen Curvature</label>
+        <input type="range" id="curve" min="0.00" max="0.45" step="0.01" />
+      </div>
+      <div class="row">
+        <label for="conv">Convergence Plane</label>
+        <input type="range" id="conv" min="0.20" max="0.85" step="0.01" />
+      </div>
+      <div class="row">
+        <label for="distance">VR Screen Distance</label>
+        <input type="range" id="distance" min="1.8" max="4.5" step="0.1" />
+      </div>
+      <div class="row">
+        <label for="comfort"><strong>VR Comfort Mode</strong></label>
+        <input type="checkbox" id="comfort" />
+      </div>
+      <div class="hint">
+        Keeps screen eye-level &amp; curved behind the stereo window with soft portal edges and smoothed video depth.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <strong>Depth Model Cache (~26 MB)</strong>
+        <div style="display:flex; gap:6px;">
+          <button type="button" class="primary" id="preload-model">Download</button>
+          <button type="button" id="clear-cache">Clear</button>
+        </div>
+      </div>
+      <div class="hint">
+        Downloaded on first use and cached locally in browser storage.
+      </div>
+      <label for="model-base-url" style="display:block; margin-top:6px;">Custom Model Mirror URL (optional)</label>
+      <input type="text" id="model-base-url" placeholder="Default: Hugging Face ONNX" />
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <label for="gemma-tune"><strong>Gemma / Chrome AI Auto-Tune</strong></label>
+        <input type="checkbox" id="gemma-tune" />
+      </div>
+      <label for="ollama-endpoint">Optional local Ollama URL (e.g. http://localhost:11434)</label>
+      <input type="text" id="ollama-endpoint" placeholder="Leave blank for Chrome AI / heuristic" />
+      <label for="ollama-model" style="display:block; margin-top:6px;">Local Gemma model tag</label>
+      <input type="text" id="ollama-model" placeholder="gemma3:4b" />
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
