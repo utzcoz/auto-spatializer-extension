@@ -88,33 +88,32 @@ This bundles the extension cleanly into `dist/` with ONNX Runtime WebGPU/WASM as
 ## How It Works
 
 ```mermaid
-flowchart LR
-  subgraph HostPage["Host Page (Top Frame and Iframes)"]
-    Media["Media Elements (video, img, canvas, svg, css-bg)"]
-    Detector["MediaDetector + DomVisibility"]
-    Stage["SpatialOverlay + FrameSource"]
-    RenderPage["SpatialRenderer (WebGL2 + WebXR)"]
+flowchart TB
+  subgraph HostPage["Host Page (Top Frame & Iframes)"]
+    Media["Media Elements\n(video, img, canvas, svg, css-bg)"]
+    Detector["MediaDetector\n& DomVisibility"]
+    Stage["SpatialOverlay\n& FrameSource"]
+    RenderPage["SpatialRenderer\n(WebGL2 + WebXR)"]
     Media --> Detector
     Detector --> Stage
     Stage --> RenderPage
   end
 
   subgraph Extension["Extension Contexts (Split Incognito Safe)"]
-    SW["service_worker.ts"]
-    Off["Offscreen ORT (WebGPU / WASM)"]
-    Cache["CacheStorage + LRU Cache"]
-    Viewer["viewer.html (tabCapture Fallback)"]
-    RenderViewer["SpatialRenderer (WebGL2 + WebXR)"]
-    Popup["popup.html Settings"]
-    SW <--> Off
-    Off <--> Cache
+    SW["service_worker.ts\nIPC & Fallbacks"]
+    Popup["popup.html\nSettings"]
+    Offscreen["Offscreen ORT\n(WebGPU / WASM)"]
+    Cache["CacheStorage\n& LRU Cache"]
+    Viewer["viewer.html\n(tabCapture Fallback)"]
+    RenderViewer["SpatialRenderer\n(WebGL2 + WebXR)"]
+    SW <--> Popup
+    SW <--> Offscreen
+    Offscreen <--> Cache
     SW <--> Viewer
     Viewer --> RenderViewer
-    Popup --> SW
   end
 
-  Stage <-->|chrome.runtime| SW
-  Stage -.->|CORS Static Crop Fallback| SW
+  SW <-->|"chrome.runtime"| Stage
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for sequence diagrams, two-layer disocclusion shader details, clinical stereo math, module responsibilities, and security boundaries.
@@ -127,7 +126,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for sequence diagrams, two-layer disocclu
 | --- | --- | --- | --- |
 | **Linux / SteamOS (Steam Frame)** | Supported | OpenXR (`immersive-vr`) | Tested with Chromium + SteamVR / Monado / WiVRn OpenXR (including Adreno/Turnip Mesa Vulkan) and headless E2E suites. |
 | **Windows** | Supported | OpenXR (`immersive-vr`) | Standard Windows OpenXR runtimes + `192x108` mesh and full native WebXR scale up to `4.0x` (GPU-limit guarded). |
-| **Android / Android XR** | Supported | OpenXR (`immersive-vr`) / ARCore fallback (`immersive-ar`) | Automatically adapts to `128x72` mobile mesh and native WebXR scale up to `2.0x`. Note: stock `com.android.chrome` does not expose unpacked MV3 extension APIs, and the Android XR Preview emulator's bundled Chrome 138 APK lacks a compiled OpenXR WebXR backend, so live OpenXR `immersive-vr` on Android requires an OpenXR-enabled Android Chromium build. |
+| **Android** | Supported | WebXR (`immersive-vr` / `immersive-ar`) | Automatically adapts to `128x72` mobile mesh, native WebXR scale up to `2.0x`, and touch-friendly controls on Chromium browsers supporting MV3 extensions. |
 
 ---
 
@@ -153,7 +152,6 @@ Auto Spatializer includes opt-in cross-process Perfetto instrumentation (`blink.
 | **Local ONNX Model Check** | `npm run download-model && npm run verify-model` | Downloads a local Depth Anything ONNX model into `models/` and validates real ONNX tensor output. |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | Runs [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (Suites 1–4: all media patterns, pixel SBS disparity, parallax orbit, anaglyph separation, stereo-window edge feathering, portal vignette, direct WebXR entry/exit & `RECENTER`/`EXIT` laser panels, mobile `390x844` layout) and [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (Suites A–G: nav/forms, modal/tabs/accordions, popup live toggle, audio isolation, split Incognito, and cross-page video Next/Prev auto-resume). |
 | **Perfetto Cross-Process Trace E2E** | `node tests/e2e/perfetto_trace_e2e.mjs` | Asserts real `blink.user_timing` `AS:*` spans across Renderer (`AS:dom.*`, `AS:gl.*`, `AS:depth.*`), Service Worker (`AS:sw.*`), and Offscreen ORT (`AS:ort.*`) via CDP. |
-| **Android XR AVD E2E** | `node tests/e2e/android_xr_e2e.mjs` | Checks local Android SDK (aborts cleanly if missing), configures `AutoSpatializer_XR_Headset` AVD, verifies OS OpenXR features, Android `platform_compat`, Vulkan WebGL2 `xrCompatible`, Depth Anything inference, and SBS stereo disparity (supports `--keep-emulator` / `KEEP_EMULATOR=1` and `ANDROID_XR_BROWSER_PKG`; keeps Cardboard/ARCore disabled). |
 | **CPU & Chrome Benchmarks** | `node tests/bench/spatializer_bench.mjs` | Measures CPU hot-path micro-benchmarks (NCHW LUTs, normalize/EMA, Base64) plus real Chrome MV3/WebGL2/ORT media latencies (`--out <json>`). |
 
 ---
@@ -172,7 +170,7 @@ Auto Spatializer includes opt-in cross-process Perfetto instrumentation (`blink.
 ```text
 auto-spatializer-extension/
 ├── public/                 # MV3 manifest (split incognito), packaged venice_sunrise_ibl.jpg, popup.html, offscreen.html, viewer.html, icons
-├── scripts/                # Isolated .npm-env build, IBL generator, asset bundling, model downloader, icon generator
+├── scripts/                # Isolated .npm-env build, CRX3 packer, IBL generator, model downloader, icon generator
 ├── src/
 │   ├── background/         # Service worker: offscreen lifecycle, CORS proxy, static crop / tabCapture fallback, video resume, audio sync
 │   ├── content/            # MediaDetector, DomVisibility, FrameSource, VideoController, SpatialAudio, SpatialOverlay, AudioFocus
@@ -182,7 +180,7 @@ auto-spatializer-extension/
 │   └── viewer/             # Protected-stream chrome.tabCapture extension viewer
 ├── tests/
 │   ├── bench/              # CPU micro-benchmark + Chrome MV3 E2E benchmark suite
-│   ├── e2e/                # Desktop MV3 E2E, UI/Incognito/Next-Prev E2E, Objective Pixel Eval, Perfetto trace E2E, Android XR AVD E2E
+│   ├── e2e/                # Desktop MV3 E2E, UI/Incognito/Next-Prev E2E, Objective Pixel Eval, Perfetto trace E2E
 │   └── *.test.ts           # 15 Vitest unit test suites (65 tests)
 ├── ARCHITECTURE.md         # Context/sequence diagrams & subsystem deep-dive
 ├── LICENSE                 # MIT License

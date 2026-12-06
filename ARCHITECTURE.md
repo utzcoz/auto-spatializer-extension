@@ -33,33 +33,37 @@ real-time 3D WebXR views locally across Linux/SteamOS, Windows, and Android.
   and optional Gemma/heuristic scene tuning.
 
 ```mermaid
-flowchart LR
-  subgraph Page["Host Page (Top Frame + Iframes)"]
+flowchart TB
+  subgraph Page["Host Page (Top Frame & Iframes)"]
     Media["Media Elements"]
-    Detector["MediaDetector + DomVisibility"]
-    Overlay["SpatialOverlay + FrameSource"]
-    Controllers["VideoController + SpatialAudio + AudioFocus"]
-    RenderA["SpatialRenderer (WebGL2 + WebXR)"]
-    Media --> Detector --> Overlay --> RenderA
-    Overlay --- Controllers
+    Detector["MediaDetector\n& DomVisibility"]
+    Overlay["SpatialOverlay\n& FrameSource"]
+    Controllers["VideoController,\nSpatialAudio & AudioFocus"]
+    RenderA["SpatialRenderer\n(WebGL2 + WebXR)"]
+    Media --> Detector
+    Detector --> Overlay
+    Overlay --> RenderA
+    Overlay <--> Controllers
   end
 
   subgraph Ext["Extension Contexts"]
     SW["service_worker.ts"]
-    Off["offscreen.html (Depth V3/V2 + AI SR)"]
-    Cache["CacheStorage (ONNX Weights)"]
+    Popup["popup.html\nSettings"]
+    Offscreen["offscreen.html\n(Depth V3/V2 + AI SR)"]
+    Cache["CacheStorage\n(ONNX Weights)"]
     Tuner["scene_tuner.ts"]
-    Viewer["viewer.html (tabCapture Fallback)"]
-    Popup["popup.html (Settings)"]
-    RenderB["SpatialRenderer (WebGL2 + WebXR)"]
+    Viewer["viewer.html\n(tabCapture Fallback)"]
+    RenderB["SpatialRenderer\n(WebGL2 + WebXR)"]
 
-    SW <--> Off <--> Cache
-    Off --> Tuner
-    SW <--> Viewer --> RenderB
-    Popup <--> SW
+    SW <--> Popup
+    SW <--> Offscreen
+    Offscreen <--> Cache
+    Offscreen --> Tuner
+    SW <--> Viewer
+    Viewer --> RenderB
   end
 
-  Overlay <-->|"chrome.runtime"| SW
+  SW <-->|"chrome.runtime"| Overlay
 ```
 
 ---
@@ -71,16 +75,18 @@ sequenceDiagram
   autonumber
   participant Page as Content Script
   participant SW as Service Worker
-  participant Off as Offscreen ORT
+  participant Offscreen as Offscreen ORT
 
-  Page->>SW: SPATIAL_AUDIO_FOCUS active
-  SW-->>Page: SYNC_FRAME_AUDIO_FOCUS mutes sibling frames and prior tabs
+  Page->>SW: SPATIAL_AUDIO_FOCUS (active)
+  SW-->>Page: SYNC_FRAME_AUDIO_FOCUS (mute sibling frames & tabs)
 
-  Page->>Page: Mount WebGL2 xrCompatible canvas and enter WebXR synchronously on click
-  Note over Page: Heavy WebGPU ONNX depth deferred 320ms until OpenXR swapchain succeeds
+  Page->>Page: Mount WebGL2 canvas & enter WebXR
+  Note right of Page: Defer WebGPU ONNX 320ms until XR swapchain is ready
 
-  Page->>Page: Capture downscaled frame via FrameSource
-  alt Direct readback blocked on static image or canvas
+  Page->>Page: Capture frame via FrameSource
+  alt Direct capture succeeds
+    Note right of Page: Use direct canvas or video frame
+  else Static image or canvas CORS-tainted
     Page->>SW: CAPTURE_VISIBLE_TAB
     SW-->>Page: Tab JPEG cropped to element rect
   else Protected live video or Permissions-Policy blocked XR
@@ -89,19 +95,22 @@ sequenceDiagram
   end
 
   Page->>SW: ESTIMATE_DEPTH (frame + maxDim)
-  SW->>Off: Forward with modelBaseUrl and depthModel
-  Off-->>Page: Stabilized 8-bit disparity depth map (WebGPU or WASM)
+  SW->>Offscreen: Forward with modelBaseUrl & depthModel
+  Offscreen-->>SW: Stabilized 8-bit disparity map (WebGPU or WASM)
+  SW-->>Page: Depth map response
 
   opt Super-Resolution AI mode (static media or paused video)
     Page->>SW: SUPER_RESOLVE_FRAME (frame)
-    SW->>Off: Forward with srModelBaseUrl and srModel
-    Off-->>Page: Swin2SR / APISR upscaled frame
+    SW->>Offscreen: Forward with srModelBaseUrl & srModel
+    Offscreen-->>SW: Swin2SR / APISR upscaled frame
+    SW-->>Page: Upscaled frame response
   end
 
   opt First frame with gemmaAutoTune enabled
     Page->>SW: TUNE_SCENE
-    SW->>Off: Chrome Built-in AI, Ollama Gemma, or histogram heuristic
-    Off-->>Page: Bounded tuning preserving preset relief and VAC comfort
+    SW->>Offscreen: Built-in AI, Ollama Gemma, or histogram heuristic
+    Offscreen-->>SW: Bounded tuning preserving preset relief & VAC comfort
+    SW-->>Page: Scene tuning response
   end
 
   opt Cross-page video Prev, Next, or autoplay redirect
@@ -281,5 +290,4 @@ sequenceDiagram
 | **Full Chrome MV3 E2E** | `npm run test:e2e` | `spatial_e2e.mjs` (Suites 1–4: media patterns, pixel SBS/orbit/anaglyph, comfort bounds, direct WebXR VR/AR entry & exit, mobile `390x844`) + `common_ui_e2e.mjs` (Suites A–G: nav/forms/modals/tabs, popup toggle, split Incognito, audio isolation, cross-page Next/Prev auto-resume). |
 | **Model Check** | `npm run verify-model` | Validates local `models/model_q4.onnx` tensor output. |
 | **Perfetto Trace E2E** | `node tests/e2e/perfetto_trace_e2e.mjs` | Verifies cross-process `AS:*` `blink.user_timing` spans across Renderer, Service Worker, and Offscreen ORT (`--out` writes `.pftrace`). |
-| **Android XR AVD E2E** | `node tests/e2e/android_xr_e2e.mjs` | Automates `AutoSpatializer_XR_Headset` AVD checks (OpenXR features, Vulkan WebGL2 `xrCompatible`, Depth inference, SBS disparity, live OpenXR `immersive-vr`). |
 | **Benchmarks** | `node tests/bench/spatializer_bench.mjs` | CPU hot-path micro-benchmarks + real Chrome MV3/WebGL2/ORT media latency suite (`--out <json>`). |
