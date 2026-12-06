@@ -1,0 +1,4174 @@
+import { computeXrAudioPose, type XrAudioPose } from '../content/spatial_audio';
+import { generateFallbackIblRgba, loadPackagedIblImage, writeSkyRayMatrixInto } from './ibl_env';
+import { traceEnd, traceStart } from './perf_trace';
+import {
+  computeOptimalMeshGrid,
+  computeSafeXrScaleFactor,
+  getPlatformRuntimeInfo,
+  selectPreferredXrMode,
+  type XrSessionMode,
+} from './platform_compat';
+import type {
+  DepthPreset,
+  NormalizedRect,
+  PreviewMode,
+  SuperResolutionMode,
+  VrEnvironmentMode,
+} from './types';
+import {
+  applyVrComfortBounds,
+  buildAnchorModelMatrixInto,
+  buildXrControlPanels,
+  computeAnchorFromViewerTransform,
+  computeComfortableScreenSize,
+  computeXrEffectiveDepthScale,
+  extractXrBinocularFovTangents,
+  type FovTangentBounds,
+  forwardDirectionFromQuat,
+  getDepthPresetConfig,
+  intersectRayWithAnchoredPanel,
+  nextDepthPreset,
+  nextSuperResolutionMode,
+  nextVrEnvironmentMode,
+  type VrAnchor,
+  worldToAnchorLocal,
+  type XrControlId,
+  type XrControlPanel,
+} from './vr_comfort';
+
+export const XR_HUD_AUTO_HIDE_MS = 3000;
+
+const DESKTOP_SCREEN_Z = -2.35;
+const DESKTOP_IPD_HALF = 0.031;
+
+interface OrbitCameraBasis {
+  cx: number;
+  cy: number;
+  cz: number;
+  xx: number;
+  xy: number;
+  xz: number;
+  yx: number;
+  yy: number;
+  yz: number;
+  zx: number;
+  zy: number;
+  zz: number;
+}
+
+/**
+ * Keeps horizontal FOV wide enough to frame the full 16:9 spatial screen on
+ * narrow desktop SBS viewports and portrait Android screens without clipping.
+ */
+function responsiveDesktopFovY(aspect: number): number {
+  const baseFovY = Math.PI / 3.4;
+  if (aspect >= 1.18) {
+    return baseFovY;
+  }
+  const halfTan = Math.tan(baseFovY / 2) * (1.18 / Math.max(0.32, aspect));
+  return Math.min(Math.PI * 0.62, 2 * Math.atan(halfTan));
+}
+
+function computeOrbitCameraBasisInto(
+  out: OrbitCameraBasis,
+  eyeX: number,
+  eyeY: number,
+  yaw: number,
+  pitch: number,
+): OrbitCameraBasis {
+  const tz = DESKTOP_SCREEN_Z;
+  const radius = Math.abs(DESKTOP_SCREEN_Z);
+  const cx = radius * Math.sin(yaw) + eyeX;
+  const cy = radius * Math.sin(pitch) + eyeY;
+  const cz = tz + radius * Math.cos(yaw) * Math.cos(pitch);
+
+  let zx = cx;
+  let zy = cy;
+  let zz = cz - tz;
+  const zLen = Math.hypot(zx, zy, zz) || 1;
+  zx /= zLen;
+  zy /= zLen;
+  zz /= zLen;
+
+  let xx = zz;
+  const xy = 0;
+  let xz = -zx;
+  const xLen = Math.hypot(xx, xy, xz) || 1;
+  xx /= xLen;
+  xz /= xLen;
+
+  out.cx = cx;
+  out.cy = cy;
+  out.cz = cz;
+  out.xx = xx;
+  out.xy = xy;
+  out.xz = xz;
+  out.yx = zy * xz - zz * xy;
+  out.yy = zz * xx - zx * xz;
+  out.yz = zx * xy - zy * xx;
+  out.zx = zx;
+  out.zy = zy;
+  out.zz = zz;
+  return out;
+}
+
+const BACKDROP_RGB = [0.16, 0.15, 0.22] as const;
+
+type ButtonIconKind =
+  | 'prev'
+  | 'back'
+  | 'play'
+  | 'pause'
+  | 'fwd'
+  | 'next'
+  | 'sr'
+  | 'layers'
+  | 'minus'
+  | 'plus'
+  | 'focus'
+  | 'recenter'
+  | 'exit';
+
+function formatHudTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return '0:00';
+  }
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const sStr = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sStr}` : `${m}:${sStr}`;
+}
+
+export interface XrVideoHudState {
+  hasVideo: boolean;
+  paused: boolean;
+  currentTime: number;
+  duration: number;
+  canSeek: boolean;
+}
+
+export type XrVideoAction =
+  | { type: 'play-pause' }
+  | { type: 'prev' }
+  | { type: 'next' }
+  | { type: 'seek-delta'; deltaSeconds: number }
+  | { type: 'seek-fraction'; fraction: number };
+
+export interface XrDepthChangePatch {
+  depthPreset?: DepthPreset;
+  depthScale?: number;
+  convergence?: number;
+  curvature?: number;
+  comfortMode?: boolean;
+}
+
+/**
+ * Exact TypeScript mirror of `SCREEN_FRAG`'s AMD FSR 1.0 RCAS negative-lobe computation.
+ * Uses `min(4*minL - 4, -1e-4)` so bright highlights (`minL == 1.0`) never divide by 0
+ * or emit `NaN` sparkles on Vulkan/SPIR-V/ANGLE GPUs.
+ */
+export function computeRcasLobe(
+  lC: number,
+  lN: number,
+  lS: number,
+  lW: number,
+  lE: number,
+  srSharpen: number,
+  depthGrad = 0,
+): number {
+  const minL = Math.min(lC, lN, lS, lW, lE);
+  const maxL = Math.max(lC, lN, lS, lW, lE);
+  const hitMin = minL / Math.max(4.0 * maxL, 1e-4);
+  const hitMax = (1.0 - maxL) / Math.min(4.0 * minL - 4.0, -1e-4);
+  const lobeBase = Math.max(-0.22, Math.min(0.0, Math.max(-hitMin, hitMax)));
+  const tEdge = Math.max(0, Math.min(1, (depthGrad - 0.4) / (0.12 - 0.4)));
+  const edgeAtten = 0.45 + 0.55 * (tEdge * tEdge * (3 - 2 * tEdge));
+  const strength = Math.max(0, Math.min(1, srSharpen * 1.45));
+  return lobeBase * strength * edgeAtten;
+}
+
+/**
+ * Computes the exact C0-continuous starting depth buffer for `prevDepthTex` when a new
+ * depth map arrives while a previous GPU cross-fade (`0 < currentLerp < 1`) is still active,
+ * preventing discontinuous backward/forward depth snaps between rapid inference updates.
+ */
+export function computeContinuousTransitionStart(
+  prevBytes: Uint8Array | null,
+  targetBytes: Uint8Array,
+  currentLerp: number,
+  out?: Uint8Array,
+): Uint8Array {
+  const len = targetBytes.length;
+  const dst = out && out.length === len ? out : new Uint8Array(len);
+  if (!prevBytes || prevBytes.length !== len || currentLerp >= 0.999) {
+    dst.set(targetBytes);
+    return dst;
+  }
+  const t = Math.max(0, Math.min(1, currentLerp));
+  const inv = 1 - t;
+  for (let i = 0; i < len; i++) {
+    dst[i] = Math.round(prevBytes[i] * inv + targetBytes[i] * t);
+  }
+  return dst;
+}
+
+/**
+ * Exact TypeScript mirror of `SCREEN_FRAG`'s Layer-1 stretched rubber-wall rejection
+ * alpha. Returns `1.0` on smooth faces/surfaces so curved 3D volume stays 100% solid,
+ * and drops smoothly to `0.0` on triangles stretching across steep foreground-to-background
+ * depth cliffs so Layer 0's seamless inpainted background appears behind floating subjects.
+ */
+export function computeTwoLayerStretchAlpha(
+  vertexDepth: number,
+  pixelGuidedDepth: number,
+  depthFwidth: number,
+  depthCliff: number,
+): number {
+  const ss = (e0: number, e1: number, x: number): number => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+  const depthJump = Math.abs(vertexDepth - pixelGuidedDepth);
+  const jumpReject = ss(0.052, 0.115, depthJump);
+  const cliffSlopeReject = ss(0.032, 0.088, depthFwidth) * ss(0.09, 0.2, depthCliff);
+  return 1.0 - Math.max(jumpReject, cliffSlopeReject);
+}
+
+// Offscreen GPU buffer dimensions for RGB-guided Joint Bilateral Upsampling (Pass A)
+// and 2-step ping-pong background disocclusion inpainting (Pass B1/B2).
+// 512x288 (147k texels) costs < 0.35ms total once per frame on Adreno 750 and is shared
+// across both stereo eyes while giving crisp ~2px-accurate silhouette alignment on 1080p.
+const GUIDED_FBO_W = 512;
+const GUIDED_FBO_H = 288;
+const ENV_AMB_W = 16;
+const ENV_AMB_H = 8;
+
+const FULLSCREEN_UV_VERT = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aPos;
+out vec2 vUv;
+
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+`;
+
+// Pass A: RGB-Guided Joint Bilateral Upsampling (JBU) + Background Envelope Extraction.
+// Uses full-resolution video RGB edges (uColorTex) to snap low-resolution ViT depth edges
+// onto exact hair, cheek, ear, and shoulder contours, eliminating background halo bleeding:
+// - .r = guidedDepth (13-tap spatial + RGB color-edge + depth-range guided depth)
+// - .g = depthCliff (local maximum depth discontinuity across silhouette edges)
+// - .b = bgDepth (smooth background surface depth behind foreground overhangs)
+// - .a = fgMask (smoothstep foreground overhang mask marking disocclusion zones)
+const JBU_GUIDED_DEPTH_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform sampler2D uColorTex;
+uniform sampler2D uDepthTex;
+uniform sampler2D uPrevDepthTex;
+uniform float uDepthLerp;
+uniform vec2 uDepthTexel;
+uniform vec4 uCropRect;
+out vec4 outColor;
+
+float sampleRawDepth(vec2 uv) {
+  float cur = texture(uDepthTex, uv).r;
+  if (uDepthLerp >= 0.999) {
+    return cur;
+  }
+  float prev = texture(uPrevDepthTex, uv).r;
+  return mix(prev, cur, uDepthLerp);
+}
+
+vec2 toColorUv(vec2 uv) {
+  return uCropRect.xy + uv * uCropRect.zw;
+}
+
+void main() {
+  vec2 uv = clamp(vUv, 0.0, 1.0);
+  float dC = sampleRawDepth(uv);
+  vec3 cC = texture(uColorTex, toColorUv(uv)).rgb;
+
+  // 13-tap RGB-guided joint bilateral filter:
+  // - Spatial radii: 1.15x depthTexel (8-ring) + 2.2x depthTexel (4-cardinal)
+  // - Color kernel exp(-|ΔRGB|^2 * 38.0): cuts weight to <0.005 across sharp color boundaries
+  //   so hair/skin/shirt silhouettes never bleed depth into adjacent background walls.
+  // - Depth range kernel exp(-|Δd| * 14.0): preserves sharp occlusion discontinuities.
+  vec2 r1 = uDepthTexel * 1.15;
+  vec2 r2 = uDepthTexel * 2.2;
+  vec2 offsets[12] = vec2[12](
+    vec2(-r1.x, 0.0), vec2(r1.x, 0.0), vec2(0.0, -r1.y), vec2(0.0, r1.y),
+    vec2(-r1.x, -r1.y), vec2(r1.x, -r1.y), vec2(-r1.x, r1.y), vec2(r1.x, r1.y),
+    vec2(-r2.x, 0.0), vec2(r2.x, 0.0), vec2(0.0, -r2.y), vec2(0.0, r2.y)
+  );
+  float sWeights[12] = float[12](
+    1.0, 1.0, 1.0, 1.0,
+    0.7, 0.7, 0.7, 0.7,
+    0.45, 0.45, 0.45, 0.45
+  );
+
+  float sumD = dC * 2.2;
+  float sumW = 2.2;
+  float minNbr = dC;
+  float maxDiff = 0.0;
+
+  for (int i = 0; i < 12; i++) {
+    vec2 nuv = clamp(uv + offsets[i], 0.0, 1.0);
+    float dn = sampleRawDepth(nuv);
+    vec3 cn = texture(uColorTex, toColorUv(nuv)).rgb;
+    vec3 dc = cn - cC;
+    float wC = exp(-dot(dc, dc) * 38.0);
+    float wD = exp(-abs(dn - dC) * 14.0);
+    float w = sWeights[i] * wC * wD;
+    sumD += dn * w;
+    sumW += w;
+    minNbr = min(minNbr, dn);
+    if (i < 8) {
+      maxDiff = max(maxDiff, abs(dn - dC));
+    }
+  }
+
+  float guidedDepth = sumD / max(sumW, 1e-4);
+
+  // Extended 8-direction background search (4.6x horizontal, 3.2x vertical depthTexel)
+  // anchors Layer 0 cleanly at the true background wall depth behind strong (+1m) foreground
+  // overhangs so Layer 0 never bulges forward behind silhouettes during bold stereo parallax.
+  vec2 rBg = vec2(uDepthTexel.x * 4.6, uDepthTexel.y * 3.2);
+  vec2 bgOff[8] = vec2[8](
+    vec2(-rBg.x, 0.0), vec2(rBg.x, 0.0),
+    vec2(-rBg.x * 0.7, -rBg.y * 0.6), vec2(rBg.x * 0.7, -rBg.y * 0.6),
+    vec2(-rBg.x * 0.7, rBg.y * 0.6), vec2(rBg.x * 0.7, rBg.y * 0.6),
+    vec2(0.0, -rBg.y), vec2(0.0, rBg.y)
+  );
+  for (int i = 0; i < 8; i++) {
+    float db = sampleRawDepth(clamp(uv + bgOff[i], 0.0, 1.0));
+    minNbr = min(minNbr, db);
+  }
+
+  float fgOverhang = max(0.0, guidedDepth - minNbr);
+  // fgMask activates BEFORE bgDepth dips (0.035 vs 0.055) so Layer 1's foreground cutout
+  // is 100% opaque before Layer 0 ever recedes or switches to inpainted color, eliminating
+  // both double-blended outer portal ghosts and interior handoff seams.
+  float fgMask = smoothstep(0.035, 0.12, fgOverhang);
+  float bgDepth = mix(guidedDepth, minNbr, smoothstep(0.055, 0.14, fgOverhang));
+  outColor = vec4(guidedDepth, clamp(maxDiff, 0.0, 1.0), bgDepth, fgMask);
+}
+`;
+
+// Pass B1 & B2: 2-Step Ping-Pong Directional Background Disocclusion Inpainting.
+// Fills the hidden background strip behind foreground overhangs strictly from lower-depth
+// background neighbors (exp(-max(0, d_n - bgDepth) * 32.0)) so foreground skin/hair NEVER
+// leaks into the background layer exposed by binocular stereo or 6DoF head parallax.
+const BG_INPAINT_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform sampler2D uSrcTex;
+uniform sampler2D uGuidedDepthTex;
+uniform vec2 uTexel;
+uniform vec4 uCropRect;
+uniform float uPassIndex;
+out vec4 outColor;
+
+vec4 sampleSrc(vec2 uv) {
+  if (uPassIndex < 0.5) {
+    vec2 cuv = uCropRect.xy + uv * uCropRect.zw;
+    float fgMask = texture(uGuidedDepthTex, uv).a;
+    return vec4(texture(uSrcTex, cuv).rgb, 1.0 - fgMask);
+  }
+  return texture(uSrcTex, uv);
+}
+
+void main() {
+  vec2 uv = clamp(vUv, 0.0, 1.0);
+  vec4 g = texture(uGuidedDepthTex, uv);
+  vec4 base = sampleSrc(uv);
+
+  // Fast path: non-overhang pixels keep exact native color with confidence = 1.0.
+  if (g.a < 0.04) {
+    outColor = vec4(base.rgb, 1.0);
+    return;
+  }
+
+  float bgDepth = g.b;
+  // Pass 0 searches near genuine background (3.5 & 8.0 texels); Pass 1 propagates clean
+  // filled background deeper behind wider overhangs (7.5 & 17.0 texels -> ~26 texel total reach,
+  // covering >5% horizontal screen width for bold +1.0m pop-out + 6DoF head parallax).
+  float rA = mix(3.5, 7.5, uPassIndex);
+  float rB = mix(8.0, 17.0, uPassIndex);
+
+  vec2 dirs[10] = vec2[10](
+    vec2(-1.0, 0.0), vec2(1.0, 0.0),
+    vec2(-1.6, 0.0), vec2(1.6, 0.0),
+    vec2(-1.0, -0.45), vec2(1.0, -0.45),
+    vec2(-1.0, 0.45), vec2(1.0, 0.45),
+    vec2(0.0, -1.0), vec2(0.0, 1.0)
+  );
+
+  vec3 colSum = vec3(0.0);
+  float wSum = 0.0;
+
+  for (int i = 0; i < 10; i++) {
+    vec2 dir = dirs[i];
+    for (int ring = 0; ring < 2; ring++) {
+      float rad = (ring == 0) ? rA : rB;
+      vec2 nuv = clamp(uv + dir * rad * uTexel, 0.0, 1.0);
+      vec4 gn = texture(uGuidedDepthTex, nuv);
+      vec4 sn = sampleSrc(nuv);
+      // Strictly reject foreground pixels (depth > bgDepth): exp(-0.30 * 32) < 0.0001.
+      float depthExcess = max(0.0, gn.r - bgDepth);
+      float wDepth = exp(-depthExcess * 32.0);
+      float wConf = mix(1.0 - gn.a * 0.85, max(0.05, sn.a), uPassIndex);
+      float wDist = 1.0 / (0.6 + rad * 0.22);
+      float w = wDepth * wConf * wDist;
+      colSum += sn.rgb * w;
+      wSum += w;
+    }
+  }
+
+  vec3 filled = (wSum > 1e-4) ? (colSum / wSum) : base.rgb;
+  vec3 outRgb = mix(base.rgb, filled, smoothstep(0.0, 0.06, wSum));
+  float outConf = max(base.a, clamp(wSum * 0.45, 0.0, 1.0));
+  outColor = vec4(outRgb, outConf);
+}
+`;
+
+const SCREEN_VERT = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aUv;
+
+uniform sampler2D uGuidedDepthTex;
+uniform float uLayerMode;
+uniform mat4 uProj;
+uniform mat4 uView;
+uniform mat4 uModel;
+uniform vec2 uScreenSize;
+uniform vec4 uCropRect;
+uniform float uScreenZ;
+uniform float uDepthScale;
+uniform float uConvergence;
+uniform float uCurvature;
+uniform float uPopOutScale;
+uniform float uEdgeFeather;
+uniform float uDepthBlend;
+uniform float uDepthContrast;
+uniform vec3 uHeadLocalPos;
+
+out vec2 vTexUv;
+out vec2 vClampedUv;
+out vec2 vMeshUv;
+out float vVertexDepth;
+out float vDepthGrad;
+
+void main() {
+  vec4 gInfo = texture(uGuidedDepthTex, aUv);
+  // Layer 0 (Background): smooth background envelope behind overhangs (gInfo.b).
+  // Layer 1 (Foreground): crisp RGB-guided full-relief depth (gInfo.r).
+  float rawDepth = (uLayerMode < 0.5) ? gInfo.b : gInfo.r;
+
+  // 1. Strictly monotonic cubic S-curve contrast around midpoint 0.5:
+  //    g(t) = c*t - 4*(c-1)*t^3 maps [0,1]->[0,1] with strictly positive slope
+  //    g'(t) >= 3 - 2*c > 0 for c <= 1.40 so foreground faces/noses NEVER clip flat.
+  float contrast = clamp(uDepthContrast, 1.0, 1.4);
+  float dCent = rawDepth - 0.5;
+  float shapedDepth = clamp(
+    0.5 + dCent * (contrast - (contrast - 1.0) * 4.0 * dCent * dCent),
+    0.0,
+    1.0
+  );
+
+  // 2. Reference screen geometry with parabolic horizontal cinema wrap (0.95m max bend)
+  //    and -0.04m ergonomic eye-level drop.
+  float centeredX = aUv.x - 0.5;
+  float centeredY = 0.5 - aUv.y;
+  float curveZ = uCurvature * (centeredX * centeredX) * 0.95;
+  float screenX = centeredX * uScreenSize.x;
+  float screenY = centeredY * uScreenSize.y - 0.04;
+  float screenZ = uScreenZ + curveZ;
+
+  // 3. Floating stereo-window perimeter cushion (eliminates edge-occlusion dizziness):
+  //    - Positive pop-out smoothly tapers to 0 over outer uEdgeFeather (7.5% H, 6.4% V)
+  //      so foreground subjects never contradict the frame boundary while the central
+  //      85% x 87% keeps 100% stand-out relief.
+  //    - Recessed background behind the frame is optically natural (0.25x gentle cushion).
+  float fxPop = smoothstep(0.0, uEdgeFeather, aUv.x) *
+                smoothstep(0.0, uEdgeFeather, 1.0 - aUv.x);
+  float fyPop = smoothstep(0.0, uEdgeFeather * 0.85, aUv.y) *
+                smoothstep(0.0, uEdgeFeather * 0.85, 1.0 - aUv.y);
+  float edgePop = fxPop * fyPop;
+  float bgFeather = max(0.005, uEdgeFeather * 0.25);
+  float edgeBg = smoothstep(0.0, bgFeather, aUv.x) *
+                 smoothstep(0.0, bgFeather, 1.0 - aUv.x) *
+                 smoothstep(0.0, bgFeather, aUv.y) *
+                 smoothstep(0.0, bgFeather, 1.0 - aUv.y);
+
+  // 4. Diopter-bounded smooth soft-knee (tanh) inverse-depth displacement:
+  //    Clinical zero-dizziness stereo comfort zone (total vergence span <= 1.0°,
+  //    foreground centered right at the ~2.0m / 0.50 D VR lens focal plane for ~0.03 D VAC)
+  //    while delivering crisp, natural +0.80m foreground 3D presence:
+  //    - Foreground (shapedDepth > uConvergence): fgNorm^0.88 lift + 0.36 D soft-knee
+  //      ceiling (0.08 D comfort) + 0.72 gain brings people to ~1.89m from eyes (0.03 D VAC!).
+  //    - Background (shapedDepth <= uConvergence): capped gently at min(0.34*baseInvZ, 0.16 D)
+  //      with 0.38 gain (~3.32m behind screen) for a restful ~0.84° total vergence span.
+  float absScreenZ = max(0.5, -screenZ);
+  float baseInvZ = 1.0 / absScreenZ;
+  float depthRatio = max(0.0, uDepthScale / absScreenZ);
+  float dSigned = shapedDepth - uConvergence;
+  float isComfort = 1.0 - step(0.8, uPopOutScale);
+
+  float deltaInvZ = 0.0;
+  if (dSigned > 0.0) {
+    float fgNorm = dSigned / max(0.2, 1.0 - uConvergence);
+    float fgLifted = mix(pow(max(fgNorm, 0.0), 0.88), fgNorm, isComfort);
+    float maxPopD = mix(0.36, 0.08, isComfort);
+    float rawPopD = fgLifted * depthRatio * 0.72 * uPopOutScale;
+    deltaInvZ = maxPopD * tanh(rawPopD / maxPopD) * edgePop * uDepthBlend;
+  } else {
+    float bgNorm = -dSigned / max(0.2, uConvergence);
+    float maxRecessD = min(baseInvZ * 0.34, mix(0.16, 0.11, isComfort));
+    float rawRecessD = bgNorm * depthRatio * 0.38;
+    deltaInvZ = -maxRecessD * tanh(rawRecessD / maxRecessD) * edgeBg * uDepthBlend;
+  }
+
+  // 5. Head-tracked cyclopean ray-aligned projection:
+  //    Projects displaced vertices along the ray from live 6DoF mid-eye position so head
+  //    translation produces zero rubber-sheet waving. Hard optical safety floor (>= 0.90m
+  //    from origin, >= 0.55m from eyes) prevents painful cross-eyed strain.
+  float headZ = clamp(uHeadLocalPos.z, screenZ + 0.55, 2.0);
+  vec3 headPos = vec3(uHeadLocalPos.x, uHeadLocalPos.y, headZ);
+  float relZ = min(-0.5, screenZ - headZ);
+
+  float targetInvZ = clamp(baseInvZ + deltaInvZ, baseInvZ * 0.52, 1.0 / 0.90);
+  float zNew = min(headZ - 0.55, -1.0 / targetInvZ);
+  float rayScale = (zNew - headZ) / relZ;
+
+  vec3 localPos = headPos + (vec3(screenX, screenY, screenZ) - headPos) * rayScale;
+
+  vTexUv = uCropRect.xy + aUv * uCropRect.zw;
+  vClampedUv = aUv;
+  vMeshUv = aUv;
+  vVertexDepth = rawDepth;
+  vDepthGrad = gInfo.g;
+  gl_Position = uProj * uView * uModel * vec4(localPos, 1.0);
+}
+`;
+
+const SCREEN_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 vTexUv;
+in vec2 vClampedUv;
+in vec2 vMeshUv;
+in float vVertexDepth;
+in float vDepthGrad;
+uniform sampler2D uColorTex;
+uniform sampler2D uGuidedDepthTex;
+uniform sampler2D uBgInpaintTex;
+uniform float uLayerMode;
+uniform vec2 uColorTexel;
+uniform float uSrSharpen;
+uniform vec3 uBackdropColor;
+uniform float uPortalFeather;
+uniform float uArPassthrough;
+out vec4 outColor;
+
+// ITU-R BT.601/709 perceptual luma weights for edge-gradient and RCAS contrast estimation.
+float rgbLuma(vec3 c) {
+  return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Real-time live-video GPU super-resolution (pure zero-blur AMD FSR 1.0 RCAS):
+// Applies 5-tap contrast-adaptive negative-lobe sharpening directly to the native center
+// sample c (never pre-blurring with neighbor averages!) and clamps strictly to the
+// local 5-tap color envelope to prevent white/black ringing halos.
+vec3 sampleSuperResColor(vec2 uv) {
+  vec3 c = texture(uColorTex, uv).rgb;
+  // Bypass 5-tap SR fetch when sharpening is off (uSrSharpen <= 0.01).
+  if (uSrSharpen <= 0.01) {
+    return c;
+  }
+  vec2 d = uColorTexel;
+  vec3 n = texture(uColorTex, uv + vec2(0.0, -d.y)).rgb;
+  vec3 s = texture(uColorTex, uv + vec2(0.0,  d.y)).rgb;
+  vec3 w = texture(uColorTex, uv + vec2(-d.x, 0.0)).rgb;
+  vec3 e = texture(uColorTex, uv + vec2( d.x, 0.0)).rgb;
+
+  float lC = rgbLuma(c);
+  float lN = rgbLuma(n);
+  float lS = rgbLuma(s);
+  float lW = rgbLuma(w);
+  float lE = rgbLuma(e);
+
+  // AMD FSR 1.0 RCAS 5-tap cross filter:
+  // - hitMin / hitMax compute maximum negative lobe before clipping [0, 1] luma.
+  //   IMPORTANT: min(4.0 * minL - 4.0, -1e-4) keeps denominator strictly <= -1e-4 so
+  //   bright white pixels (minL == 1.0) never divide 0/0 -> NaN sparkle flicker!
+  // - Lobe cap (-0.22) keeps sharpening crisp without amplifying compression noise.
+  // - edgeAtten mix(0.45, 1.0, smoothstep(0.40, 0.12, vDepthGrad)) keeps faces and
+  //   silhouettes sharp while gently taming sharpening on extreme depth cliffs.
+  // - 1.45 maps uSrSharpen (0.42 in GPU mode) into the optimal ~0.61 RCAS strength.
+  float minL = min(lC, min(min(lN, lS), min(lW, lE)));
+  float maxL = max(lC, max(max(lN, lS), max(lW, lE)));
+  float hitMin = minL / max(4.0 * maxL, 1e-4);
+  float hitMax = (1.0 - maxL) / min(4.0 * minL - 4.0, -1e-4);
+  float lobeBase = clamp(max(-hitMin, hitMax), -0.22, 0.0);
+  float edgeAtten = mix(0.45, 1.0, smoothstep(0.40, 0.12, vDepthGrad));
+  float rcasW = lobeBase * clamp(uSrSharpen * 1.45, 0.0, 1.0) * edgeAtten;
+  vec3 sharpened = (c + (n + s + w + e) * rcasW) / (1.0 + 4.0 * rcasW);
+
+  // Strict anti-ringing clamp to local 5-tap color envelope.
+  vec3 minNbr = min(c, min(min(n, s), min(w, e)));
+  vec3 maxNbr = max(c, max(max(n, s), max(w, e)));
+  return clamp(sharpened, minNbr, maxNbr);
+}
+
+void main() {
+  // Soft Spatial Portal (~6.2% smooth organic feather, 8% in comfort mode):
+  // Starting smoothstep at 0.0 dissolves the rectangular video border naturally into the
+  // calm 360° ambient mood with zero inner crease line, while keeping ~88% crisp full video.
+  vec2 q = abs(vMeshUv - 0.5) - (0.5 - vec2(uPortalFeather));
+  float cornerDist = length(max(q, 0.0));
+  float mask = 1.0 - smoothstep(0.0, uPortalFeather, cornerDist);
+  // Alpha-feather cleanly into the surrounding 360° environment (discard < 1% alpha so empty
+  // corners don't write depth) with zero dark TV-bezel panel border.
+  if (mask < 0.01) {
+    discard;
+  }
+
+  vec4 gPix = texture(uGuidedDepthTex, vClampedUv);
+
+  if (uLayerMode < 0.5) {
+    // Layer 0 (Watertight Background Sheet): crisp native video everywhere except behind
+    // foreground overhangs (gPix.a > 0.25), where directional background inpainting fills
+    // occluded strips. Single-pass portal alpha eliminates double-blended border ghosts.
+    vec3 nativeRgb = sampleSuperResColor(vTexUv);
+    vec3 inpaintRgb = texture(uBgInpaintTex, vClampedUv).rgb;
+    vec3 bgRgb = mix(nativeRgb, inpaintRgb, smoothstep(0.22, 0.42, gPix.a));
+    outColor = vec4(bgRgb, mask);
+    return;
+  }
+
+  // Layer 1 (Crisp Floating Foreground Cutout):
+  // Only draws pixels overhanging a recessed background (gPix.a > 0.01) and fades out
+  // cleanly across the outer portal feather so Layer 0 & Layer 1 NEVER double-blend on
+  // the screen perimeter (eliminating stereo border ghosting & cutting fill-rate ~45%).
+  float overhangSupport = smoothstep(0.01, 0.14, gPix.a) * smoothstep(0.25, 0.85, mask);
+  if (overhangSupport < 0.02) {
+    discard;
+  }
+
+  // Reject stretched rubber-wall triangles bridging steep foreground-to-background depth
+  // jumps via pixel-accurate RGB-guided depth consistency + screen-space depth gradient.
+  float depthJump = abs(vVertexDepth - gPix.r);
+  float jumpReject = smoothstep(0.052, 0.115, depthJump);
+  float cliffSlopeReject = smoothstep(0.032, 0.088, fwidth(vVertexDepth)) *
+                           smoothstep(0.09, 0.20, gPix.g);
+  float fgAlpha = (1.0 - max(jumpReject, cliffSlopeReject)) * overhangSupport;
+  if (fgAlpha < 0.05) {
+    discard;
+  }
+
+  // Keep video RGB color 100% pure and depth-invariant so per-frame depth updates
+  // never cause luminance/contrast shimmer on video content.
+  vec3 colorRgb = sampleSuperResColor(vTexUv);
+  outColor = vec4(colorRgb, fgAlpha);
+}
+`;
+
+const PANEL_VERT = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+
+uniform mat4 uProj;
+uniform mat4 uView;
+uniform mat4 uModel;
+uniform vec3 uOffset;
+uniform vec2 uPanelSize;
+
+out vec2 vUv;
+
+void main() {
+  vUv = aUv;
+  vec3 pos = vec3(aPos.x * uPanelSize.x + uOffset.x, aPos.y * uPanelSize.y + uOffset.y, uOffset.z);
+  gl_Position = uProj * uView * uModel * vec4(pos, 1.0);
+}
+`;
+
+const PANEL_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform sampler2D uPanelTex;
+uniform float uHighlight;
+out vec4 outColor;
+
+void main() {
+  vec4 c = texture(uPanelTex, vUv);
+  if (c.a < 0.01) {
+    discard;
+  }
+  c.rgb = mix(c.rgb, vec3(1.0), uHighlight * 0.22);
+  outColor = c;
+}
+`;
+
+const ENV_VERT = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aNdcPos;
+
+uniform mat3 uSkyRayMat;
+out vec3 vRayDir;
+
+void main() {
+  vRayDir = uSkyRayMat * vec3(aNdcPos, 1.0);
+  gl_Position = vec4(aNdcPos, 0.9999, 1.0);
+}
+`;
+
+// Tiny 16x8 GPU exponential-moving-average ambient mood sampler (~0.45s time constant).
+// Samples heavily hardware-mipmapped video color (LOD 6.5) and smooths over time so
+// Adaptive Ambient Mood breathes serenely with scene lighting with zero flicker or blobs.
+const ENV_AMB_EMA_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform sampler2D uColorTex;
+uniform sampler2D uPrevAmbTex;
+uniform vec4 uCropRect;
+uniform float uAmbAlpha;
+out vec4 outColor;
+
+void main() {
+  vec2 cuv = uCropRect.xy + clamp(vUv, 0.04, 0.96) * uCropRect.zw;
+  vec3 target = textureLod(uColorTex, cuv, 6.5).rgb;
+  vec3 prev = texture(uPrevAmbTex, vUv).rgb;
+  outColor = vec4(mix(prev, target, clamp(uAmbAlpha, 0.0, 1.0)), 1.0);
+}
+`;
+
+const ENV_FRAG = `#version 300 es
+precision highp float;
+
+in vec3 vRayDir;
+uniform sampler2D uEnvTex;
+uniform sampler2D uAmbTex;
+uniform float uEnvMode;
+uniform vec3 uScreenForward;
+uniform vec3 uEyeRelPos;
+out vec4 outColor;
+
+const float INV_TWO_PI = 0.15915494;
+const float INV_PI = 0.31830989;
+
+// +0.35 horizontal U rotation aligns world forward (0, 0, -1) with u = 0.60 —
+// directly facing the open golden Venetian sunrise lagoon & expansive stone piazza floor.
+const float ENV_YAW_OFFSET_U = 0.35;
+
+// World-locked static matte theater floor + subtle horizon rest-frame (anti-aliased via
+// fwidth) with TRUE per-eye 6DoF binocular stereo parallax (uEyeRelPos) so the floor
+// is bolted solidly in real 3D space (zero infinite-parallax conflict or head-translation
+// swimming that triggers visual-vestibular dizziness).
+vec3 sampleGroundedTheaterRoom(vec3 d) {
+  vec3 zenithCol = vec3(0.015, 0.019, 0.029);
+  vec3 horizonCol = vec3(0.030, 0.036, 0.052);
+  vec3 floorBase = vec3(0.020, 0.024, 0.034);
+  if (d.y >= -0.01) {
+    float h = smoothstep(-0.01, 0.65, d.y);
+    // Whisper-soft horizon band anchors vestibular orientation cleanly without bright glare.
+    float horizonRing = exp(-abs(d.y) * 28.0) * 0.012;
+    return mix(horizonCol, zenithCol, h) + vec3(horizonRing * 0.85, horizonRing * 0.92, horizonRing * 1.1);
+  }
+  // True per-eye ray-plane intersection onto real horizontal floor at y = -1.6m below anchor.
+  float eyeAboveFloor = max(0.25, 1.6 + uEyeRelPos.y);
+  float tFloor = eyeAboveFloor / max(-d.y, 0.01);
+  vec2 fp = uEyeRelPos.xz + d.xz * tFloor;
+  float distFade = exp(-length(fp) * 0.11);
+  // Subtle 1.0m matte architectural slate tile seams, anti-aliased with fwidth (zero shimmer).
+  vec2 grid = abs(fract(fp - 0.5) - 0.5) / max(fwidth(fp), vec2(0.002));
+  float line = 1.0 - min(min(grid.x, grid.y), 1.0);
+  vec3 floorCol = floorBase + vec3(0.014, 0.018, 0.026) * line * distFade;
+  return mix(horizonCol, floorCol, smoothstep(-0.01, -0.09, d.y));
+}
+
+void main() {
+  vec3 d = normalize(vRayDir);
+  vec3 fwd = normalize(vec3(uScreenForward.x, 0.0, uScreenForward.z));
+  vec3 right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+  float frontDot = dot(d, fwd);
+  float sideDot = dot(d, right);
+
+  // Mode 0: Grounded Adaptive Ambient Mood (true 6DoF stereo world-locked matte room +
+  // ultra-calm ~2.2s matching halo confined strictly behind the forward video portal).
+  if (uEnvMode < 0.5) {
+    vec3 room = sampleGroundedTheaterRoom(d);
+    float frontHalo = pow(max(0.0, frontDot), 3.5);
+    if (frontHalo > 0.005) {
+      float azim = atan(sideDot, max(frontDot, 0.01));
+      float uAmb = clamp(0.5 + azim * 0.42, 0.10, 0.90);
+      float vAmb = clamp(0.5 - d.y * 0.65, 0.10, 0.90);
+      vec3 c0 = texture(uAmbTex, vec2(uAmb, vAmb)).rgb;
+      vec3 c1 = texture(uAmbTex, clamp(vec2(uAmb - 0.16, vAmb), 0.08, 0.92)).rgb;
+      vec3 c2 = texture(uAmbTex, clamp(vec2(uAmb + 0.16, vAmb), 0.08, 0.92)).rgb;
+      vec3 amb = c0 * 0.5 + (c1 + c2) * 0.25;
+      float luma = dot(amb, vec3(0.299, 0.587, 0.114));
+      vec3 calm = mix(vec3(luma), amb, 0.62);
+      float targetLuma = 0.038 + 0.052 * (1.0 - exp(-luma * 2.0));
+      vec3 glow = (luma > 1e-4) ? calm * (targetLuma / luma) : vec3(0.038, 0.044, 0.058);
+      room = mix(room, glow, frontHalo * 0.55);
+    }
+    outColor = vec4(room, 1.0);
+    return;
+  }
+
+  // Mode 1: Obsidian Cinema Void (pure dark theater + whisper-soft static matte floor for
+  // vestibular grounding and maximum floating-hologram pop-out).
+  if (uEnvMode < 1.5) {
+    outColor = vec4(sampleGroundedTheaterRoom(d) * 0.72, 1.0);
+    return;
+  }
+
+  // Mode 2: Crisp Moonlit Venice Twilight (crisp LOD 0.5 avoids blurry accommodation strain
+  // while calming daylight into ~18% twilight periphery and ~10% behind the video portal).
+  float u = atan(d.z, d.x) * INV_TWO_PI + 0.5 + ENV_YAW_OFFSET_U;
+  float v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) * INV_PI;
+  vec3 sky = textureLod(uEnvTex, vec2(u, v), 0.5).rgb;
+  float frontCone = smoothstep(0.25, 0.92, frontDot);
+  float dimGain = mix(0.20, 0.10, frontCone);
+  vec3 twilight = sky * vec3(dimGain * 0.94, dimGain * 0.97, dimGain * 1.08);
+  outColor = vec4(twilight, 1.0);
+}
+`;
+
+const RAY_VERT = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aBeamUv;
+
+uniform mat4 uProj;
+uniform mat4 uView;
+out vec2 vBeamUv;
+
+void main() {
+  vBeamUv = aBeamUv;
+  gl_Position = uProj * uView * vec4(aPos, 1.0);
+}
+`;
+
+const RAY_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 vBeamUv;
+out vec4 outColor;
+
+void main() {
+  // Radial laser beam profile across quad width vBeamUv.x in [-1, 1]:
+  // - Bright white-cyan core (0.0..0.42) + soft cyan outer halo (0.15..1.0).
+  // - Longitudinal fade: smooth 6% ramp-in from controller origin + 45% soft tip taper
+  //   over the final 16% of length (vBeamUv.y in [0.84, 1.0]).
+  float radial = abs(vBeamUv.x);
+  float core = 1.0 - smoothstep(0.0, 0.42, radial);
+  float glow = 1.0 - smoothstep(0.15, 1.0, radial);
+  float alongFade = smoothstep(0.0, 0.06, vBeamUv.y) * (1.0 - smoothstep(0.84, 1.0, vBeamUv.y) * 0.45);
+  vec3 col = mix(vec3(0.20, 0.78, 1.0), vec3(0.92, 0.98, 1.0), core);
+  float alpha = (glow * 0.75 + core * 0.25) * alongFade;
+  if (alpha < 0.01) {
+    discard;
+  }
+  outColor = vec4(col, alpha);
+}
+`;
+
+const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+export interface PreRequestedXrSession {
+  mode: XrSessionMode;
+  promise: Promise<{ session: XRSession | null; error?: unknown }>;
+}
+
+export interface SpatialRendererOptions {
+  canvas: HTMLCanvasElement;
+  previewMode: PreviewMode;
+  depthScale: number;
+  curvature: number;
+  convergence: number;
+  comfortMode?: boolean;
+  depthPreset?: DepthPreset;
+  superResolution?: SuperResolutionMode;
+  vrEnvironment?: VrEnvironmentMode;
+  screenDistance?: number;
+  cropRect?: NormalizedRect | null;
+  onBeforeFrame?: () => void;
+  onXrStateChange?: (inXr: boolean, message?: string) => void;
+  onExitRequested?: () => void;
+  onVideoAction?: (action: XrVideoAction) => void;
+  onDepthChange?: (patch: XrDepthChangePatch) => void;
+  onSrModeChange?: (mode: SuperResolutionMode) => void;
+  onVrEnvironmentChange?: (mode: VrEnvironmentMode) => void;
+  onXrPoseUpdate?: (pose: XrAudioPose) => void;
+  onXrVisibilityChange?: (state: 'visible' | 'visible-blurred' | 'hidden') => void;
+}
+
+function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
+  const shader = gl.createShader(type);
+  if (!shader) {
+    throw new Error('Failed to create WebGL shader');
+  }
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(shader) || 'Unknown shader compile error';
+    gl.deleteShader(shader);
+    throw new Error(info);
+  }
+  return shader;
+}
+
+function linkProgram(
+  gl: WebGL2RenderingContext,
+  vertSource: string,
+  fragSource: string,
+): WebGLProgram {
+  const vert = compileShader(gl, gl.VERTEX_SHADER, vertSource);
+  const frag = compileShader(gl, gl.FRAGMENT_SHADER, fragSource);
+  const prog = gl.createProgram();
+  if (!prog) {
+    throw new Error('Failed to create WebGL program');
+  }
+  gl.attachShader(prog, vert);
+  gl.attachShader(prog, frag);
+  gl.linkProgram(prog);
+  gl.deleteShader(vert);
+  gl.deleteShader(frag);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog) || 'Unknown program link error';
+    gl.deleteProgram(prog);
+    throw new Error(info);
+  }
+  return prog;
+}
+
+function writePerspectiveMatrix(
+  out: Float32Array,
+  fovYRad: number,
+  aspect: number,
+  near: number,
+  far: number,
+): Float32Array {
+  const f = 1 / Math.tan(fovYRad / 2);
+  const nf = 1 / (near - far);
+  out.fill(0);
+  out[0] = f / Math.max(0.01, aspect);
+  out[5] = f;
+  out[10] = (far + near) * nf;
+  out[11] = -1;
+  out[14] = 2 * far * near * nf;
+  return out;
+}
+
+const ORBIT_BASIS_SCRATCH: OrbitCameraBasis = {
+  cx: 0,
+  cy: 0,
+  cz: 0,
+  xx: 1,
+  xy: 0,
+  xz: 0,
+  yx: 0,
+  yy: 1,
+  yz: 0,
+  zx: 0,
+  zy: 0,
+  zz: 1,
+};
+
+function writeOrbitViewMatrix(
+  out: Float32Array,
+  eyeX: number,
+  eyeY: number,
+  yaw: number,
+  pitch: number,
+): Float32Array {
+  const { cx, cy, cz, xx, xy, xz, yx, yy, yz, zx, zy, zz } = computeOrbitCameraBasisInto(
+    ORBIT_BASIS_SCRATCH,
+    eyeX,
+    eyeY,
+    yaw,
+    pitch,
+  );
+  out[0] = xx;
+  out[1] = yx;
+  out[2] = zx;
+  out[3] = 0;
+  out[4] = xy;
+  out[5] = yy;
+  out[6] = zy;
+  out[7] = 0;
+  out[8] = xz;
+  out[9] = yz;
+  out[10] = zz;
+  out[11] = 0;
+  out[12] = -(xx * cx + xy * cy + xz * cz);
+  out[13] = -(yx * cx + yy * cy + yz * cz);
+  out[14] = -(zx * cx + zy * cy + zz * cz);
+  out[15] = 1;
+  return out;
+}
+
+export function computePanelCanvasSize(
+  widthMeters: number,
+  heightMeters: number,
+): {
+  w: number;
+  h: number;
+} {
+  const safeW = Math.max(0.1, widthMeters);
+  const safeH = Math.max(0.06, heightMeters);
+  let scale = 1600;
+  if (safeH * scale < 144) scale = 144 / safeH;
+  if (safeW * scale > 2048) scale = 2048 / safeW;
+  if (safeH * scale > 512) scale = 512 / safeH;
+  return {
+    w: Math.max(128, Math.round(safeW * scale)),
+    h: Math.max(96, Math.round(safeH * scale)),
+  };
+}
+
+export interface ButtonLayoutFit {
+  pad: number;
+  fontPx: number;
+  iconRadius: number;
+  iconCenterX: number;
+  textLeftX: number;
+  textMaxW: number;
+  totalW: number;
+  fits: boolean;
+}
+
+export function fitButtonLayout(
+  pxW: number,
+  pxH: number,
+  label: string,
+  hasIcon: boolean,
+  measureTextWidth: (fontPx: number) => number,
+): ButtonLayoutFit {
+  const pad = Math.max(5, Math.round(Math.min(pxW, pxH) * 0.055));
+  const innerPadX = Math.max(12, Math.round(pxW * 0.055));
+  const maxContentW = Math.max(24, pxW - (pad + innerPadX) * 2);
+
+  let fontPx = Math.max(16, Math.min(48, Math.round(pxH * 0.34)));
+  let iconRadius = hasIcon ? Math.round(fontPx * 0.38) : 0;
+  let gap = hasIcon && label ? Math.round(fontPx * 0.32) : 0;
+  let textW = label ? measureTextWidth(fontPx) : 0;
+  let totalW = (hasIcon ? iconRadius * 2 : 0) + gap + textW;
+
+  while (totalW > maxContentW && fontPx > 12) {
+    fontPx -= 2;
+    iconRadius = hasIcon ? Math.round(fontPx * 0.38) : 0;
+    gap = hasIcon && label ? Math.round(fontPx * 0.32) : 0;
+    textW = label ? measureTextWidth(fontPx) : 0;
+    totalW = (hasIcon ? iconRadius * 2 : 0) + gap + textW;
+  }
+
+  const startX = Math.max(pad + innerPadX, (pxW - totalW) / 2);
+  const iconCenterX = hasIcon ? startX + iconRadius : pxW / 2;
+  const textLeftX = hasIcon ? startX + iconRadius * 2 + gap : startX;
+  const textMaxW = Math.max(8, pxW - pad - innerPadX - textLeftX);
+
+  return {
+    pad,
+    fontPx,
+    iconRadius,
+    iconCenterX,
+    textLeftX,
+    textMaxW,
+    totalW,
+    fits: totalW <= maxContentW + 1,
+  };
+}
+
+function drawVectorIcon(
+  ctx: CanvasRenderingContext2D,
+  icon: ButtonIconKind,
+  cx: number,
+  cy: number,
+  r: number,
+): void {
+  ctx.save();
+  ctx.fillStyle = '#f8fafc';
+  ctx.strokeStyle = '#f8fafc';
+  ctx.lineWidth = Math.max(2.5, r * 0.16);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  switch (icon) {
+    case 'play': {
+      ctx.beginPath();
+      ctx.moveTo(cx - r * 0.45, cy - r * 0.68);
+      ctx.lineTo(cx + r * 0.72, cy);
+      ctx.lineTo(cx - r * 0.45, cy + r * 0.68);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+    case 'pause': {
+      const bw = r * 0.34;
+      const bh = r * 1.24;
+      ctx.fillRect(cx - r * 0.56, cy - bh / 2, bw, bh);
+      ctx.fillRect(cx + r * 0.22, cy - bh / 2, bw, bh);
+      break;
+    }
+    case 'prev': {
+      ctx.fillRect(cx - r * 0.72, cy - r * 0.58, r * 0.24, r * 1.16);
+      ctx.beginPath();
+      ctx.moveTo(cx + r * 0.72, cy - r * 0.58);
+      ctx.lineTo(cx - r * 0.28, cy);
+      ctx.lineTo(cx + r * 0.72, cy + r * 0.58);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+    case 'next': {
+      ctx.fillRect(cx + r * 0.48, cy - r * 0.58, r * 0.24, r * 1.16);
+      ctx.beginPath();
+      ctx.moveTo(cx - r * 0.72, cy - r * 0.58);
+      ctx.lineTo(cx + r * 0.28, cy);
+      ctx.lineTo(cx - r * 0.72, cy + r * 0.58);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+    case 'back': {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.65, 0.25 * Math.PI, 1.75 * Math.PI);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx - r * 0.25, cy - r * 0.65);
+      ctx.lineTo(cx - r * 0.72, cy - r * 0.62);
+      ctx.lineTo(cx - r * 0.55, cy - r * 0.18);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+    case 'fwd': {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.65, -0.75 * Math.PI, 0.75 * Math.PI);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx + r * 0.25, cy - r * 0.65);
+      ctx.lineTo(cx + r * 0.72, cy - r * 0.62);
+      ctx.lineTo(cx + r * 0.55, cy - r * 0.18);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+    case 'exit': {
+      const k = r * 0.55;
+      ctx.beginPath();
+      ctx.moveTo(cx - k, cy - k);
+      ctx.lineTo(cx + k, cy + k);
+      ctx.moveTo(cx + k, cy - k);
+      ctx.lineTo(cx - k, cy + k);
+      ctx.stroke();
+      break;
+    }
+    case 'recenter': {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.56, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'sr': {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - r * 0.78);
+      ctx.lineTo(cx + r * 0.22, cy - r * 0.22);
+      ctx.lineTo(cx + r * 0.78, cy);
+      ctx.lineTo(cx + r * 0.22, cy + r * 0.22);
+      ctx.lineTo(cx, cy + r * 0.78);
+      ctx.lineTo(cx - r * 0.22, cy + r * 0.22);
+      ctx.lineTo(cx - r * 0.78, cy);
+      ctx.lineTo(cx - r * 0.22, cy - r * 0.22);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+    case 'layers': {
+      const w = r * 0.78;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - r * 0.62);
+      ctx.lineTo(cx + w, cy - r * 0.12);
+      ctx.lineTo(cx, cy + r * 0.34);
+      ctx.lineTo(cx - w, cy - r * 0.12);
+      ctx.closePath();
+      ctx.stroke();
+      break;
+    }
+    case 'focus': {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx - r * 0.85, cy);
+      ctx.lineTo(cx + r * 0.85, cy);
+      ctx.moveTo(cx, cy - r * 0.85);
+      ctx.lineTo(cx, cy + r * 0.85);
+      ctx.stroke();
+      break;
+    }
+    case 'minus': {
+      ctx.beginPath();
+      ctx.moveTo(cx - r * 0.55, cy);
+      ctx.lineTo(cx + r * 0.55, cy);
+      ctx.stroke();
+      break;
+    }
+    case 'plus': {
+      ctx.beginPath();
+      ctx.moveTo(cx - r * 0.55, cy);
+      ctx.lineTo(cx + r * 0.55, cy);
+      ctx.moveTo(cx, cy - r * 0.55);
+      ctx.lineTo(cx, cy + r * 0.55);
+      ctx.stroke();
+      break;
+    }
+  }
+  ctx.restore();
+}
+
+function drawDockBackdropOnCanvas(canvas: HTMLCanvasElement, pxW: number, pxH: number): void {
+  canvas.width = pxW;
+  canvas.height = pxH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return;
+  }
+  ctx.clearRect(0, 0, pxW, pxH);
+  const grad = ctx.createLinearGradient(0, 0, 0, pxH);
+  grad.addColorStop(0, 'rgba(15, 23, 42, 0.90)');
+  grad.addColorStop(1, 'rgba(6, 10, 22, 0.94)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.roundRect(6, 6, pxW - 12, pxH - 12, 34);
+  ctx.fill();
+
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.34)';
+  ctx.stroke();
+}
+
+function drawButtonOnCanvas(
+  canvas: HTMLCanvasElement,
+  pxW: number,
+  pxH: number,
+  label: string,
+  fillTop: string,
+  fillBottom: string,
+  stroke: string,
+  icon?: ButtonIconKind,
+): void {
+  canvas.width = pxW;
+  canvas.height = pxH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return;
+  }
+  ctx.clearRect(0, 0, pxW, pxH);
+  const layout = fitButtonLayout(pxW, pxH, label, Boolean(icon), (fontPx) => {
+    ctx.font = `700 ${fontPx}px system-ui, -apple-system, sans-serif`;
+    if (typeof ctx.measureText === 'function') {
+      const w = ctx.measureText(label)?.width;
+      if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
+        return w;
+      }
+    }
+    return label.length * fontPx * 0.64;
+  });
+
+  const pad = layout.pad;
+  const radius = Math.min(28, Math.round((pxH - pad * 2) * 0.34));
+  const grad = ctx.createLinearGradient(0, pad, 0, pxH - pad);
+  grad.addColorStop(0, fillTop);
+  grad.addColorStop(1, fillBottom);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.roundRect(pad, pad, pxW - pad * 2, pxH - pad * 2, radius);
+  ctx.fill();
+
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = stroke;
+  ctx.stroke();
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = `700 ${layout.fontPx}px system-ui, -apple-system, sans-serif`;
+  ctx.textBaseline = 'middle';
+
+  if (icon && label) {
+    drawVectorIcon(ctx, icon, layout.iconCenterX, pxH / 2, layout.iconRadius);
+    ctx.textAlign = 'left';
+    ctx.fillText(label, layout.textLeftX, pxH / 2 + 1, layout.textMaxW);
+  } else if (icon) {
+    drawVectorIcon(ctx, icon, pxW / 2, pxH / 2, Math.round(pxH * 0.22));
+  } else {
+    ctx.textAlign = 'center';
+    ctx.fillText(label, pxW / 2, pxH / 2 + 1, layout.textMaxW);
+  }
+}
+
+function drawReticleOnCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 96;
+  canvas.height = 96;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return;
+  }
+  ctx.clearRect(0, 0, 96, 96);
+  const rg = ctx.createRadialGradient(48, 48, 4, 48, 48, 44);
+  rg.addColorStop(0, 'rgba(248, 250, 252, 1)');
+  rg.addColorStop(0.35, 'rgba(56, 189, 248, 0.92)');
+  rg.addColorStop(1, 'rgba(56, 189, 248, 0)');
+  ctx.fillStyle = rg;
+  ctx.beginPath();
+  ctx.arc(48, 48, 44, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawSeekBarOnCanvas(
+  canvas: HTMLCanvasElement,
+  pxW: number,
+  pxH: number,
+  currentTime: number,
+  duration: number,
+  canSeek: boolean,
+  hoverFrac: number | null,
+): void {
+  canvas.width = pxW;
+  canvas.height = pxH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return;
+  }
+  ctx.clearRect(0, 0, pxW, pxH);
+  const grad = ctx.createLinearGradient(0, 6, 0, pxH - 6);
+  grad.addColorStop(0, 'rgba(30, 41, 59, 0.92)');
+  grad.addColorStop(1, 'rgba(15, 23, 42, 0.95)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.roundRect(6, 6, pxW - 12, pxH - 12, Math.round((pxH - 12) * 0.35));
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = hoverFrac !== null ? 'rgba(96, 165, 250, 0.85)' : 'rgba(148, 163, 184, 0.32)';
+  ctx.stroke();
+
+  const pad = 6;
+  const cy = Math.round(pxH * 0.52);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = `700 ${Math.round(pxH * 0.28)}px ui-monospace, SFMono-Regular, monospace`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillText(formatHudTime(currentTime), pad + 20, cy);
+  ctx.textAlign = 'right';
+  ctx.fillText(duration > 0 ? formatHudTime(duration) : '--:--', pxW - pad - 20, cy);
+
+  const trackX = Math.round(pxW * 0.15);
+  const trackW = Math.round(pxW * 0.7);
+  const trackH = 16;
+  const trackY = cy - trackH / 2;
+  ctx.fillStyle = 'rgba(71, 85, 105, 0.75)';
+  ctx.beginPath();
+  ctx.roundRect(trackX, trackY, trackW, trackH, 8);
+  ctx.fill();
+
+  const progress = canSeek && duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
+  const fillW = Math.max(12, Math.round(trackW * progress));
+  const fillGrad = ctx.createLinearGradient(trackX, 0, trackX + trackW, 0);
+  fillGrad.addColorStop(0, '#22d3ee');
+  fillGrad.addColorStop(1, '#3b82f6');
+  ctx.fillStyle = fillGrad;
+  ctx.beginPath();
+  ctx.roundRect(trackX, trackY, fillW, trackH, 8);
+  ctx.fill();
+
+  if (hoverFrac !== null && canSeek) {
+    const clampedHover = Math.max(0, Math.min(1, hoverFrac));
+    const hx = trackX + clampedHover * trackW;
+    ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
+    ctx.fillRect(hx - 2, trackY - 8, 4, trackH + 16);
+    if (duration > 0) {
+      const tip = formatHudTime(clampedHover * duration);
+      const pillW = 104;
+      const pillH = 28;
+      const pillX = Math.max(trackX, Math.min(trackX + trackW - pillW, hx - pillW / 2));
+      const pillY = Math.max(10, trackY - pillH - 6);
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.94)';
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 8);
+      ctx.fill();
+      ctx.fillStyle = '#7dd3fc';
+      ctx.font = '700 20px ui-monospace, SFMono-Regular, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(tip, pillX + pillW / 2, pillY + pillH / 2 + 1);
+    }
+  }
+
+  const knobX = trackX + trackW * progress;
+  ctx.fillStyle = '#f8fafc';
+  ctx.beginPath();
+  ctx.arc(knobX, cy, 15, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function applyAnisotropicFiltering(gl: WebGL2RenderingContext, maxAniso = 8): void {
+  const ext = gl.getExtension('EXT_texture_filter_anisotropic') as {
+    TEXTURE_MAX_ANISOTROPY_EXT?: number;
+    MAX_TEXTURE_MAX_ANISOTROPY_EXT?: number;
+  } | null;
+  if (ext?.TEXTURE_MAX_ANISOTROPY_EXT) {
+    const hwMax = ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT
+      ? Number(gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 4)
+      : 4;
+    gl.texParameterf(
+      gl.TEXTURE_2D,
+      ext.TEXTURE_MAX_ANISOTROPY_EXT,
+      Math.max(1, Math.min(maxAniso, hwMax || maxAniso)),
+    );
+  }
+}
+
+function createPanelTexture(gl: WebGL2RenderingContext): WebGLTexture {
+  const tex = gl.createTexture()!;
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  applyAnisotropicFiltering(gl, 8);
+  return tex;
+}
+
+function uploadCanvasToPanelTexture(
+  gl: WebGL2RenderingContext,
+  tex: WebGLTexture,
+  canvas: HTMLCanvasElement,
+  sizeCache?: Map<WebGLTexture, { w: number; h: number }>,
+): void {
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+  const prev = sizeCache?.get(tex);
+  if (
+    prev &&
+    prev.w === canvas.width &&
+    prev.h === canvas.height &&
+    canvas.width > 0 &&
+    canvas.height > 0
+  ) {
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+  } else {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    sizeCache?.set(tex, { w: canvas.width, h: canvas.height });
+  }
+  gl.generateMipmap(gl.TEXTURE_2D);
+}
+
+export class SpatialRenderer {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly gl: WebGL2RenderingContext;
+  private readonly screenProgram: WebGLProgram;
+  private readonly panelProgram: WebGLProgram;
+  private readonly rayProgram: WebGLProgram;
+  private readonly envProgram: WebGLProgram;
+  private readonly jbuProgram: WebGLProgram;
+  private readonly inpaintProgram: WebGLProgram;
+  private readonly envAmbProgram: WebGLProgram;
+
+  private readonly screenVao: WebGLVertexArrayObject;
+  private readonly screenVbo: WebGLBuffer;
+  private readonly screenEbo: WebGLBuffer;
+  private readonly panelVao: WebGLVertexArrayObject;
+  private readonly panelVbo: WebGLBuffer;
+  private readonly rayVao: WebGLVertexArrayObject;
+  private readonly rayVbo: WebGLBuffer;
+  private readonly envVao: WebGLVertexArrayObject;
+  private readonly envVbo: WebGLBuffer;
+
+  private readonly screenIndexCount: number;
+  private readonly colorTex: WebGLTexture;
+  private readonly depthTex: WebGLTexture;
+  private readonly prevDepthTex: WebGLTexture;
+  private readonly envTex: WebGLTexture;
+  private readonly guidedDepthTex: WebGLTexture;
+  private readonly guidedDepthFbo: WebGLFramebuffer;
+  private readonly bgInpaintTexA: WebGLTexture;
+  private readonly bgInpaintFboA: WebGLFramebuffer;
+  private readonly bgInpaintTexB: WebGLTexture;
+  private readonly bgInpaintFboB: WebGLFramebuffer;
+  private readonly envAmbTexA: WebGLTexture;
+  private readonly envAmbFboA: WebGLFramebuffer;
+  private readonly envAmbTexB: WebGLTexture;
+  private readonly envAmbFboB: WebGLFramebuffer;
+  private envAmbReadIdx = 0;
+  private envAmbSeeded = false;
+  private envAmbSnapNext = true;
+  private envAmbActiveFrames = 0;
+  private envAmbLastUpdateMs = 0;
+  private guidedBuffersDirty = true;
+  private lastGuidedLerp = -1;
+  private lastGuidedCropKey = '';
+  private readonly exitPanelTex: WebGLTexture;
+  private readonly recenterPanelTex: WebGLTexture;
+  private readonly dockBgPanelTex: WebGLTexture;
+  private readonly reticleTex: WebGLTexture;
+  private readonly prevPanelTex: WebGLTexture;
+  private readonly backPanelTex: WebGLTexture;
+  private readonly playPausePanelTex: WebGLTexture;
+  private readonly fwdPanelTex: WebGLTexture;
+  private readonly nextPanelTex: WebGLTexture;
+  private readonly seekBarPanelTex: WebGLTexture;
+  private readonly srModePanelTex: WebGLTexture;
+  private readonly envModePanelTex: WebGLTexture;
+  private readonly depthPresetPanelTex: WebGLTexture;
+  private readonly depthMinusPanelTex: WebGLTexture;
+  private readonly depthPlusPanelTex: WebGLTexture;
+  private readonly depthFocusPanelTex: WebGLTexture;
+  private readonly panelCanvas: HTMLCanvasElement;
+  private readonly seekCanvas: HTMLCanvasElement;
+  private readonly panelTexSizes = new Map<WebGLTexture, { w: number; h: number }>();
+  private staticPanelsModeKey = '';
+  private playPauseDirtyKey = '';
+  private seekDirtyKey = '';
+  private srModeDirtyKey = '';
+  private envModeDirtyKey = '';
+  private depthPresetDirtyKey = '';
+  private depthFocusDirtyKey = '';
+  private colorTexW = 0;
+  private colorTexH = 0;
+  private depthTexW = 0;
+  private depthTexH = 0;
+  private prevDepthTexW = 0;
+  private prevDepthTexH = 0;
+  private prevDepthBytes: Uint8Array | null = null;
+  private lastDepthBytes: Uint8Array | null = null;
+  private lastDepthW = 0;
+  private lastDepthH = 0;
+  private depthTransitionStartMs = 0;
+  private depthTransitionDurationMs = 0;
+  private lastDesktopFovBounds: FovTangentBounds | null = null;
+  private colorTexel = [1 / 1280, 1 / 720];
+
+  private readonly projMat = new Float32Array(16);
+  private readonly viewMat = new Float32Array(16);
+  private readonly anchorModelMat = new Float32Array(16);
+  private readonly skyRayMat = new Float32Array(9);
+  private readonly rayScratch = new Float32Array(30);
+  private cachedCssWidth = 0;
+  private cachedCssHeight = 0;
+  private hasObservedResize = false;
+  private readonly resizeObserver: ResizeObserver | null = null;
+
+  private readonly uScreenProj: WebGLUniformLocation | null;
+  private readonly uScreenView: WebGLUniformLocation | null;
+  private readonly uScreenModel: WebGLUniformLocation | null;
+  private readonly uScreenSize: WebGLUniformLocation | null;
+  private readonly uCropRect: WebGLUniformLocation | null;
+  private readonly uScreenZ: WebGLUniformLocation | null;
+  private readonly uDepthScale: WebGLUniformLocation | null;
+  private readonly uConvergence: WebGLUniformLocation | null;
+  private readonly uCurvature: WebGLUniformLocation | null;
+  private readonly uPopOutScale: WebGLUniformLocation | null;
+  private readonly uEdgeFeather: WebGLUniformLocation | null;
+  private readonly uDepthBlend: WebGLUniformLocation | null;
+  private readonly uDepthContrast: WebGLUniformLocation | null;
+  private readonly uHeadLocalPos: WebGLUniformLocation | null;
+  private readonly uColorTexel: WebGLUniformLocation | null;
+  private readonly uSrSharpen: WebGLUniformLocation | null;
+  private readonly uPortalFeather: WebGLUniformLocation | null;
+  private readonly uScreenBackdrop: WebGLUniformLocation | null;
+  private readonly uArPassthrough: WebGLUniformLocation | null;
+  private readonly uColorTexLoc: WebGLUniformLocation | null;
+  private readonly uGuidedDepthTexLoc: WebGLUniformLocation | null;
+  private readonly uBgInpaintTexLoc: WebGLUniformLocation | null;
+  private readonly uLayerMode: WebGLUniformLocation | null;
+
+  private readonly uJbuColorTexLoc: WebGLUniformLocation | null;
+  private readonly uJbuDepthTexLoc: WebGLUniformLocation | null;
+  private readonly uJbuPrevDepthTexLoc: WebGLUniformLocation | null;
+  private readonly uJbuDepthLerp: WebGLUniformLocation | null;
+  private readonly uJbuDepthTexel: WebGLUniformLocation | null;
+  private readonly uJbuCropRect: WebGLUniformLocation | null;
+
+  private readonly uInpaintSrcTexLoc: WebGLUniformLocation | null;
+  private readonly uInpaintGuidedTexLoc: WebGLUniformLocation | null;
+  private readonly uInpaintTexel: WebGLUniformLocation | null;
+  private readonly uInpaintCropRect: WebGLUniformLocation | null;
+  private readonly uInpaintPassIndex: WebGLUniformLocation | null;
+
+  private readonly uPanelProj: WebGLUniformLocation | null;
+  private readonly uPanelView: WebGLUniformLocation | null;
+  private readonly uPanelModel: WebGLUniformLocation | null;
+  private readonly uPanelOffset: WebGLUniformLocation | null;
+  private readonly uPanelSize: WebGLUniformLocation | null;
+  private readonly uPanelTexLoc: WebGLUniformLocation | null;
+  private readonly uPanelHighlight: WebGLUniformLocation | null;
+
+  private readonly uRayProj: WebGLUniformLocation | null;
+  private readonly uRayView: WebGLUniformLocation | null;
+
+  private readonly uEnvSkyRayMat: WebGLUniformLocation | null;
+  private readonly uEnvTexLoc: WebGLUniformLocation | null;
+  private readonly uEnvAmbTexLoc: WebGLUniformLocation | null;
+  private readonly uEnvMode: WebGLUniformLocation | null;
+  private readonly uEnvScreenForward: WebGLUniformLocation | null;
+  private readonly uEnvEyeRelPos: WebGLUniformLocation | null;
+
+  private readonly uAmbColorTexLoc: WebGLUniformLocation | null;
+  private readonly uAmbPrevTexLoc: WebGLUniformLocation | null;
+  private readonly uAmbCropRect: WebGLUniformLocation | null;
+  private readonly uAmbAlpha: WebGLUniformLocation | null;
+
+  private previewMode: PreviewMode;
+  private depthScale: number;
+  private curvature: number;
+  private convergence: number;
+  private comfortMode: boolean;
+  private depthPreset: DepthPreset;
+  private superResolution: SuperResolutionMode;
+  private vrEnvironment: VrEnvironmentMode;
+  private screenDistance: number;
+  private cropRect: NormalizedRect;
+
+  private mediaAspect = 16 / 9;
+  private firstDepthAtMs: number | null = null;
+  private depthTexel = [1 / 252, 1 / 140];
+
+  private yaw = 0;
+  private pitch = 0;
+  private targetYaw = 0;
+  private targetPitch = 0;
+  private isDragging = false;
+  private activePointerId: number | null = null;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+
+  private readonly gridCols: number;
+  private readonly gridRows: number;
+  private rafId: number | null = null;
+  private xrSession: XRSession | null = null;
+  private xrMode: XrSessionMode | null = null;
+  private xrRefSpace: XRReferenceSpace | null = null;
+  private xrAnchor: VrAnchor | null = null;
+  private xrFramesPresented = 0;
+  private hoverControlId: XrControlId | null = null;
+  private seekHoverFrac: number | null = null;
+  private hoverHitLocal: { x: number; y: number; z: number } | null = null;
+  private hudVisible = true;
+  private hudLastInteractionMs = 0;
+  private wakeSuppressUntilMs = 0;
+  private lastNativeSelectMs = -10000;
+  private readonly wakeSuppressedSources = new WeakSet<XRInputSource>();
+  private readonly prevGamepadButtons = new WeakMap<XRInputSource, boolean[]>();
+  private videoHudState: XrVideoHudState = {
+    hasVideo: false,
+    paused: true,
+    currentTime: 0,
+    duration: 0,
+    canSeek: false,
+  };
+  private cachedXrPanels: XrControlPanel[] = [];
+  private cachedPanelsDist = -1;
+  private cachedPanelsHasVideo = false;
+  private controllerRays: Array<[number, number, number, number, number, number]> = [];
+  private disposed = false;
+
+  private readonly onBeforeFrame?: () => void;
+  private readonly onXrStateChange?: (inXr: boolean, message?: string) => void;
+  private readonly onExitRequested?: () => void;
+  private readonly onVideoAction?: (action: XrVideoAction) => void;
+  private readonly onDepthChange?: (patch: XrDepthChangePatch) => void;
+  private readonly onSrModeChange?: (mode: SuperResolutionMode) => void;
+  private readonly onVrEnvironmentChange?: (mode: VrEnvironmentMode) => void;
+  private readonly onXrPoseUpdate?: (pose: XrAudioPose) => void;
+  private readonly onXrVisibilityChange?: (state: 'visible' | 'visible-blurred' | 'hidden') => void;
+  private readonly cleanupPointerListeners: () => void;
+
+  constructor(options: SpatialRendererOptions) {
+    this.canvas = options.canvas;
+    this.previewMode = options.previewMode;
+    this.depthScale = options.depthScale;
+    this.curvature = options.curvature;
+    this.convergence = options.convergence;
+    this.comfortMode = options.comfortMode ?? false;
+    this.depthPreset = options.depthPreset ?? 'portrait';
+    this.superResolution = options.superResolution ?? 'gpu';
+    this.vrEnvironment = options.vrEnvironment ?? 'ambient';
+    this.screenDistance = options.screenDistance ?? 2.7;
+    this.cropRect = options.cropRect ?? { x: 0, y: 0, width: 1, height: 1 };
+    this.onBeforeFrame = options.onBeforeFrame;
+    this.onXrStateChange = options.onXrStateChange;
+    this.onExitRequested = options.onExitRequested;
+    this.onVideoAction = options.onVideoAction;
+    this.onDepthChange = options.onDepthChange;
+    this.onSrModeChange = options.onSrModeChange;
+    this.onVrEnvironmentChange = options.onVrEnvironmentChange;
+    this.onXrPoseUpdate = options.onXrPoseUpdate;
+    this.onXrVisibilityChange = options.onXrVisibilityChange;
+
+    const { platform, hardwareConcurrency } = getPlatformRuntimeInfo();
+    const grid = computeOptimalMeshGrid(platform, hardwareConcurrency);
+    this.gridCols = grid.cols;
+    this.gridRows = grid.rows;
+
+    const gl =
+      this.canvas.getContext('webgl2', {
+        alpha: true,
+        antialias: true,
+        powerPreference: 'high-performance',
+        xrCompatible: true,
+      }) ??
+      this.canvas.getContext('webgl2', {
+        alpha: true,
+        antialias: true,
+      });
+    if (!gl) {
+      throw new Error('WebGL2 context unavailable');
+    }
+    this.gl = gl;
+
+    this.screenProgram = linkProgram(gl, SCREEN_VERT, SCREEN_FRAG);
+    this.panelProgram = linkProgram(gl, PANEL_VERT, PANEL_FRAG);
+    this.rayProgram = linkProgram(gl, RAY_VERT, RAY_FRAG);
+    this.envProgram = linkProgram(gl, ENV_VERT, ENV_FRAG);
+    this.jbuProgram = linkProgram(gl, FULLSCREEN_UV_VERT, JBU_GUIDED_DEPTH_FRAG);
+    this.inpaintProgram = linkProgram(gl, FULLSCREEN_UV_VERT, BG_INPAINT_FRAG);
+    this.envAmbProgram = linkProgram(gl, FULLSCREEN_UV_VERT, ENV_AMB_EMA_FRAG);
+
+    this.uScreenProj = gl.getUniformLocation(this.screenProgram, 'uProj');
+    this.uScreenView = gl.getUniformLocation(this.screenProgram, 'uView');
+    this.uScreenModel = gl.getUniformLocation(this.screenProgram, 'uModel');
+    this.uScreenSize = gl.getUniformLocation(this.screenProgram, 'uScreenSize');
+    this.uCropRect = gl.getUniformLocation(this.screenProgram, 'uCropRect');
+    this.uScreenZ = gl.getUniformLocation(this.screenProgram, 'uScreenZ');
+    this.uDepthScale = gl.getUniformLocation(this.screenProgram, 'uDepthScale');
+    this.uConvergence = gl.getUniformLocation(this.screenProgram, 'uConvergence');
+    this.uCurvature = gl.getUniformLocation(this.screenProgram, 'uCurvature');
+    this.uPopOutScale = gl.getUniformLocation(this.screenProgram, 'uPopOutScale');
+    this.uEdgeFeather = gl.getUniformLocation(this.screenProgram, 'uEdgeFeather');
+    this.uDepthBlend = gl.getUniformLocation(this.screenProgram, 'uDepthBlend');
+    this.uDepthContrast = gl.getUniformLocation(this.screenProgram, 'uDepthContrast');
+    this.uHeadLocalPos = gl.getUniformLocation(this.screenProgram, 'uHeadLocalPos');
+    this.uColorTexel = gl.getUniformLocation(this.screenProgram, 'uColorTexel');
+    this.uSrSharpen = gl.getUniformLocation(this.screenProgram, 'uSrSharpen');
+    this.uPortalFeather = gl.getUniformLocation(this.screenProgram, 'uPortalFeather');
+    this.uScreenBackdrop = gl.getUniformLocation(this.screenProgram, 'uBackdropColor');
+    this.uArPassthrough = gl.getUniformLocation(this.screenProgram, 'uArPassthrough');
+    this.uColorTexLoc = gl.getUniformLocation(this.screenProgram, 'uColorTex');
+    this.uGuidedDepthTexLoc = gl.getUniformLocation(this.screenProgram, 'uGuidedDepthTex');
+    this.uBgInpaintTexLoc = gl.getUniformLocation(this.screenProgram, 'uBgInpaintTex');
+    this.uLayerMode = gl.getUniformLocation(this.screenProgram, 'uLayerMode');
+
+    this.uJbuColorTexLoc = gl.getUniformLocation(this.jbuProgram, 'uColorTex');
+    this.uJbuDepthTexLoc = gl.getUniformLocation(this.jbuProgram, 'uDepthTex');
+    this.uJbuPrevDepthTexLoc = gl.getUniformLocation(this.jbuProgram, 'uPrevDepthTex');
+    this.uJbuDepthLerp = gl.getUniformLocation(this.jbuProgram, 'uDepthLerp');
+    this.uJbuDepthTexel = gl.getUniformLocation(this.jbuProgram, 'uDepthTexel');
+    this.uJbuCropRect = gl.getUniformLocation(this.jbuProgram, 'uCropRect');
+
+    this.uInpaintSrcTexLoc = gl.getUniformLocation(this.inpaintProgram, 'uSrcTex');
+    this.uInpaintGuidedTexLoc = gl.getUniformLocation(this.inpaintProgram, 'uGuidedDepthTex');
+    this.uInpaintTexel = gl.getUniformLocation(this.inpaintProgram, 'uTexel');
+    this.uInpaintCropRect = gl.getUniformLocation(this.inpaintProgram, 'uCropRect');
+    this.uInpaintPassIndex = gl.getUniformLocation(this.inpaintProgram, 'uPassIndex');
+
+    this.uPanelProj = gl.getUniformLocation(this.panelProgram, 'uProj');
+    this.uPanelView = gl.getUniformLocation(this.panelProgram, 'uView');
+    this.uPanelModel = gl.getUniformLocation(this.panelProgram, 'uModel');
+    this.uPanelOffset = gl.getUniformLocation(this.panelProgram, 'uOffset');
+    this.uPanelSize = gl.getUniformLocation(this.panelProgram, 'uPanelSize');
+    this.uPanelTexLoc = gl.getUniformLocation(this.panelProgram, 'uPanelTex');
+    this.uPanelHighlight = gl.getUniformLocation(this.panelProgram, 'uHighlight');
+
+    this.uRayProj = gl.getUniformLocation(this.rayProgram, 'uProj');
+    this.uRayView = gl.getUniformLocation(this.rayProgram, 'uView');
+
+    this.uEnvSkyRayMat = gl.getUniformLocation(this.envProgram, 'uSkyRayMat');
+    this.uEnvTexLoc = gl.getUniformLocation(this.envProgram, 'uEnvTex');
+    this.uEnvAmbTexLoc = gl.getUniformLocation(this.envProgram, 'uAmbTex');
+    this.uEnvMode = gl.getUniformLocation(this.envProgram, 'uEnvMode');
+    this.uEnvScreenForward = gl.getUniformLocation(this.envProgram, 'uScreenForward');
+    this.uEnvEyeRelPos = gl.getUniformLocation(this.envProgram, 'uEyeRelPos');
+
+    this.uAmbColorTexLoc = gl.getUniformLocation(this.envAmbProgram, 'uColorTex');
+    this.uAmbPrevTexLoc = gl.getUniformLocation(this.envAmbProgram, 'uPrevAmbTex');
+    this.uAmbCropRect = gl.getUniformLocation(this.envAmbProgram, 'uCropRect');
+    this.uAmbAlpha = gl.getUniformLocation(this.envAmbProgram, 'uAmbAlpha');
+
+    const { vao, vbo, ebo, indexCount } = this.createScreenMesh(gl);
+    this.screenVao = vao;
+    this.screenVbo = vbo;
+    this.screenEbo = ebo;
+    this.screenIndexCount = indexCount;
+    const panelMesh = this.createPanelMesh(gl);
+    this.panelVao = panelMesh.vao;
+    this.panelVbo = panelMesh.vbo;
+    const { rayVao, rayVbo } = this.createRayMesh(gl);
+    this.rayVao = rayVao;
+    this.rayVbo = rayVbo;
+    const envMesh = this.createEnvMesh(gl);
+    this.envVao = envMesh.vao;
+    this.envVbo = envMesh.vbo;
+
+    this.colorTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    // Trilinear mipmapping + 8x anisotropic filtering eliminates sub-pixel aliasing shimmer
+    // when high-resolution 1080p/4K video moves smoothly under 6DoF head motion.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    applyAnisotropicFiltering(gl, 8);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      2,
+      2,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([15, 23, 42, 255, 15, 23, 42, 255, 15, 23, 42, 255, 15, 23, 42, 255]),
+    );
+    gl.generateMipmap(gl.TEXTURE_2D);
+
+    this.depthTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.R8,
+      2,
+      2,
+      0,
+      gl.RED,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([128, 128, 128, 128]),
+    );
+
+    this.panelCanvas = document.createElement('canvas');
+    this.seekCanvas = document.createElement('canvas');
+    this.recenterPanelTex = createPanelTexture(gl);
+    this.exitPanelTex = createPanelTexture(gl);
+    this.dockBgPanelTex = createPanelTexture(gl);
+    this.reticleTex = createPanelTexture(gl);
+    drawReticleOnCanvas(this.panelCanvas);
+    uploadCanvasToPanelTexture(gl, this.reticleTex, this.panelCanvas);
+    this.prevPanelTex = createPanelTexture(gl);
+    this.backPanelTex = createPanelTexture(gl);
+    this.playPausePanelTex = createPanelTexture(gl);
+    this.fwdPanelTex = createPanelTexture(gl);
+    this.nextPanelTex = createPanelTexture(gl);
+    this.seekBarPanelTex = createPanelTexture(gl);
+    this.srModePanelTex = createPanelTexture(gl);
+    this.envModePanelTex = createPanelTexture(gl);
+    this.depthPresetPanelTex = createPanelTexture(gl);
+    this.depthMinusPanelTex = createPanelTexture(gl);
+    this.depthPlusPanelTex = createPanelTexture(gl);
+    this.depthFocusPanelTex = createPanelTexture(gl);
+    this.prevDepthTex = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE0 + 3);
+    gl.bindTexture(gl.TEXTURE_2D, this.prevDepthTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.R8,
+      2,
+      2,
+      0,
+      gl.RED,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([128, 128, 128, 128]),
+    );
+
+    // Packaged 4K CC0 Venice Sunrise piazza & lagoon IBL on dedicated TEXTURE4 (instant
+    // matching sunrise fallback, upgraded asynchronously to 4096x2048 assets/venice_sunrise_ibl.jpg).
+    this.envTex = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE0 + 4);
+    gl.bindTexture(gl.TEXTURE_2D, this.envTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      64,
+      32,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      generateFallbackIblRgba(64, 32),
+    );
+    gl.generateMipmap(gl.TEXTURE_2D);
+    void loadPackagedIblImage().then((img) => {
+      if (!img || this.disposed) {
+        return;
+      }
+      gl.activeTexture(gl.TEXTURE0 + 4);
+      gl.bindTexture(gl.TEXTURE_2D, this.envTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      gl.generateMipmap(gl.TEXTURE_2D);
+    });
+
+    // Dedicated 512x288 offscreen FBOs for RGB-guided JBU (TEXTURE5) and 2-step
+    // ping-pong directional background disocclusion inpainting (TEXTURE6 -> TEXTURE7).
+    const createOffscreenTarget = (unit: number): { tex: WebGLTexture; fbo: WebGLFramebuffer } => {
+      const tex = gl.createTexture()!;
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        GUIDED_FBO_W,
+        GUIDED_FBO_H,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        null,
+      );
+      const fbo = gl.createFramebuffer()!;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return { tex, fbo };
+    };
+    const guidedTarget = createOffscreenTarget(5);
+    this.guidedDepthTex = guidedTarget.tex;
+    this.guidedDepthFbo = guidedTarget.fbo;
+    const bgTargetA = createOffscreenTarget(6);
+    this.bgInpaintTexA = bgTargetA.tex;
+    this.bgInpaintFboA = bgTargetA.fbo;
+    const bgTargetB = createOffscreenTarget(7);
+    this.bgInpaintTexB = bgTargetB.tex;
+    this.bgInpaintFboB = bgTargetB.fbo;
+
+    // Tiny 16x8 ping-pong ambient mood buffers (TEXTURE8 <-> TEXTURE9) initialized to calm
+    // slate so Adaptive Ambient Mood starts serene immediately before first video upload.
+    const initAmbPixels = new Uint8Array(ENV_AMB_W * ENV_AMB_H * 4);
+    for (let i = 0; i < initAmbPixels.length; i += 4) {
+      initAmbPixels[i] = 28;
+      initAmbPixels[i + 1] = 34;
+      initAmbPixels[i + 2] = 48;
+      initAmbPixels[i + 3] = 255;
+    }
+    const createAmbTarget = (unit: number): { tex: WebGLTexture; fbo: WebGLFramebuffer } => {
+      const tex = gl.createTexture()!;
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        ENV_AMB_W,
+        ENV_AMB_H,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        initAmbPixels,
+      );
+      const fbo = gl.createFramebuffer()!;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return { tex, fbo };
+    };
+    const ambA = createAmbTarget(8);
+    this.envAmbTexA = ambA.tex;
+    this.envAmbFboA = ambA.fbo;
+    const ambB = createAmbTarget(9);
+    this.envAmbTexB = ambB.tex;
+    this.envAmbFboB = ambB.fbo;
+
+    this.cachedCssWidth = this.canvas.clientWidth;
+    this.cachedCssHeight = this.canvas.clientHeight;
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const box = entry.contentRect;
+          if (box.width > 0 && box.height > 0) {
+            this.cachedCssWidth = box.width;
+            this.cachedCssHeight = box.height;
+            this.hasObservedResize = true;
+          }
+        }
+      });
+      this.resizeObserver.observe(this.canvas);
+    }
+
+    this.cleanupPointerListeners = this.attachPointerOrbit();
+    this.startDesktopLoop();
+  }
+
+  private createScreenMesh(gl: WebGL2RenderingContext): {
+    vao: WebGLVertexArrayObject;
+    vbo: WebGLBuffer;
+    ebo: WebGLBuffer;
+    indexCount: number;
+  } {
+    const cols = this.gridCols;
+    const rows = this.gridRows;
+    const vertCount = (cols + 1) * (rows + 1);
+    const uvs = new Float32Array(vertCount * 2);
+    let ptr = 0;
+    for (let y = 0; y <= rows; y++) {
+      const v = y / rows;
+      for (let x = 0; x <= cols; x++) {
+        uvs[ptr++] = x / cols;
+        uvs[ptr++] = v;
+      }
+    }
+
+    const indices = new Uint16Array(cols * rows * 6);
+    let iPtr = 0;
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const i0 = y * (cols + 1) + x;
+        const i1 = i0 + 1;
+        const i2 = i0 + (cols + 1);
+        const i3 = i2 + 1;
+        indices[iPtr++] = i0;
+        indices[iPtr++] = i2;
+        indices[iPtr++] = i1;
+        indices[iPtr++] = i1;
+        indices[iPtr++] = i2;
+        indices[iPtr++] = i3;
+      }
+    }
+
+    const vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+
+    const vbo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, uvs, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    const ebo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+
+    gl.bindVertexArray(null);
+    return { vao, vbo, ebo, indexCount: indices.length };
+  }
+
+  private createPanelMesh(gl: WebGL2RenderingContext): {
+    vao: WebGLVertexArrayObject;
+    vbo: WebGLBuffer;
+  } {
+    const verts = new Float32Array([
+      -0.5, -0.5, 0, 1, 0.5, -0.5, 1, 1, -0.5, 0.5, 0, 0, 0.5, 0.5, 1, 0,
+    ]);
+    const vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+    const vbo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+    gl.bindVertexArray(null);
+    return { vao, vbo };
+  }
+
+  private createEnvMesh(gl: WebGL2RenderingContext): {
+    vao: WebGLVertexArrayObject;
+    vbo: WebGLBuffer;
+  } {
+    // Fullscreen triangle covering NDC [-1, 1] x [-1, 1] with an explicit VBO
+    // so every WebGL2/ANGLE/Vulkan driver renders full 360-degree coverage reliably.
+    const verts = new Float32Array([-1, -1, 3, -1, -1, 3]);
+    const vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+    const vbo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return { vao, vbo };
+  }
+
+  private createRayMesh(gl: WebGL2RenderingContext): {
+    rayVao: WebGLVertexArrayObject;
+    rayVbo: WebGLBuffer;
+  } {
+    const rayVao = gl.createVertexArray()!;
+    gl.bindVertexArray(rayVao);
+    const rayVbo = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, rayVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, 30 * 4, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
+    gl.bindVertexArray(null);
+    return { rayVao, rayVbo };
+  }
+
+  private attachPointerOrbit(): () => void {
+    const onDown = (e: PointerEvent) => {
+      if (this.activePointerId !== null) {
+        return;
+      }
+      this.activePointerId = e.pointerId;
+      this.isDragging = true;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      try {
+        this.canvas.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unsupported in emulated environments.
+      }
+    };
+    const onMove = (e: PointerEvent) => {
+      if (this.isDragging) {
+        if (this.activePointerId !== null && e.pointerId !== this.activePointerId) {
+          return;
+        }
+        const dx = e.clientX - this.lastPointerX;
+        const dy = e.clientY - this.lastPointerY;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+        this.targetYaw = Math.max(-0.28, Math.min(0.28, this.targetYaw + dx * 0.0022));
+        this.targetPitch = Math.max(-0.18, Math.min(0.18, this.targetPitch - dy * 0.0022));
+      } else if (e.pointerType === 'mouse' || !e.pointerType) {
+        const rect = this.canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const nx = (e.clientX - rect.left) / rect.width - 0.5;
+          const ny = (e.clientY - rect.top) / rect.height - 0.5;
+          this.targetYaw = nx * 0.12;
+          this.targetPitch = -ny * 0.08;
+        }
+      }
+    };
+    const onUp = (e: PointerEvent) => {
+      if (this.activePointerId === null || e.pointerId === this.activePointerId) {
+        this.isDragging = false;
+        this.activePointerId = null;
+        try {
+          if (this.canvas.hasPointerCapture(e.pointerId)) {
+            this.canvas.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // Ignore release failures.
+        }
+      }
+    };
+    this.canvas.addEventListener('pointerdown', onDown);
+    this.canvas.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      this.canvas.removeEventListener('pointerdown', onDown);
+      this.canvas.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }
+
+  public updateColorTexture(source: TexImageSource, width: number, height: number): void {
+    if (this.disposed || width <= 0 || height <= 0) {
+      return;
+    }
+    const texSpan = traceStart('AS:gl.updateColorTexture', 'AutoSpatializer: Renderer');
+    const croppedW = width * this.cropRect.width;
+    const croppedH = height * this.cropRect.height;
+    this.mediaAspect = Math.max(0.25, Math.min(4, croppedW / Math.max(1, croppedH)));
+
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    const subImage = this.colorTexW === width && this.colorTexH === height;
+    if (subImage) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      this.colorTexW = width;
+      this.colorTexH = height;
+    }
+    gl.generateMipmap(gl.TEXTURE_2D);
+    this.colorTexel = [1 / width, 1 / height];
+    this.guidedBuffersDirty = true;
+    if (!this.envAmbSeeded) {
+      this.envAmbSeeded = true;
+      this.envAmbSnapNext = true;
+      this.envAmbActiveFrames = 1;
+    } else {
+      this.envAmbActiveFrames = 45;
+    }
+    if (texSpan) {
+      traceEnd(texSpan, [
+        ['width', width],
+        ['height', height],
+        ['subImage', subImage],
+      ]);
+    }
+  }
+
+  public updateDepthMap(depth: Uint8Array, width: number, height: number, transitionMs = 0): void {
+    if (this.disposed || width <= 0 || height <= 0) {
+      return;
+    }
+    const depthSpan = traceStart('AS:gl.updateDepthMap', 'AutoSpatializer: Renderer');
+    const gl = this.gl;
+
+    let useTransition = false;
+    if (
+      transitionMs > 0 &&
+      this.lastDepthBytes &&
+      this.lastDepthW === width &&
+      this.lastDepthH === height &&
+      this.lastDepthBytes.length === depth.length
+    ) {
+      const len = depth.length;
+      const stride = Math.max(1, (len / 256) | 0);
+      let diffSum = 0;
+      let diffN = 0;
+      for (let i = 0; i < len; i += stride) {
+        diffSum += Math.abs(depth[i] - this.lastDepthBytes[i]);
+        diffN++;
+      }
+      const mad = diffN > 0 ? diffSum / diffN : 0;
+      useTransition = mad <= 48;
+    }
+
+    if (useTransition && this.lastDepthBytes) {
+      // Evaluate the exact currently-displayed depth lerp so rapid overlapping depth
+      // updates remain C0-continuous with zero backward/forward depth snaps.
+      let activeLerp = 1.0;
+      if (this.depthTransitionDurationMs > 0) {
+        const elapsed = performance.now() - this.depthTransitionStartMs;
+        const t = Math.max(0, Math.min(1, elapsed / this.depthTransitionDurationMs));
+        const inv = 1 - t;
+        activeLerp = 1 - inv * inv * inv;
+      }
+      this.prevDepthBytes = computeContinuousTransitionStart(
+        this.prevDepthBytes,
+        this.lastDepthBytes,
+        activeLerp,
+        this.prevDepthBytes ?? undefined,
+      );
+      gl.activeTexture(gl.TEXTURE0 + 3);
+      gl.bindTexture(gl.TEXTURE_2D, this.prevDepthTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      if (this.prevDepthTexW === width && this.prevDepthTexH === height) {
+        gl.texSubImage2D(
+          gl.TEXTURE_2D,
+          0,
+          0,
+          0,
+          width,
+          height,
+          gl.RED,
+          gl.UNSIGNED_BYTE,
+          this.prevDepthBytes,
+        );
+      } else {
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.R8,
+          width,
+          height,
+          0,
+          gl.RED,
+          gl.UNSIGNED_BYTE,
+          this.prevDepthBytes,
+        );
+        this.prevDepthTexW = width;
+        this.prevDepthTexH = height;
+      }
+      this.depthTransitionStartMs = performance.now();
+      this.depthTransitionDurationMs = transitionMs;
+    } else {
+      this.depthTransitionDurationMs = 0;
+      if (!this.prevDepthBytes || this.prevDepthBytes.length !== depth.length) {
+        this.prevDepthBytes = new Uint8Array(depth);
+      } else {
+        this.prevDepthBytes.set(depth);
+      }
+    }
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const subImage = this.depthTexW === width && this.depthTexH === height;
+    if (subImage) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, depth);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, depth);
+      this.depthTexW = width;
+      this.depthTexH = height;
+    }
+    if (!this.lastDepthBytes || this.lastDepthBytes.length !== depth.length) {
+      this.lastDepthBytes = new Uint8Array(depth);
+    } else {
+      this.lastDepthBytes.set(depth);
+    }
+    this.lastDepthW = width;
+    this.lastDepthH = height;
+
+    this.depthTexel = [1 / width, 1 / height];
+    this.guidedBuffersDirty = true;
+    if (this.firstDepthAtMs === null) {
+      this.firstDepthAtMs = performance.now();
+    }
+    if (depthSpan) {
+      traceEnd(depthSpan, [
+        ['width', width],
+        ['height', height],
+        ['subImage', subImage],
+      ]);
+    }
+  }
+
+  public setParams(params: {
+    previewMode?: PreviewMode;
+    depthScale?: number;
+    curvature?: number;
+    convergence?: number;
+    comfortMode?: boolean;
+    depthPreset?: DepthPreset;
+    superResolution?: SuperResolutionMode;
+    vrEnvironment?: VrEnvironmentMode;
+    screenDistance?: number;
+    cropRect?: NormalizedRect;
+  }): void {
+    if (params.previewMode !== undefined) this.previewMode = params.previewMode;
+    if (params.depthScale !== undefined) this.depthScale = params.depthScale;
+    if (params.curvature !== undefined) this.curvature = params.curvature;
+    if (params.convergence !== undefined) this.convergence = params.convergence;
+    if (params.comfortMode !== undefined) this.comfortMode = params.comfortMode;
+    if (params.depthPreset !== undefined) this.depthPreset = params.depthPreset;
+    if (params.superResolution !== undefined) this.superResolution = params.superResolution;
+    if (params.vrEnvironment !== undefined) {
+      this.vrEnvironment = params.vrEnvironment;
+      if (params.vrEnvironment === 'ambient' && this.envAmbSeeded) {
+        this.envAmbActiveFrames = Math.max(this.envAmbActiveFrames, 2);
+      }
+    }
+    if (params.screenDistance !== undefined) this.screenDistance = params.screenDistance;
+    if (params.cropRect !== undefined) this.cropRect = params.cropRect;
+  }
+
+  public updateVideoHudState(state: XrVideoHudState): void {
+    this.videoHudState = state;
+  }
+
+  public recenter(): void {
+    this.xrAnchor = null;
+  }
+
+  public get isInXr(): boolean {
+    return this.xrSession !== null;
+  }
+
+  public get xrFramesRendered(): number {
+    return this.xrFramesPresented;
+  }
+
+  public get isHudVisible(): boolean {
+    return this.hudVisible;
+  }
+
+  /**
+   * Probes `immersive-vr` (Linux/Windows OpenXR & Android XR/Quest/Cardboard) and falls
+   * back to `immersive-ar` (Android ARCore Chrome) when VR is unavailable.
+   */
+  public static async detectBestXrMode(): Promise<XrSessionMode | null> {
+    if (typeof navigator === 'undefined' || !('xr' in navigator) || !navigator.xr) {
+      return null;
+    }
+    const vr = await navigator.xr.isSessionSupported('immersive-vr').catch(() => false);
+    if (vr) {
+      return selectPreferredXrMode({ vr: true, ar: false });
+    }
+    const ar = await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
+    return selectPreferredXrMode({ vr: false, ar });
+  }
+
+  /**
+   * Synchronously invokes `navigator.xr.requestSession` directly inside a user click
+   * gesture before any async IPC, screenshot capture, or WebGL2 shader compilation so
+   * Chromium never loses transient user activation on cold first-click WebXR entry.
+   */
+  public static preRequestXrSession(
+    preferredMode?: XrSessionMode | null,
+  ): PreRequestedXrSession | null {
+    if (typeof navigator === 'undefined' || !('xr' in navigator) || !navigator.xr) {
+      return null;
+    }
+    const mode: XrSessionMode = preferredMode ?? 'immersive-vr';
+    let rawPromise: Promise<XRSession>;
+    try {
+      rawPromise = navigator.xr.requestSession(mode, {
+        optionalFeatures: ['local-floor', 'bounded-floor'],
+      });
+    } catch (error) {
+      return { mode, promise: Promise.resolve({ session: null, error }) };
+    }
+    const promise = rawPromise.then(
+      (session) => ({ session }),
+      (error) => ({ session: null, error }),
+    );
+    return { mode, promise };
+  }
+
+  public async enterXr(
+    preferredMode?: XrSessionMode,
+    preRequested?: PreRequestedXrSession | null,
+  ): Promise<void> {
+    if (this.disposed || this.xrSession) {
+      if (preRequested) {
+        void preRequested.promise.then((r) => r.session?.end().catch(() => {}));
+      }
+      return;
+    }
+    if (!('xr' in navigator) || !navigator.xr) {
+      throw new Error('WebXR unavailable in this page context');
+    }
+
+    let mode: XrSessionMode | null = preferredMode ?? null;
+    let session: XRSession | null = null;
+    let preError: unknown = null;
+
+    if (preRequested) {
+      const preResult = await preRequested.promise;
+      if (preResult.session) {
+        if (!mode || mode === preRequested.mode) {
+          mode = preRequested.mode;
+          session = preResult.session;
+        } else {
+          await preResult.session.end().catch(() => {});
+        }
+      } else {
+        preError = preResult.error;
+      }
+    }
+
+    if (this.disposed) {
+      await session?.end().catch(() => {});
+      return;
+    }
+
+    if (!session) {
+      // Request WebXR synchronously BEFORE any async `isSessionSupported()` probe so
+      // transient user activation is never lost; only probe fallback modes (e.g. Android
+      // `immersive-ar`) if the initial synchronous request rejects with NotSupportedError.
+      const initialMode: XrSessionMode = mode ?? 'immersive-vr';
+      mode = initialMode;
+      const preErrName = preError instanceof Error ? preError.name : '';
+      if (
+        preRequested &&
+        preRequested.mode === mode &&
+        (preErrName === 'SecurityError' || preErrName === 'NotAllowedError')
+      ) {
+        throw preError;
+      }
+      try {
+        session = await navigator.xr.requestSession(mode, {
+          optionalFeatures: ['local-floor', 'bounded-floor'],
+        });
+      } catch (firstErr) {
+        const firstName = firstErr instanceof Error ? firstErr.name : '';
+        if (firstName === 'SecurityError' || firstName === 'NotAllowedError') {
+          throw firstErr;
+        }
+        const detectedMode = await SpatialRenderer.detectBestXrMode();
+        if (!detectedMode) {
+          throw firstErr;
+        }
+        mode = detectedMode;
+        if (detectedMode !== initialMode) {
+          try {
+            session = await navigator.xr.requestSession(detectedMode, {
+              optionalFeatures: ['local-floor', 'bounded-floor'],
+            });
+          } catch {
+            session = await navigator.xr.requestSession(detectedMode);
+          }
+        } else {
+          session = await navigator.xr.requestSession(detectedMode);
+        }
+      }
+    }
+
+    if (!mode) {
+      mode = 'immersive-vr';
+    }
+
+    if (this.disposed) {
+      await session.end().catch(() => {});
+      return;
+    }
+
+    let endedDuringSetup = false;
+    const onEarlyEnd = () => {
+      endedDuringSetup = true;
+    };
+    session.addEventListener('end', onEarlyEnd);
+
+    if (typeof this.gl.makeXRCompatible === 'function') {
+      try {
+        await this.gl.makeXRCompatible();
+      } catch (err) {
+        if (this.gl.isContextLost()) {
+          await session.end().catch(() => {});
+          throw err;
+        }
+        console.warn(
+          '[AutoSpatializer] makeXRCompatible skipped on single-GPU/polyfill path:',
+          err,
+        );
+      }
+    }
+
+    if (this.disposed || endedDuringSetup) {
+      if (!endedDuringSetup) {
+        await session.end().catch(() => {});
+      }
+      if (endedDuringSetup && !this.disposed) {
+        throw new DOMException('XRSession ended during startup', 'InvalidStateError');
+      }
+      return;
+    }
+
+    this.xrSession = session;
+    this.xrMode = mode;
+    this.xrAnchor = null;
+    this.xrFramesPresented = 0;
+    this.hudVisible = true;
+    this.hudLastInteractionMs = performance.now();
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+
+    const { platform } = getPlatformRuntimeInfo();
+    const nativeScale =
+      typeof XRWebGLLayer.getNativeFramebufferScaleFactor === 'function'
+        ? XRWebGLLayer.getNativeFramebufferScaleFactor(session)
+        : undefined;
+    const maxRbSize =
+      typeof this.gl.MAX_RENDERBUFFER_SIZE === 'number' &&
+      typeof this.gl.getParameter === 'function'
+        ? Number(this.gl.getParameter(this.gl.MAX_RENDERBUFFER_SIZE) || 0)
+        : undefined;
+    const scaleFactor = computeSafeXrScaleFactor(nativeScale, platform, maxRbSize);
+
+    let layer: XRWebGLLayer;
+    try {
+      layer = new XRWebGLLayer(session, this.gl, {
+        framebufferScaleFactor: scaleFactor,
+        alpha: mode === 'immersive-ar',
+        antialias: true,
+        depth: true,
+      });
+    } catch {
+      const fallbackScale = Math.min(1.5, Math.max(1.0, scaleFactor * 0.75));
+      try {
+        layer = new XRWebGLLayer(session, this.gl, {
+          framebufferScaleFactor: fallbackScale,
+          alpha: mode === 'immersive-ar',
+          antialias: true,
+          depth: true,
+        });
+      } catch {
+        layer = new XRWebGLLayer(session, this.gl, {
+          framebufferScaleFactor: 1.0,
+          alpha: mode === 'immersive-ar',
+        });
+      }
+    }
+    await session.updateRenderState({ baseLayer: layer });
+
+    // Request highest comfortable refresh rate (up to 90Hz) when supported to reduce VR flicker.
+    if (
+      session.supportedFrameRates &&
+      session.supportedFrameRates.length > 0 &&
+      typeof session.updateTargetFrameRate === 'function'
+    ) {
+      const rates = Array.from(session.supportedFrameRates).filter(
+        (r) => Number.isFinite(r) && r > 0,
+      );
+      if (rates.length > 0) {
+        const upTo90 = rates.filter((r) => r <= 90);
+        const bestRate = upTo90.length > 0 ? Math.max(...upTo90) : Math.min(...rates);
+        void session.updateTargetFrameRate(bestRate).catch(() => {});
+      }
+    }
+
+    try {
+      this.xrRefSpace = await session.requestReferenceSpace('local-floor');
+    } catch {
+      try {
+        this.xrRefSpace = await session.requestReferenceSpace('local');
+      } catch {
+        this.xrRefSpace = await session.requestReferenceSpace('viewer');
+      }
+    }
+
+    if (this.disposed || endedDuringSetup) {
+      this.xrSession = null;
+      this.xrMode = null;
+      this.xrRefSpace = null;
+      if (!endedDuringSetup) {
+        await session.end().catch(() => {});
+      }
+      if (endedDuringSetup && !this.disposed) {
+        throw new DOMException('XRSession ended during startup', 'InvalidStateError');
+      }
+      return;
+    }
+
+    session.addEventListener('selectstart', (event) => {
+      this.handleXrWakeTrigger(event.inputSource);
+    });
+    session.addEventListener('select', (event) => {
+      this.handleXrSelect(event);
+    });
+    session.addEventListener('selectend', (event) => {
+      this.wakeSuppressedSources.delete(event.inputSource);
+    });
+    session.addEventListener('squeezestart', (event) => {
+      this.handleXrWakeTrigger(event.inputSource);
+    });
+    session.addEventListener('squeeze', (event) => {
+      this.handleXrWakeTrigger(event.inputSource);
+    });
+    session.addEventListener('visibilitychange', () => {
+      const vis = session.visibilityState;
+      if (vis === 'visible' || vis === 'visible-blurred' || vis === 'hidden') {
+        if (vis === 'visible') {
+          this.hudLastInteractionMs = performance.now();
+        }
+        this.onXrVisibilityChange?.(vis);
+      }
+    });
+    session.addEventListener('end', () => {
+      this.xrSession = null;
+      this.xrMode = null;
+      this.xrRefSpace = null;
+      this.xrAnchor = null;
+      this.hoverControlId = null;
+      this.seekHoverFrac = null;
+      this.hoverHitLocal = null;
+      this.controllerRays = [];
+      this.wakeSuppressUntilMs = 0;
+      this.onXrStateChange?.(false);
+      if (!this.disposed) {
+        this.startDesktopLoop();
+      }
+    });
+
+    const modeLabel = mode === 'immersive-ar' ? 'AR' : 'VR';
+    const fbLabel =
+      layer.framebufferWidth && layer.framebufferHeight
+        ? ` (${layer.framebufferWidth}x${layer.framebufferHeight})`
+        : '';
+    this.onXrStateChange?.(true, `WebXR ${modeLabel} session active${fbLabel}`);
+    session.requestAnimationFrame(this.onXrFrame);
+  }
+
+  public async exitXr(): Promise<void> {
+    if (this.xrSession) {
+      try {
+        await this.xrSession.end();
+      } catch {
+        this.xrSession = null;
+        this.xrMode = null;
+      }
+    }
+  }
+
+  private getActiveXrPanels(): XrControlPanel[] {
+    if (
+      this.cachedPanelsDist !== this.screenDistance ||
+      this.cachedPanelsHasVideo !== this.videoHudState.hasVideo
+    ) {
+      this.cachedXrPanels = buildXrControlPanels(this.screenDistance, this.videoHudState.hasVideo);
+      this.cachedPanelsDist = this.screenDistance;
+      this.cachedPanelsHasVideo = this.videoHudState.hasVideo;
+    }
+    return this.cachedXrPanels;
+  }
+
+  private getFocusModeInfo(): { key: string; label: string } {
+    if (this.convergence <= 0.45) {
+      return { key: 'pop', label: 'FOCUS: POP' };
+    }
+    if (this.convergence <= 0.6) {
+      return { key: 'mid', label: 'FOCUS: MID' };
+    }
+    return { key: 'deep', label: 'FOCUS: DEEP' };
+  }
+
+  private refreshDynamicPanelTextures(): void {
+    const gl = this.gl;
+    const panels = this.getActiveXrPanels();
+    const panelById = (id: XrControlId) => panels.find((p) => p.id === id);
+    const modeKey = this.videoHudState.hasVideo ? 'video' : 'img';
+
+    if (this.staticPanelsModeKey !== modeKey) {
+      this.staticPanelsModeKey = modeKey;
+      const drawStatic = (
+        id: XrControlId,
+        tex: WebGLTexture,
+        label: string,
+        fillTop: string,
+        fillBottom: string,
+        stroke: string,
+        icon?: ButtonIconKind,
+      ) => {
+        const p = panelById(id);
+        if (!p) return;
+        const { w, h } = computePanelCanvasSize(p.width, p.height);
+        drawButtonOnCanvas(this.panelCanvas, w, h, label, fillTop, fillBottom, stroke, icon);
+        uploadCanvasToPanelTexture(gl, tex, this.panelCanvas, this.panelTexSizes);
+      };
+
+      const dock = panelById('dock-bg');
+      if (dock) {
+        const { w, h } = computePanelCanvasSize(dock.width, dock.height);
+        drawDockBackdropOnCanvas(this.panelCanvas, w, h);
+        uploadCanvasToPanelTexture(gl, this.dockBgPanelTex, this.panelCanvas, this.panelTexSizes);
+      }
+
+      drawStatic(
+        'recenter',
+        this.recenterPanelTex,
+        this.videoHudState.hasVideo ? 'CENTER' : 'RECENTER',
+        '#334155',
+        '#1e293b',
+        'rgba(148, 163, 184, 0.72)',
+        'recenter',
+      );
+      drawStatic(
+        'exit',
+        this.exitPanelTex,
+        this.videoHudState.hasVideo ? 'EXIT' : 'EXIT SPATIALIZE',
+        '#dc2626',
+        '#991b1b',
+        'rgba(254, 202, 202, 0.88)',
+        'exit',
+      );
+      drawStatic(
+        'depth-minus',
+        this.depthMinusPanelTex,
+        '3D -',
+        '#334155',
+        '#1e293b',
+        'rgba(148, 163, 184, 0.55)',
+      );
+      drawStatic(
+        'depth-plus',
+        this.depthPlusPanelTex,
+        '3D +',
+        '#334155',
+        '#1e293b',
+        'rgba(148, 163, 184, 0.55)',
+      );
+      drawStatic(
+        'video-prev',
+        this.prevPanelTex,
+        'PREV',
+        '#334155',
+        '#1e293b',
+        'rgba(148, 163, 184, 0.55)',
+        'prev',
+      );
+      drawStatic(
+        'video-back',
+        this.backPanelTex,
+        '-10s',
+        '#334155',
+        '#1e293b',
+        'rgba(148, 163, 184, 0.55)',
+        'back',
+      );
+      drawStatic(
+        'video-fwd',
+        this.fwdPanelTex,
+        '+10s',
+        '#334155',
+        '#1e293b',
+        'rgba(148, 163, 184, 0.55)',
+        'fwd',
+      );
+      drawStatic(
+        'video-next',
+        this.nextPanelTex,
+        'NEXT',
+        '#334155',
+        '#1e293b',
+        'rgba(148, 163, 184, 0.55)',
+        'next',
+      );
+      this.srModeDirtyKey = '';
+      this.envModeDirtyKey = '';
+      this.depthPresetDirtyKey = '';
+      this.depthFocusDirtyKey = '';
+      this.playPauseDirtyKey = '';
+      this.seekDirtyKey = '';
+    }
+
+    const srKey = `${modeKey}:${this.superResolution}`;
+    if (this.srModeDirtyKey !== srKey) {
+      this.srModeDirtyKey = srKey;
+      const srPanel = panelById('sr-mode');
+      if (srPanel) {
+        const { w, h } = computePanelCanvasSize(srPanel.width, srPanel.height);
+        const srLabel =
+          this.superResolution === 'ai'
+            ? 'SR: AI 2X'
+            : this.superResolution === 'gpu'
+              ? 'SR: GPU'
+              : 'SR: OFF';
+        const isOn = this.superResolution !== 'off';
+        drawButtonOnCanvas(
+          this.panelCanvas,
+          w,
+          h,
+          srLabel,
+          isOn ? '#0284c7' : '#334155',
+          isOn ? '#0369a1' : '#1e293b',
+          isOn ? '#7dd3fc' : 'rgba(148, 163, 184, 0.55)',
+          'sr',
+        );
+        uploadCanvasToPanelTexture(gl, this.srModePanelTex, this.panelCanvas, this.panelTexSizes);
+      }
+    }
+
+    const envKey = `${modeKey}:${this.vrEnvironment}`;
+    if (this.envModeDirtyKey !== envKey) {
+      this.envModeDirtyKey = envKey;
+      const envPanel = panelById('env-mode');
+      if (envPanel) {
+        const { w, h } = computePanelCanvasSize(envPanel.width, envPanel.height);
+        const envLabel =
+          this.vrEnvironment === 'ambient'
+            ? 'ENV: AMBIENT'
+            : this.vrEnvironment === 'void'
+              ? 'ENV: VOID'
+              : 'ENV: VENICE';
+        const fillTop =
+          this.vrEnvironment === 'ambient'
+            ? '#4f46e5'
+            : this.vrEnvironment === 'void'
+              ? '#334155'
+              : '#b45309';
+        const fillBottom =
+          this.vrEnvironment === 'ambient'
+            ? '#3730a3'
+            : this.vrEnvironment === 'void'
+              ? '#1e293b'
+              : '#78350f';
+        const stroke =
+          this.vrEnvironment === 'ambient'
+            ? '#a5b4fc'
+            : this.vrEnvironment === 'void'
+              ? 'rgba(148, 163, 184, 0.72)'
+              : '#fcd34d';
+        drawButtonOnCanvas(this.panelCanvas, w, h, envLabel, fillTop, fillBottom, stroke);
+        uploadCanvasToPanelTexture(gl, this.envModePanelTex, this.panelCanvas, this.panelTexSizes);
+      }
+    }
+
+    const presetCfg = getDepthPresetConfig(this.depthPreset);
+    const presetKey = `${modeKey}:${presetCfg.id}`;
+    if (this.depthPresetDirtyKey !== presetKey) {
+      this.depthPresetDirtyKey = presetKey;
+      const presetPanel = panelById('depth-preset');
+      if (presetPanel) {
+        const { w, h } = computePanelCanvasSize(presetPanel.width, presetPanel.height);
+        drawButtonOnCanvas(
+          this.panelCanvas,
+          w,
+          h,
+          presetCfg.shortLabel,
+          '#0d9488',
+          '#0f766e',
+          '#5eead4',
+          'layers',
+        );
+        uploadCanvasToPanelTexture(
+          gl,
+          this.depthPresetPanelTex,
+          this.panelCanvas,
+          this.panelTexSizes,
+        );
+      }
+    }
+
+    const focusInfo = this.getFocusModeInfo();
+    const focusKey = `${modeKey}:${focusInfo.key}`;
+    if (this.depthFocusDirtyKey !== focusKey) {
+      this.depthFocusDirtyKey = focusKey;
+      const focusPanel = panelById('depth-focus');
+      if (focusPanel) {
+        const { w, h } = computePanelCanvasSize(focusPanel.width, focusPanel.height);
+        drawButtonOnCanvas(
+          this.panelCanvas,
+          w,
+          h,
+          focusInfo.label,
+          '#2563eb',
+          '#1e40af',
+          '#93c5fd',
+          'focus',
+        );
+        uploadCanvasToPanelTexture(
+          gl,
+          this.depthFocusPanelTex,
+          this.panelCanvas,
+          this.panelTexSizes,
+        );
+      }
+    }
+
+    if (!this.videoHudState.hasVideo) {
+      return;
+    }
+
+    const playKey = `${modeKey}:${this.videoHudState.paused ? 'play' : 'pause'}`;
+    if (this.playPauseDirtyKey !== playKey) {
+      this.playPauseDirtyKey = playKey;
+      const playPanel = panelById('video-play-pause');
+      if (playPanel) {
+        const { w, h } = computePanelCanvasSize(playPanel.width, playPanel.height);
+        drawButtonOnCanvas(
+          this.panelCanvas,
+          w,
+          h,
+          this.videoHudState.paused ? 'PLAY' : 'PAUSE',
+          '#3b82f6',
+          '#1d4ed8',
+          '#bfdbfe',
+          this.videoHudState.paused ? 'play' : 'pause',
+        );
+        uploadCanvasToPanelTexture(
+          gl,
+          this.playPausePanelTex,
+          this.panelCanvas,
+          this.panelTexSizes,
+        );
+      }
+    }
+
+    const hoverBucket =
+      this.hoverControlId === 'video-seek' && this.seekHoverFrac !== null
+        ? Math.round(this.seekHoverFrac * 100)
+        : -1;
+    const seekKey = `${Math.floor(this.videoHudState.currentTime)}|${Math.floor(this.videoHudState.duration)}|${hoverBucket}|${this.videoHudState.canSeek ? 1 : 0}`;
+    if (this.seekDirtyKey !== seekKey) {
+      this.seekDirtyKey = seekKey;
+      const seekPanel = panelById('video-seek');
+      if (seekPanel) {
+        const { w, h } = computePanelCanvasSize(seekPanel.width, seekPanel.height);
+        drawSeekBarOnCanvas(
+          this.seekCanvas,
+          w,
+          h,
+          this.videoHudState.currentTime,
+          this.videoHudState.duration,
+          this.videoHudState.canSeek,
+          hoverBucket >= 0 ? hoverBucket / 100 : null,
+        );
+        uploadCanvasToPanelTexture(gl, this.seekBarPanelTex, this.seekCanvas, this.panelTexSizes);
+      }
+    }
+  }
+
+  private getTextureForPanelId(id: XrControlId): WebGLTexture {
+    switch (id) {
+      case 'dock-bg':
+        return this.dockBgPanelTex;
+      case 'recenter':
+        return this.recenterPanelTex;
+      case 'exit':
+        return this.exitPanelTex;
+      case 'video-seek':
+        return this.seekBarPanelTex;
+      case 'video-prev':
+        return this.prevPanelTex;
+      case 'video-back':
+        return this.backPanelTex;
+      case 'video-play-pause':
+        return this.playPausePanelTex;
+      case 'video-fwd':
+        return this.fwdPanelTex;
+      case 'video-next':
+        return this.nextPanelTex;
+      case 'sr-mode':
+        return this.srModePanelTex;
+      case 'env-mode':
+        return this.envModePanelTex;
+      case 'depth-preset':
+        return this.depthPresetPanelTex;
+      case 'depth-minus':
+        return this.depthMinusPanelTex;
+      case 'depth-plus':
+        return this.depthPlusPanelTex;
+      case 'depth-focus':
+        return this.depthFocusPanelTex;
+    }
+  }
+
+  private applyDepthChangePatch(patch: XrDepthChangePatch): void {
+    if (patch.depthPreset !== undefined) this.depthPreset = patch.depthPreset;
+    if (patch.depthScale !== undefined) this.depthScale = patch.depthScale;
+    if (patch.convergence !== undefined) this.convergence = patch.convergence;
+    if (patch.curvature !== undefined) this.curvature = patch.curvature;
+    if (patch.comfortMode !== undefined) this.comfortMode = patch.comfortMode;
+    this.onDepthChange?.(patch);
+  }
+
+  private getInputRayPose(frame: XRFrame, source: XRInputSource): XRPose | null {
+    if (!this.xrRefSpace) {
+      return null;
+    }
+    const rayPose = source.targetRaySpace
+      ? frame.getPose(source.targetRaySpace, this.xrRefSpace)
+      : null;
+    if (rayPose) {
+      return rayPose;
+    }
+    return source.gripSpace ? frame.getPose(source.gripSpace, this.xrRefSpace) : null;
+  }
+
+  private handleXrWakeTrigger(source?: XRInputSource): void {
+    const now = performance.now();
+    if (!this.hudVisible) {
+      this.hudVisible = true;
+      this.hudLastInteractionMs = now;
+      this.wakeSuppressUntilMs = now + 450;
+      if (source) {
+        this.wakeSuppressedSources.add(source);
+      }
+      return;
+    }
+    this.hudLastInteractionMs = now;
+  }
+
+  private executePanelAction(bestPanel: XrControlPanel, bestU: number): void {
+    switch (bestPanel.id) {
+      case 'recenter':
+        this.recenter();
+        return;
+      case 'exit':
+        void this.exitXr().finally(() => {
+          this.onExitRequested?.();
+        });
+        return;
+      case 'sr-mode': {
+        this.superResolution = nextSuperResolutionMode(this.superResolution);
+        this.onSrModeChange?.(this.superResolution);
+        return;
+      }
+      case 'env-mode': {
+        this.vrEnvironment = nextVrEnvironmentMode(this.vrEnvironment);
+        if (this.vrEnvironment === 'ambient' && this.envAmbSeeded) {
+          this.envAmbSnapNext = true;
+          this.envAmbActiveFrames = 1;
+        }
+        this.onVrEnvironmentChange?.(this.vrEnvironment);
+        return;
+      }
+      case 'video-seek': {
+        const trackFrac = Math.max(0, Math.min(1, (bestU - 0.15) / 0.7));
+        this.onVideoAction?.({ type: 'seek-fraction', fraction: trackFrac });
+        return;
+      }
+      case 'video-prev':
+        this.onVideoAction?.({ type: 'prev' });
+        return;
+      case 'video-back':
+        this.onVideoAction?.({ type: 'seek-delta', deltaSeconds: -10 });
+        return;
+      case 'video-play-pause':
+        this.onVideoAction?.({ type: 'play-pause' });
+        return;
+      case 'video-fwd':
+        this.onVideoAction?.({ type: 'seek-delta', deltaSeconds: 10 });
+        return;
+      case 'video-next':
+        this.onVideoAction?.({ type: 'next' });
+        return;
+      case 'depth-preset': {
+        const nextId = nextDepthPreset(this.depthPreset);
+        const cfg = getDepthPresetConfig(nextId);
+        this.applyDepthChangePatch({
+          depthPreset: nextId,
+          depthScale: cfg.depthScale,
+          convergence: cfg.convergence,
+          curvature: cfg.curvature,
+          comfortMode: cfg.comfortMode,
+        });
+        return;
+      }
+      case 'depth-minus': {
+        const nextScale = Number(Math.max(0.06, this.depthScale - 0.06).toFixed(2));
+        this.applyDepthChangePatch({ depthScale: nextScale });
+        return;
+      }
+      case 'depth-plus': {
+        const nextScale = Number(Math.min(0.55, this.depthScale + 0.06).toFixed(2));
+        const patch: XrDepthChangePatch = { depthScale: nextScale };
+        if (nextScale > 0.32 && this.comfortMode) {
+          patch.comfortMode = false;
+        }
+        this.applyDepthChangePatch(patch);
+        return;
+      }
+      case 'depth-focus': {
+        const nextConv = this.convergence <= 0.45 ? 0.52 : this.convergence <= 0.6 ? 0.72 : 0.4;
+        this.applyDepthChangePatch({ convergence: nextConv });
+        return;
+      }
+    }
+  }
+
+  private hitTestHudPanel(
+    origin: { x: number; y: number; z: number },
+    dir: { x: number; y: number; z: number },
+  ): { panel: XrControlPanel; t: number; u: number } | null {
+    if (!this.xrAnchor || !this.hudVisible) {
+      return null;
+    }
+    const panels = this.getActiveXrPanels();
+    let bestPanel: XrControlPanel | null = null;
+    let bestT = Infinity;
+    let bestU = 0.5;
+    for (const panel of panels) {
+      if (panel.id === 'dock-bg') {
+        continue;
+      }
+      const hit = intersectRayWithAnchoredPanel(origin, dir, this.xrAnchor, panel);
+      if (hit.hit && hit.t < bestT) {
+        bestPanel = panel;
+        bestT = hit.t;
+        bestU = hit.u;
+      }
+    }
+    return bestPanel ? { panel: bestPanel, t: bestT, u: bestU } : null;
+  }
+
+  private handleXrSelect(event: XRInputSourceEvent): void {
+    if (!this.xrRefSpace || !this.xrAnchor) {
+      return;
+    }
+    const now = performance.now();
+    this.lastNativeSelectMs = now;
+
+    // Clicking empty space (or pulling trigger anywhere) while HUD is dismissed brings panels back
+    // without accidentally triggering a hidden button.
+    if (!this.hudVisible) {
+      this.hudVisible = true;
+      this.hudLastInteractionMs = now;
+      this.wakeSuppressUntilMs = now + 300;
+      return;
+    }
+    // If selectstart of this exact trigger pull just woke the hidden HUD, consume release cleanly.
+    if (event.inputSource && this.wakeSuppressedSources.has(event.inputSource)) {
+      this.wakeSuppressedSources.delete(event.inputSource);
+      this.hudLastInteractionMs = now;
+      return;
+    }
+    const pose = this.getInputRayPose(event.frame, event.inputSource);
+    if (!pose) {
+      return;
+    }
+    const origin = pose.transform.position;
+    const dir = forwardDirectionFromQuat(pose.transform.orientation);
+    const panelHit = this.hitTestHudPanel(origin, dir);
+    this.hudLastInteractionMs = now;
+    if (!panelHit) {
+      return;
+    }
+    this.executePanelAction(panelHit.panel, panelHit.u);
+  }
+
+  private updateControllerInteractions(frame: XRFrame): void {
+    this.hoverControlId = null;
+    this.seekHoverFrac = null;
+    this.hoverHitLocal = null;
+    this.controllerRays = [];
+
+    if (!this.xrSession || !this.xrRefSpace || !this.xrAnchor) {
+      return;
+    }
+
+    const now = performance.now();
+    const sources = this.xrSession.inputSources;
+    let anyButtonOrStickActive = false;
+    let hoveredDockArea = false;
+    let pendingGamepadClick: { panel: XrControlPanel; u: number } | null = null;
+    const panels = this.getActiveXrPanels();
+
+    if (sources) {
+      for (const source of sources) {
+        let sourceButtonActive = false;
+        let sourcePrimaryReleased = false;
+        let sourceFaceButtonPressed = false;
+        const gp = source.gamepad;
+        if (gp) {
+          const prev = this.prevGamepadButtons.get(source) ?? [];
+          const next: boolean[] = [];
+          const buttons = gp.buttons ?? [];
+          for (let i = 0; i < buttons.length; i++) {
+            const btn = buttons[i];
+            const active = Boolean(
+              btn && (btn.pressed || (typeof btn.value === 'number' && btn.value >= 0.25)),
+            );
+            next[i] = active;
+            if (active) {
+              sourceButtonActive = true;
+            }
+            const wasActive = Boolean(prev[i]);
+            if (i === 0 && wasActive && !active) {
+              sourcePrimaryReleased = true;
+            }
+            if ((i === 4 || i === 5) && active && !wasActive) {
+              sourceFaceButtonPressed = true;
+            }
+          }
+          this.prevGamepadButtons.set(source, next);
+          const axes = gp.axes ?? [];
+          for (let i = 0; i < axes.length; i++) {
+            if (Math.abs(axes[i] ?? 0) >= 0.35) {
+              sourceButtonActive = true;
+              break;
+            }
+          }
+        }
+
+        const pose = this.getInputRayPose(frame, source);
+        const o = pose?.transform.position ?? null;
+        const d = pose ? forwardDirectionFromQuat(pose.transform.orientation) : null;
+
+        let bestHitT = Infinity;
+        let sourceBestPanel: XrControlPanel | null = null;
+        let sourceBestU = 0.5;
+        if (pose && o && d && this.hudVisible) {
+          for (const panel of panels) {
+            const hit = intersectRayWithAnchoredPanel(o, d, this.xrAnchor, panel);
+            if (!hit.hit) {
+              continue;
+            }
+            if (panel.id === 'dock-bg') {
+              hoveredDockArea = true;
+              continue;
+            }
+            if (hit.t < bestHitT) {
+              bestHitT = hit.t;
+              sourceBestPanel = panel;
+              sourceBestU = hit.u;
+              this.hoverControlId = panel.id;
+              this.hoverHitLocal = {
+                x: panel.x + (hit.u - 0.5) * panel.width,
+                y: panel.y + (0.5 - hit.v) * panel.height,
+                z: panel.z,
+              };
+              if (panel.id === 'video-seek') {
+                this.seekHoverFrac = Math.max(0, Math.min(1, (hit.u - 0.15) / 0.7));
+              }
+            }
+          }
+        }
+
+        if (sourceButtonActive) {
+          anyButtonOrStickActive = true;
+          if (!this.hudVisible) {
+            this.hudVisible = true;
+            this.hudLastInteractionMs = now;
+            this.wakeSuppressUntilMs = now + 450;
+            this.wakeSuppressedSources.add(source);
+          } else {
+            this.hudLastInteractionMs = now;
+          }
+        }
+
+        if (
+          !sourceButtonActive &&
+          !sourcePrimaryReleased &&
+          this.wakeSuppressedSources.has(source)
+        ) {
+          this.wakeSuppressedSources.delete(source);
+        }
+
+        // Gamepad fallback click for HUD buttons when analog trigger / face button doesn't emit `select`.
+        if (sourcePrimaryReleased && this.wakeSuppressedSources.has(source)) {
+          this.wakeSuppressedSources.delete(source);
+        } else if (
+          this.hudVisible &&
+          sourceBestPanel &&
+          (sourcePrimaryReleased || sourceFaceButtonPressed) &&
+          now >= this.wakeSuppressUntilMs &&
+          now - this.lastNativeSelectMs > 180
+        ) {
+          if (!pendingGamepadClick) {
+            pendingGamepadClick = { panel: sourceBestPanel, u: sourceBestU };
+          }
+        }
+
+        if (pose && o && d && source.targetRayMode !== 'gaze' && this.hudVisible) {
+          const rayLength =
+            bestHitT < Infinity ? bestHitT : Math.max(2.6, this.screenDistance + 0.6);
+          this.controllerRays.push([
+            o.x,
+            o.y,
+            o.z,
+            o.x + d.x * rayLength,
+            o.y + d.y * rayLength,
+            o.z + d.z * rayLength,
+          ]);
+        }
+      }
+    }
+
+    if (pendingGamepadClick) {
+      this.hudLastInteractionMs = now;
+      this.executePanelAction(pendingGamepadClick.panel, pendingGamepadClick.u);
+      return;
+    }
+
+    if (!this.hudVisible) {
+      return;
+    }
+
+    if (this.hoverControlId !== null || hoveredDockArea || anyButtonOrStickActive) {
+      this.hudLastInteractionMs = now;
+    } else if (now - this.hudLastInteractionMs >= XR_HUD_AUTO_HIDE_MS) {
+      this.hudVisible = false;
+      this.hoverControlId = null;
+      this.seekHoverFrac = null;
+      this.hoverHitLocal = null;
+      this.controllerRays = [];
+    }
+  }
+
+  private onXrFrame = (_time: number, frame: XRFrame): void => {
+    if (this.disposed || !this.xrSession || !this.xrRefSpace) {
+      return;
+    }
+    this.xrSession.requestAnimationFrame(this.onXrFrame);
+    this.onBeforeFrame?.();
+
+    const xrSpan = traceStart('AS:gl.onXrFrame', 'AutoSpatializer: Renderer');
+    const pose = frame.getViewerPose(this.xrRefSpace);
+    const baseLayer = this.xrSession.renderState.baseLayer;
+    if (!pose || !baseLayer) {
+      traceEnd(xrSpan);
+      return;
+    }
+    this.xrFramesPresented++;
+
+    if (!this.xrAnchor) {
+      this.xrAnchor = computeAnchorFromViewerTransform(
+        pose.transform.position,
+        pose.transform.orientation,
+      );
+    }
+
+    this.updateControllerInteractions(frame);
+    const modelMatrix = buildAnchorModelMatrixInto(this.xrAnchor, this.anchorModelMat);
+    if (this.onXrPoseUpdate) {
+      this.onXrPoseUpdate(
+        computeXrAudioPose(
+          pose.transform.position,
+          pose.transform.orientation,
+          this.xrAnchor,
+          this.screenDistance,
+        ),
+      );
+    }
+
+    const isArPassthrough = this.xrMode === 'immersive-ar';
+    const gl = this.gl;
+    // Update shared RGB-guided JBU depth + 2-step background inpainting offscreen buffers
+    // and ultra-smooth 16x8 ambient mood buffer ONCE per frame before binding WebXR FBO.
+    this.updateGuidedDisocclusionBuffers();
+    this.updateAmbientEnvironmentBuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, baseLayer.framebuffer);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.colorMask(true, true, true, true);
+    gl.depthMask(true);
+    if (isArPassthrough) {
+      gl.clearColor(0, 0, 0, 0);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      gl.clearColor(BACKDROP_RGB[0], BACKDROP_RGB[1], BACKDROP_RGB[2], 1.0);
+      gl.disable(gl.BLEND);
+    }
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+
+    const headLocal = worldToAnchorLocal(pose.transform.position, this.xrAnchor);
+    const xrFovBounds = extractXrBinocularFovTangents(pose.views.map((v) => v.projectionMatrix));
+    this.prepareScreenFrame(true, isArPassthrough, headLocal, xrFovBounds);
+    const showHud = this.hudVisible;
+    if (showHud) {
+      this.refreshDynamicPanelTextures();
+    }
+    const panels = showHud ? this.getActiveXrPanels() : [];
+    for (const view of pose.views) {
+      if (typeof view.requestViewportScale === 'function') {
+        view.requestViewportScale(1.0);
+      }
+      const vp = baseLayer.getViewport(view);
+      if (!vp) {
+        continue;
+      }
+      gl.viewport(vp.x, vp.y, vp.width, vp.height);
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(vp.x, vp.y, vp.width, vp.height);
+      if (isArPassthrough) {
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      } else {
+        gl.disable(gl.BLEND);
+      }
+      const proj = view.projectionMatrix;
+      const eyeView = view.transform.inverse.matrix;
+      const eyePos = view.transform.position ?? pose.transform.position;
+      if (!isArPassthrough) {
+        this.drawIblEnvironment(proj, eyeView, eyePos);
+      }
+      this.rebindScreenPass();
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawScreenEye(proj, eyeView, modelMatrix);
+      if (showHud || this.hoverHitLocal || this.controllerRays.length > 0) {
+        this.drawXrOverlaysForEye(proj, eyeView, modelMatrix, panels, eyePos);
+      }
+    }
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindVertexArray(null);
+    traceEnd(xrSpan);
+  };
+
+  private startDesktopLoop(): void {
+    const tick = () => {
+      if (this.disposed || this.xrSession) {
+        return;
+      }
+      this.rafId = requestAnimationFrame(tick);
+      this.onBeforeFrame?.();
+
+      this.yaw += (this.targetYaw - this.yaw) * 0.12;
+      this.pitch += (this.targetPitch - this.pitch) * 0.12;
+      this.renderDesktopFrame();
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  private renderDesktopFrame(): void {
+    const gl = this.gl;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW =
+      this.hasObservedResize && this.cachedCssWidth >= 16
+        ? this.cachedCssWidth
+        : this.canvas.clientWidth;
+    const cssH =
+      this.hasObservedResize && this.cachedCssHeight >= 16
+        ? this.cachedCssHeight
+        : this.canvas.clientHeight;
+    const w = Math.max(1, Math.round(cssW * dpr));
+    const h = Math.max(1, Math.round(cssH * dpr));
+    if (w < 16 || h < 16) {
+      return;
+    }
+    const frameSpan = traceStart('AS:gl.renderDesktopFrame', 'AutoSpatializer: Renderer');
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+
+    this.updateGuidedDisocclusionBuffers();
+    this.updateAmbientEnvironmentBuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.BLEND);
+    gl.colorMask(true, true, true, true);
+    gl.clearColor(BACKDROP_RGB[0], BACKDROP_RGB[1], BACKDROP_RGB[2], 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+
+    this.lastDesktopFovBounds = this.computeDesktopFovBounds(w, h);
+    this.prepareScreenFrame(false, false, undefined, this.lastDesktopFovBounds);
+    if (this.onXrPoseUpdate) {
+      const sinYaw = Math.sin(this.yaw);
+      const cosYaw = Math.cos(this.yaw);
+      const cosPitch = Math.cos(this.pitch);
+      this.onXrPoseUpdate({
+        listenerPos: { x: 0, y: 0, z: 0 },
+        listenerForward: {
+          x: -sinYaw * cosPitch,
+          y: Math.sin(this.pitch),
+          z: -cosYaw * cosPitch,
+        },
+        listenerUp: { x: 0, y: 1, z: 0 },
+        screenWorldPos: { x: 0, y: -0.04, z: DESKTOP_SCREEN_Z },
+        screenForward: { x: 0, y: 0, z: 1 },
+      });
+    }
+    const ipdHalf = DESKTOP_IPD_HALF;
+    if (this.previewMode === 'sbs') {
+      const halfW = Math.floor(w / 2);
+      const sbsAspect = halfW / Math.max(1, h);
+      const proj = writePerspectiveMatrix(
+        this.projMat,
+        responsiveDesktopFovY(sbsAspect),
+        sbsAspect,
+        0.05,
+        50,
+      );
+      gl.enable(gl.SCISSOR_TEST);
+      gl.viewport(0, 0, halfW, h);
+      gl.scissor(0, 0, halfW, h);
+      // Use parallel cyclopean orientation for the infinitely distant sky dome so left/right
+      // SBS eyes never introduce unnatural crossed toe-in disparity on the background horizon.
+      const skyView = writeOrbitViewMatrix(this.viewMat, 0, 0, this.yaw, this.pitch);
+      this.drawIblEnvironment(proj, skyView);
+      const leftView = writeOrbitViewMatrix(this.viewMat, -ipdHalf, 0, this.yaw, this.pitch);
+      this.rebindScreenPass();
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawScreenEye(proj, leftView, IDENTITY_MAT4);
+      gl.disable(gl.BLEND);
+      gl.viewport(halfW, 0, w - halfW, h);
+      gl.scissor(halfW, 0, w - halfW, h);
+      const skyViewR = writeOrbitViewMatrix(this.viewMat, 0, 0, this.yaw, this.pitch);
+      this.drawIblEnvironment(proj, skyViewR);
+      const rightView = writeOrbitViewMatrix(this.viewMat, ipdHalf, 0, this.yaw, this.pitch);
+      this.rebindScreenPass();
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawScreenEye(proj, rightView, IDENTITY_MAT4);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.SCISSOR_TEST);
+    } else if (this.previewMode === 'anaglyph') {
+      const anaAspect = w / Math.max(1, h);
+      const proj = writePerspectiveMatrix(
+        this.projMat,
+        responsiveDesktopFovY(anaAspect),
+        anaAspect,
+        0.05,
+        50,
+      );
+      gl.viewport(0, 0, w, h);
+      gl.colorMask(true, false, false, true);
+      this.drawScreenEye(
+        proj,
+        writeOrbitViewMatrix(this.viewMat, -ipdHalf, 0, this.yaw, this.pitch),
+        IDENTITY_MAT4,
+      );
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.colorMask(false, true, true, true);
+      this.drawScreenEye(
+        proj,
+        writeOrbitViewMatrix(this.viewMat, ipdHalf, 0, this.yaw, this.pitch),
+        IDENTITY_MAT4,
+      );
+      gl.colorMask(true, true, true, true);
+    } else {
+      const monoAspect = w / Math.max(1, h);
+      const proj = writePerspectiveMatrix(
+        this.projMat,
+        responsiveDesktopFovY(monoAspect),
+        monoAspect,
+        0.05,
+        50,
+      );
+      gl.viewport(0, 0, w, h);
+      const monoView = writeOrbitViewMatrix(this.viewMat, 0, 0, this.yaw, this.pitch);
+      this.drawIblEnvironment(proj, monoView);
+      this.rebindScreenPass();
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawScreenEye(proj, monoView, IDENTITY_MAT4);
+      gl.disable(gl.BLEND);
+    }
+    gl.bindVertexArray(null);
+    traceEnd(frameSpan);
+  }
+
+  private computeDesktopFovBounds(viewportW: number, viewportH: number): FovTangentBounds {
+    const viewW = this.previewMode === 'sbs' ? Math.max(1, Math.floor(viewportW / 2)) : viewportW;
+    const aspect = viewW / Math.max(1, viewportH);
+    const fovY = responsiveDesktopFovY(aspect);
+    const tanHalfV = Math.tan(fovY * 0.5);
+    // Keep ~8% framing margin inside desktop preview windows so SBS/parallax borders stay
+    // unclipped while WebXR headsets receive the full 82°x58° grand theater screen.
+    return {
+      tanHalfH: tanHalfV * aspect * 0.88,
+      tanHalfV: tanHalfV * 0.9,
+    };
+  }
+
+  /**
+   * Computes current C0-continuous depth cross-fade progress `[0, 1]` and refreshes the
+   * shared 512x288 offscreen buffers (`guidedDepthTex` via RGB-guided JBU, followed by
+   * 2-step ping-pong directional background disocclusion inpainting into `bgInpaintTexB`)
+   * ONCE per frame whenever color, depth, crop, or cross-fade progress changed.
+   */
+  private updateGuidedDisocclusionBuffers(): void {
+    let depthLerp = 1.0;
+    if (this.depthTransitionDurationMs > 0) {
+      const elapsed = performance.now() - this.depthTransitionStartMs;
+      const t = Math.max(0, Math.min(1, elapsed / this.depthTransitionDurationMs));
+      const inv = 1 - t;
+      depthLerp = 1 - inv * inv * inv;
+      if (t >= 1) {
+        this.depthTransitionDurationMs = 0;
+      }
+    }
+    const cropKey = `${this.cropRect.x}:${this.cropRect.y}:${this.cropRect.width}:${this.cropRect.height}`;
+    const lerpChanged = Math.abs(depthLerp - this.lastGuidedLerp) > 0.002;
+    if (!this.guidedBuffersDirty && !lerpChanged && cropKey === this.lastGuidedCropKey) {
+      return;
+    }
+    this.guidedBuffersDirty = false;
+    this.lastGuidedLerp = depthLerp;
+    this.lastGuidedCropKey = cropKey;
+
+    const gl = this.gl;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.colorMask(true, true, true, true);
+    gl.depthMask(false);
+    gl.viewport(0, 0, GUIDED_FBO_W, GUIDED_FBO_H);
+    gl.bindVertexArray(this.envVao);
+
+    // Pass A: RGB-Guided Joint Bilateral Upsampling + Background Envelope -> guidedDepthTex (TEXTURE5)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.guidedDepthFbo);
+    gl.useProgram(this.jbuProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    gl.uniform1i(this.uJbuColorTexLoc, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
+    gl.uniform1i(this.uJbuDepthTexLoc, 1);
+    gl.activeTexture(gl.TEXTURE0 + 3);
+    gl.bindTexture(gl.TEXTURE_2D, this.prevDepthTex);
+    gl.uniform1i(this.uJbuPrevDepthTexLoc, 3);
+    gl.uniform1f(this.uJbuDepthLerp, depthLerp);
+    gl.uniform2f(this.uJbuDepthTexel, this.depthTexel[0], this.depthTexel[1]);
+    gl.uniform4f(
+      this.uJbuCropRect,
+      this.cropRect.x,
+      this.cropRect.y,
+      this.cropRect.width,
+      this.cropRect.height,
+    );
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Pass B1: Directional background disocclusion fill (colorTex -> bgInpaintTexA)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bgInpaintFboA);
+    gl.useProgram(this.inpaintProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    gl.uniform1i(this.uInpaintSrcTexLoc, 0);
+    gl.activeTexture(gl.TEXTURE0 + 5);
+    gl.bindTexture(gl.TEXTURE_2D, this.guidedDepthTex);
+    gl.uniform1i(this.uInpaintGuidedTexLoc, 5);
+    gl.uniform2f(this.uInpaintTexel, 1 / GUIDED_FBO_W, 1 / GUIDED_FBO_H);
+    gl.uniform4f(
+      this.uInpaintCropRect,
+      this.cropRect.x,
+      this.cropRect.y,
+      this.cropRect.width,
+      this.cropRect.height,
+    );
+    gl.uniform1f(this.uInpaintPassIndex, 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Pass B2: Extended background disocclusion propagation (bgInpaintTexA -> bgInpaintTexB)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bgInpaintFboB);
+    gl.activeTexture(gl.TEXTURE0 + 6);
+    gl.bindTexture(gl.TEXTURE_2D, this.bgInpaintTexA);
+    gl.uniform1i(this.uInpaintSrcTexLoc, 6);
+    gl.uniform1f(this.uInpaintPassIndex, 1.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  /**
+   * Refreshes the tiny 16x8 ping-pong GPU ambient mood texture with a calm ~0.45s
+   * exponential time constant (instant snap on very first frame) when Adaptive Ambient
+   * Mood is active, costing < 0.01ms with zero CPU readback or flickering.
+   */
+  private updateAmbientEnvironmentBuffer(): void {
+    if (this.vrEnvironment !== 'ambient' || this.envAmbActiveFrames <= 0) {
+      return;
+    }
+    const now = performance.now();
+    const dtSec =
+      this.envAmbLastUpdateMs > 0
+        ? Math.max(0.008, Math.min(0.1, (now - this.envAmbLastUpdateMs) / 1000))
+        : 1 / 60;
+    this.envAmbLastUpdateMs = now;
+    // Ultra-slow ~2.2s ambient EMA time constant prevents fast video cuts/flashes from
+    // pulsing peripheral brightness or triggering visual-vestibular vection.
+    const alpha = this.envAmbSnapNext ? 1.0 : 1 - Math.exp(-dtSec / 2.2);
+    this.envAmbSnapNext = false;
+    this.envAmbActiveFrames--;
+
+    const gl = this.gl;
+    const readTex = this.envAmbReadIdx === 0 ? this.envAmbTexA : this.envAmbTexB;
+    const readUnit = this.envAmbReadIdx === 0 ? 8 : 9;
+    const writeFbo = this.envAmbReadIdx === 0 ? this.envAmbFboB : this.envAmbFboA;
+
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.colorMask(true, true, true, true);
+    gl.depthMask(false);
+    gl.viewport(0, 0, ENV_AMB_W, ENV_AMB_H);
+    gl.bindVertexArray(this.envVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, writeFbo);
+    gl.useProgram(this.envAmbProgram);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    gl.uniform1i(this.uAmbColorTexLoc, 0);
+    gl.activeTexture(gl.TEXTURE0 + readUnit);
+    gl.bindTexture(gl.TEXTURE_2D, readTex);
+    gl.uniform1i(this.uAmbPrevTexLoc, readUnit);
+    gl.uniform4f(
+      this.uAmbCropRect,
+      this.cropRect.x,
+      this.cropRect.y,
+      this.cropRect.width,
+      this.cropRect.height,
+    );
+    gl.uniform1f(this.uAmbAlpha, alpha);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    this.envAmbReadIdx ^= 1;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  /**
+   * Binds `screenProgram`, textures, and uploads view-independent uniforms once per frame
+   * so stereo eyes only issue projection/view/model matrix updates + two-layer draws.
+   */
+  private prepareScreenFrame(
+    isXr: boolean,
+    isArPassthrough: boolean,
+    headLocalPos?: { x: number; y: number; z: number },
+    fovBounds?: FovTangentBounds | null,
+  ): void {
+    const gl = this.gl;
+    const distance = isXr ? this.screenDistance : Math.abs(DESKTOP_SCREEN_Z);
+    const screenSize = computeComfortableScreenSize(this.mediaAspect, distance, fovBounds);
+
+    const bounds = applyVrComfortBounds({
+      depthScale: this.depthScale,
+      convergence: this.convergence,
+      curvature: this.curvature,
+      comfortMode: this.comfortMode,
+    });
+    const presetCfg = getDepthPresetConfig(this.depthPreset);
+    const effectiveDepthScale = isXr
+      ? computeXrEffectiveDepthScale(
+          bounds.depthScale,
+          distance,
+          this.depthPreset,
+          this.comfortMode,
+        )
+      : bounds.depthScale;
+    const convergence = bounds.convergence;
+    const curvature = bounds.curvature;
+    const popOutScale = bounds.popOutScale;
+    const depthContrast = isXr
+      ? this.comfortMode
+        ? Math.min(presetCfg.depthContrast, 1.1)
+        : presetCfg.depthContrast
+      : 1.0;
+
+    const depthBlend =
+      this.firstDepthAtMs === null
+        ? 0
+        : Math.min(1, (performance.now() - this.firstDepthAtMs) / 420);
+
+    gl.useProgram(this.screenProgram);
+    gl.bindVertexArray(this.screenVao);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    gl.uniform1i(this.uColorTexLoc, 0);
+
+    gl.activeTexture(gl.TEXTURE0 + 5);
+    gl.bindTexture(gl.TEXTURE_2D, this.guidedDepthTex);
+    gl.uniform1i(this.uGuidedDepthTexLoc, 5);
+
+    gl.activeTexture(gl.TEXTURE0 + 7);
+    gl.bindTexture(gl.TEXTURE_2D, this.bgInpaintTexB);
+    gl.uniform1i(this.uBgInpaintTexLoc, 7);
+
+    gl.uniform2f(this.uScreenSize, screenSize.width, screenSize.height);
+    gl.uniform4f(
+      this.uCropRect,
+      this.cropRect.x,
+      this.cropRect.y,
+      this.cropRect.width,
+      this.cropRect.height,
+    );
+    gl.uniform1f(this.uScreenZ, -distance);
+    gl.uniform1f(this.uDepthScale, effectiveDepthScale);
+    gl.uniform1f(this.uConvergence, convergence);
+    gl.uniform1f(this.uCurvature, curvature);
+    gl.uniform1f(this.uPopOutScale, popOutScale);
+    gl.uniform1f(this.uEdgeFeather, bounds.edgeFeather);
+    gl.uniform1f(this.uDepthBlend, depthBlend);
+    gl.uniform1f(this.uDepthContrast, depthContrast);
+    gl.uniform3f(
+      this.uHeadLocalPos,
+      headLocalPos ? headLocalPos.x : 0,
+      headLocalPos ? headLocalPos.y : 0,
+      headLocalPos ? headLocalPos.z : 0,
+    );
+    gl.uniform2f(this.uColorTexel, this.colorTexel[0], this.colorTexel[1]);
+    const srSharpen =
+      this.superResolution === 'off' ? 0 : this.superResolution === 'gpu' ? 0.42 : 0.25;
+    gl.uniform1f(this.uSrSharpen, srSharpen);
+    // Smooth 4.5% (6% comfort mode) Soft Spatial Portal border around media/video.
+    gl.uniform1f(this.uPortalFeather, this.comfortMode ? 0.06 : 0.045);
+    gl.uniform3f(this.uScreenBackdrop, BACKDROP_RGB[0], BACKDROP_RGB[1], BACKDROP_RGB[2]);
+    gl.uniform1f(this.uArPassthrough, isArPassthrough ? 1 : 0);
+  }
+
+  private drawIblEnvironment(
+    proj: Float32Array,
+    eyeView: Float32Array,
+    eyePos?: { x: number; y: number; z: number },
+  ): void {
+    const gl = this.gl;
+    writeSkyRayMatrixInto(proj, eyeView, this.skyRayMat);
+    gl.depthMask(false);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(this.envProgram);
+    gl.bindVertexArray(this.envVao);
+
+    gl.activeTexture(gl.TEXTURE0 + 4);
+    gl.bindTexture(gl.TEXTURE_2D, this.envTex);
+    gl.uniform1i(this.uEnvTexLoc, 4);
+
+    const ambUnit = this.envAmbReadIdx === 0 ? 8 : 9;
+    const ambTex = this.envAmbReadIdx === 0 ? this.envAmbTexA : this.envAmbTexB;
+    gl.activeTexture(gl.TEXTURE0 + ambUnit);
+    gl.bindTexture(gl.TEXTURE_2D, ambTex);
+    gl.uniform1i(this.uEnvAmbTexLoc, ambUnit);
+
+    const modeVal = this.vrEnvironment === 'ambient' ? 0 : this.vrEnvironment === 'void' ? 1 : 2;
+    gl.uniform1f(this.uEnvMode, modeVal);
+
+    const anchorYaw = this.xrAnchor ? this.xrAnchor.yaw : 0;
+    gl.uniform3f(this.uEnvScreenForward, -Math.sin(anchorYaw), 0, -Math.cos(anchorYaw));
+    const eyeRelX = eyePos ? (this.xrAnchor ? eyePos.x - this.xrAnchor.x : eyePos.x) : 0;
+    const eyeRelY = eyePos ? (this.xrAnchor ? eyePos.y - this.xrAnchor.y : 0) : 0;
+    const eyeRelZ = eyePos ? (this.xrAnchor ? eyePos.z - this.xrAnchor.z : eyePos.z) : 0;
+    gl.uniform3f(this.uEnvEyeRelPos, eyeRelX, eyeRelY, eyeRelZ);
+    gl.uniformMatrix3fv(this.uEnvSkyRayMat, false, this.skyRayMat);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+  }
+
+  private rebindScreenPass(): void {
+    const gl = this.gl;
+    gl.useProgram(this.screenProgram);
+    gl.bindVertexArray(this.screenVao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    gl.activeTexture(gl.TEXTURE0 + 5);
+    gl.bindTexture(gl.TEXTURE_2D, this.guidedDepthTex);
+    gl.activeTexture(gl.TEXTURE0 + 7);
+    gl.bindTexture(gl.TEXTURE_2D, this.bgInpaintTexB);
+  }
+
+  private drawScreenEye(proj: Float32Array, view: Float32Array, model: Float32Array): void {
+    const gl = this.gl;
+    gl.uniformMatrix4fv(this.uScreenProj, false, proj);
+    gl.uniformMatrix4fv(this.uScreenView, false, view);
+    gl.uniformMatrix4fv(this.uScreenModel, false, model);
+    // Two-Layer Disocclusion Rendering (watertight with zero rubber-sheet stretching):
+    // 1) Layer 0: Smooth background envelope with directional disocclusion inpainting and
+    //    hardware polygonOffset (2.0, 4.0) so Layer 1 always wins cleanly with zero Z-fighting.
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(2.0, 4.0);
+    gl.uniform1f(this.uLayerMode, 0.0);
+    gl.drawElements(gl.TRIANGLES, this.screenIndexCount, gl.UNSIGNED_SHORT, 0);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+
+    // 2) Layer 1: Crisp RGB-guided floating foreground cutout (stretched cliff triangles
+    //    are discarded in fragment shader to reveal true binocular occlusion behind subjects).
+    gl.uniform1f(this.uLayerMode, 1.0);
+    gl.drawElements(gl.TRIANGLES, this.screenIndexCount, gl.UNSIGNED_SHORT, 0);
+  }
+
+  private writeRayQuadInto(
+    ray: [number, number, number, number, number, number],
+    eyePos: { x: number; y: number; z: number },
+    out: Float32Array,
+  ): void {
+    const [ox, oy, oz, ex, ey, ez] = ray;
+    const dx = ex - ox;
+    const dy = ey - oy;
+    const dz = ez - oz;
+    const mx = (ox + ex) * 0.5;
+    const my = (oy + ey) * 0.5;
+    const mz = (oz + ez) * 0.5;
+    const vx = eyePos.x - mx;
+    const vy = eyePos.y - my;
+    const vz = eyePos.z - mz;
+    let sx = dy * vz - dz * vy;
+    let sy = dz * vx - dx * vz;
+    let sz = dx * vy - dy * vx;
+    let len = Math.hypot(sx, sy, sz);
+    if (len < 1e-5) {
+      sx = -dz;
+      sy = 0;
+      sz = dx;
+      len = Math.hypot(sx, sy, sz);
+      if (len < 1e-5) {
+        sx = 1;
+        sy = 0;
+        sz = 0;
+        len = 1;
+      }
+    }
+    const invLen = 1 / len;
+    sx *= invLen;
+    sy *= invLen;
+    sz *= invLen;
+
+    // Camera-facing laser ribbon half-widths in meters: 4mm at controller origin expanding
+    // slightly to 6.5mm at the far tip for perspective-consistent visibility on high-DPI HMDs.
+    const hw0 = 0.004;
+    const hw1 = 0.0065;
+    const x0 = ox - sx * hw0;
+    const y0 = oy - sy * hw0;
+    const z0 = oz - sz * hw0;
+    const x1 = ox + sx * hw0;
+    const y1 = oy + sy * hw0;
+    const z1 = oz + sz * hw0;
+    const x2 = ex - sx * hw1;
+    const y2 = ey - sy * hw1;
+    const z2 = ez - sz * hw1;
+    const x3 = ex + sx * hw1;
+    const y3 = ey + sy * hw1;
+    const z3 = ez + sz * hw1;
+
+    // Triangle 1: v0, v1, v2
+    out[0] = x0;
+    out[1] = y0;
+    out[2] = z0;
+    out[3] = -1;
+    out[4] = 0;
+    out[5] = x1;
+    out[6] = y1;
+    out[7] = z1;
+    out[8] = 1;
+    out[9] = 0;
+    out[10] = x2;
+    out[11] = y2;
+    out[12] = z2;
+    out[13] = -1;
+    out[14] = 1;
+    // Triangle 2: v2, v1, v3
+    out[15] = x2;
+    out[16] = y2;
+    out[17] = z2;
+    out[18] = -1;
+    out[19] = 1;
+    out[20] = x1;
+    out[21] = y1;
+    out[22] = z1;
+    out[23] = 1;
+    out[24] = 0;
+    out[25] = x3;
+    out[26] = y3;
+    out[27] = z3;
+    out[28] = 1;
+    out[29] = 1;
+  }
+
+  private drawXrOverlaysForEye(
+    proj: Float32Array,
+    view: Float32Array,
+    model: Float32Array,
+    panels: XrControlPanel[],
+    eyePos: { x: number; y: number; z: number },
+  ): void {
+    const gl = this.gl;
+    // Render active HUD panels, hover reticle, and 3D laser beams cleanly on top so
+    // popped-out 3D foreground video (-1.04m) never occludes the ray-caster or controls.
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.useProgram(this.panelProgram);
+    gl.bindVertexArray(this.panelVao);
+    gl.uniformMatrix4fv(this.uPanelProj, false, proj);
+    gl.uniformMatrix4fv(this.uPanelView, false, view);
+    gl.uniformMatrix4fv(this.uPanelModel, false, model);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.uniform1i(this.uPanelTexLoc, 2);
+    for (const panel of panels) {
+      gl.bindTexture(gl.TEXTURE_2D, this.getTextureForPanelId(panel.id));
+      gl.uniform3f(this.uPanelOffset, panel.x, panel.y, panel.z);
+      gl.uniform2f(this.uPanelSize, panel.width, panel.height);
+      gl.uniform1f(this.uPanelHighlight, this.hoverControlId === panel.id ? 1 : 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    if (this.hoverHitLocal) {
+      const reticleSize = 0.032;
+      gl.bindTexture(gl.TEXTURE_2D, this.reticleTex);
+      gl.uniform3f(
+        this.uPanelOffset,
+        this.hoverHitLocal.x,
+        this.hoverHitLocal.y,
+        this.hoverHitLocal.z + 0.004,
+      );
+      gl.uniform2f(this.uPanelSize, reticleSize, reticleSize);
+      gl.uniform1f(this.uPanelHighlight, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    if (this.controllerRays.length > 0) {
+      gl.useProgram(this.rayProgram);
+      gl.bindVertexArray(this.rayVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.rayVbo);
+      gl.uniformMatrix4fv(this.uRayProj, false, proj);
+      gl.uniformMatrix4fv(this.uRayView, false, view);
+      for (const ray of this.controllerRays) {
+        this.writeRayQuadInto(ray, eyePos, this.rayScratch);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.rayScratch);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+    }
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.resizeObserver?.disconnect();
+    this.cleanupPointerListeners();
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.xrSession) {
+      void this.xrSession.end().catch(() => {});
+      this.xrSession = null;
+    }
+    this.panelTexSizes.clear();
+    const gl = this.gl;
+    gl.deleteTexture(this.colorTex);
+    gl.deleteTexture(this.depthTex);
+    gl.deleteTexture(this.prevDepthTex);
+    gl.deleteTexture(this.envTex);
+    gl.deleteTexture(this.guidedDepthTex);
+    gl.deleteTexture(this.bgInpaintTexA);
+    gl.deleteTexture(this.bgInpaintTexB);
+    gl.deleteTexture(this.envAmbTexA);
+    gl.deleteTexture(this.envAmbTexB);
+    gl.deleteFramebuffer(this.guidedDepthFbo);
+    gl.deleteFramebuffer(this.bgInpaintFboA);
+    gl.deleteFramebuffer(this.bgInpaintFboB);
+    gl.deleteFramebuffer(this.envAmbFboA);
+    gl.deleteFramebuffer(this.envAmbFboB);
+    gl.deleteTexture(this.recenterPanelTex);
+    gl.deleteTexture(this.exitPanelTex);
+    gl.deleteTexture(this.dockBgPanelTex);
+    gl.deleteTexture(this.reticleTex);
+    gl.deleteTexture(this.prevPanelTex);
+    gl.deleteTexture(this.backPanelTex);
+    gl.deleteTexture(this.playPausePanelTex);
+    gl.deleteTexture(this.fwdPanelTex);
+    gl.deleteTexture(this.nextPanelTex);
+    gl.deleteTexture(this.seekBarPanelTex);
+    gl.deleteTexture(this.srModePanelTex);
+    gl.deleteTexture(this.envModePanelTex);
+    gl.deleteTexture(this.depthPresetPanelTex);
+    gl.deleteTexture(this.depthMinusPanelTex);
+    gl.deleteTexture(this.depthPlusPanelTex);
+    gl.deleteTexture(this.depthFocusPanelTex);
+    gl.deleteVertexArray(this.screenVao);
+    gl.deleteBuffer(this.screenVbo);
+    gl.deleteBuffer(this.screenEbo);
+    gl.deleteVertexArray(this.panelVao);
+    gl.deleteBuffer(this.panelVbo);
+    gl.deleteVertexArray(this.rayVao);
+    gl.deleteBuffer(this.rayVbo);
+    gl.deleteVertexArray(this.envVao);
+    gl.deleteBuffer(this.envVbo);
+    gl.deleteProgram(this.screenProgram);
+    gl.deleteProgram(this.panelProgram);
+    gl.deleteProgram(this.rayProgram);
+    gl.deleteProgram(this.envProgram);
+    gl.deleteProgram(this.jbuProgram);
+    gl.deleteProgram(this.inpaintProgram);
+    gl.deleteProgram(this.envAmbProgram);
+  }
+}

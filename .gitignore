@@ -1,0 +1,7 @@
+node_modules/
+.npm-env/
+dist/
+models/*.onnx
+models/*.onnx_data
+*.log
+.DS_Store

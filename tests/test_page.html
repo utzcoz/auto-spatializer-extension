@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Auto Spatializer Multi-Pattern Test Page</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        background: #0f172a;
+        color: #f8fafc;
+        margin: 16px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+        gap: 20px;
+      }
+      .card {
+        background: #1e293b;
+        padding: 14px;
+        border-radius: 12px;
+      }
+      .card h2 {
+        margin: 0 0 10px;
+        font-size: 14px;
+        color: #cbd5e1;
+      }
+      .media-box {
+        position: relative;
+        width: 340px;
+        max-width: 100%;
+        height: 192px;
+        border-radius: 8px;
+        overflow: hidden;
+        background: #020617;
+      }
+      video, img, canvas, svg, iframe {
+        display: block;
+        width: 340px;
+        max-width: 100%;
+        height: 192px;
+        border-radius: 8px;
+        background: #020617;
+        border: 0;
+      }
+      .poster-overlay {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        opacity: 0.25;
+      }
+      .css-bg-box {
+        width: 340px;
+        max-width: 100%;
+        height: 192px;
+        border-radius: 8px;
+        background-size: cover;
+        background-position: center;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>2D to 3D Auto Spatializer Multi-Pattern Fixture</h1>
+    <div class="grid">
+      <div class="card">
+        <h2>1. Standard &lt;img&gt;</h2>
+        <img id="test-img" alt="Spatial Test Landscape" width="340" height="192" />
+      </div>
+
+      <div class="card">
+        <h2>2. &lt;picture&gt; + Lazy data-src</h2>
+        <picture>
+          <img id="test-picture-img" alt="Lazy Picture Sample" width="340" height="192" />
+        </picture>
+      </div>
+
+      <div class="card">
+        <h2>3. &lt;video&gt; + Overlapping Poster &lt;img&gt; (Should Deduplicate)</h2>
+        <div class="media-box">
+          <video id="test-video" width="340" height="192" muted autoplay loop playsinline controls></video>
+          <img id="test-video-poster" class="poster-overlay" alt="Video Poster" width="340" height="192" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>4. Animated &lt;canvas&gt; Player</h2>
+        <canvas id="test-canvas" width="340" height="192"></canvas>
+      </div>
+
+      <div class="card">
+        <h2>5. &lt;svg&gt;&lt;image&gt; Graphic</h2>
+        <svg width="340" height="192" viewBox="0 0 340 192">
+          <image id="test-svg-img" width="340" height="192" />
+        </svg>
+      </div>
+
+      <div class="card">
+        <h2>6. CSS background-image Hero</h2>
+        <div id="test-css-bg" class="css-bg-box" role="img" aria-label="CSS Background Landscape"></div>
+      </div>
+
+      <div class="card">
+        <h2>7. Open Shadow DOM &lt;shadow-media-card&gt;</h2>
+        <shadow-media-card id="test-shadow-host"></shadow-media-card>
+      </div>
+
+      <div class="card">
+        <h2>8. Embedded &lt;iframe&gt; Player</h2>
+        <iframe id="test-iframe" title="Embedded Iframe Media"></iframe>
+      </div>
+    </div>
+
+    <script>
+      function makeSceneDataUrl(primary, secondary) {
+        const svg = `
+          <svg xmlns="http://www.w3.org/2000/svg" width="340" height="192" viewBox="0 0 340 192">
+            <defs>
+              <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="${primary}"/>
+                <stop offset="100%" stop-color="#bae6fd"/>
+              </linearGradient>
+            </defs>
+            <rect width="340" height="192" fill="url(#sky)"/>
+            <polygon points="0,192 85,78 180,192" fill="#475569"/>
+            <polygon points="115,192 225,58 340,192" fill="#334155"/>
+            <rect y="146" width="340" height="46" fill="#15803d"/>
+            <circle cx="170" cy="128" r="38" fill="${secondary}"/>
+            <rect x="148" y="106" width="44" height="44" rx="8" fill="#facc15"/>
+          </svg>`;
+        return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+      }
+
+      const sceneA = makeSceneDataUrl('#0284c7', '#f97316');
+      const sceneB = makeSceneDataUrl('#4338ca', '#ec4899');
+      const sceneC = makeSceneDataUrl('#047857', '#f59e0b');
+      const sceneD = makeSceneDataUrl('#7c2d12', '#22d3ee');
+
+      // 1. Standard <img>
+      document.getElementById('test-img').src = sceneA;
+
+      // 2. <picture> + lazy data-src
+      const picImg = document.getElementById('test-picture-img');
+      picImg.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+      picImg.setAttribute('data-src', sceneB);
+
+      // 3. Animated <video> via canvas.captureStream() + overlapping poster <img>
+      const vc = document.createElement('canvas');
+      vc.width = 340;
+      vc.height = 192;
+      const vctx = vc.getContext('2d');
+      let t = 0;
+      function drawVideo() {
+        t += 0.05;
+        vctx.fillStyle = '#0f172a';
+        vctx.fillRect(0, 0, 340, 192);
+        vctx.fillStyle = '#1e40af';
+        vctx.fillRect(0, 126, 340, 66);
+        const cx = 170 + Math.sin(t) * 75;
+        vctx.fillStyle = '#f43f5e';
+        vctx.beginPath();
+        vctx.arc(cx, 96, 40, 0, Math.PI * 2);
+        vctx.fill();
+        vctx.fillStyle = '#38bdf8';
+        vctx.fillRect(42, 42, 62, 84);
+        requestAnimationFrame(drawVideo);
+      }
+      drawVideo();
+      const video = document.getElementById('test-video');
+      video.srcObject = vc.captureStream(30);
+      document.getElementById('test-video-poster').src = sceneA;
+
+      // 4. Direct <canvas> 2D animation
+      const canvasEl = document.getElementById('test-canvas');
+      const cctx = canvasEl.getContext('2d');
+      let ct = 0;
+      function drawDirectCanvas() {
+        ct += 0.04;
+        cctx.fillStyle = '#090d16';
+        cctx.fillRect(0, 0, 340, 192);
+        cctx.fillStyle = '#0f766e';
+        cctx.fillRect(0, 128, 340, 64);
+        const rx = 170 + Math.cos(ct) * 80;
+        cctx.fillStyle = '#a855f7';
+        cctx.beginPath();
+        cctx.arc(rx, 94, 42, 0, Math.PI * 2);
+        cctx.fill();
+        requestAnimationFrame(drawDirectCanvas);
+      }
+      drawDirectCanvas();
+
+      // 5. <svg><image>
+      const svgImg = document.getElementById('test-svg-img');
+      svgImg.setAttribute('href', sceneC);
+
+      // 6. CSS background-image
+      document.getElementById('test-css-bg').style.backgroundImage = `url("${sceneD}")`;
+
+      // 7. Open Shadow DOM Web Component
+      class ShadowMediaCard extends HTMLElement {
+        constructor() {
+          super();
+          const sr = this.attachShadow({ mode: 'open' });
+          const img = document.createElement('img');
+          img.alt = 'Shadow DOM Scene';
+          img.width = 340;
+          img.height = 192;
+          img.style.display = 'block';
+          img.style.borderRadius = '8px';
+          img.src = sceneB;
+          sr.appendChild(img);
+        }
+      }
+      customElements.define('shadow-media-card', ShadowMediaCard);
+
+      // 8. Embedded <iframe>
+      const iframe = document.getElementById('test-iframe');
+      iframe.srcdoc = `<!DOCTYPE html><html><body style="margin:0;background:#020617;"><img alt="Iframe Embed Scene" src="${sceneC}" style="display:block;width:340px;height:192px;" /></body></html>`;
+    </script>
+  </body>
+</html>

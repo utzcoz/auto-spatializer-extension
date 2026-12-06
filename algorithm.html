@@ -1,0 +1,1985 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Auto Spatializer 3D — Interactive Algorithm Guide</title>
+    <style>
+      :root {
+        --bg: #070d1a;
+        --panel: #0f172a;
+        --panel-2: #111c33;
+        --border: rgba(148, 163, 184, 0.22);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --cyan: #38bdf8;
+        --teal: #2dd4bf;
+        --amber: #fbbf24;
+        --rose: #fb7185;
+        --violet: #a78bfa;
+        --green: #4ade80;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        scroll-behavior: smooth;
+      }
+      body {
+        margin: 0;
+        background:
+          radial-gradient(circle at 18% 0%, rgba(56, 189, 248, 0.14), transparent 36%),
+          radial-gradient(circle at 86% 12%, rgba(167, 139, 250, 0.12), transparent 38%),
+          var(--bg);
+        color: var(--text);
+        font: 14px/1.6 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      }
+      a {
+        color: var(--cyan);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      code {
+        font-family: var(--mono);
+        font-size: 12px;
+        background: rgba(15, 23, 42, 0.9);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        padding: 1px 5px;
+        border-radius: 5px;
+        color: #7dd3fc;
+      }
+      header.topbar {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        backdrop-filter: blur(14px);
+        background: rgba(7, 13, 26, 0.86);
+        border-bottom: 1px solid var(--border);
+      }
+      .topbar-inner {
+        max-width: 1260px;
+        margin: 0 auto;
+        padding: 12px 20px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+        flex-wrap: wrap;
+      }
+      .brand {
+        font-weight: 800;
+        letter-spacing: 0.01em;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .brand-dot {
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #38bdf8, #a78bfa);
+        box-shadow: 0 0 12px rgba(56, 189, 248, 0.7);
+      }
+      nav.toc {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      nav.toc a {
+        font-size: 12px;
+        font-weight: 600;
+        color: #cbd5e1;
+        padding: 5px 10px;
+        border-radius: 999px;
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        background: rgba(15, 23, 42, 0.72);
+      }
+      nav.toc a:hover {
+        color: #fff;
+        border-color: var(--cyan);
+        text-decoration: none;
+      }
+      main {
+        max-width: 1260px;
+        margin: 0 auto;
+        padding: 24px 20px 64px;
+      }
+      .hero {
+        margin-bottom: 24px;
+        padding: 22px 24px;
+        border-radius: 16px;
+        border: 1px solid var(--border);
+        background: linear-gradient(145deg, rgba(15, 23, 42, 0.94), rgba(17, 28, 51, 0.82));
+      }
+      .hero h1 {
+        margin: 0 0 8px;
+        font-size: 26px;
+        line-height: 1.25;
+      }
+      .hero p {
+        margin: 0;
+        color: var(--muted);
+        max-width: 880px;
+      }
+      .pipeline-strip {
+        margin-top: 16px;
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+        gap: 10px;
+      }
+      .pipe-node {
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: rgba(7, 13, 26, 0.65);
+        border: 1px solid rgba(56, 189, 248, 0.2);
+      }
+      .pipe-node .step {
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--cyan);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+      }
+      .pipe-node .name {
+        font-weight: 700;
+        margin-top: 2px;
+      }
+      .pipe-node .desc {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      section.lab {
+        margin-top: 26px;
+        border-radius: 16px;
+        border: 1px solid var(--border);
+        background: rgba(15, 23, 42, 0.88);
+        overflow: hidden;
+      }
+      .lab-head {
+        padding: 16px 20px;
+        border-bottom: 1px solid var(--border);
+        background: rgba(17, 28, 51, 0.68);
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .lab-head h2 {
+        margin: 0;
+        font-size: 18px;
+      }
+      .lab-head .src-tag {
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--teal);
+        background: rgba(45, 212, 191, 0.1);
+        border: 1px solid rgba(45, 212, 191, 0.28);
+        padding: 3px 8px;
+        border-radius: 999px;
+      }
+      .lab-body {
+        padding: 18px 20px 20px;
+      }
+      .lab-intro {
+        margin: 0 0 14px;
+        color: #cbd5e1;
+      }
+      .formula-box {
+        margin: 0 0 16px;
+        padding: 10px 14px;
+        border-radius: 10px;
+        background: #060b16;
+        border: 1px solid rgba(56, 189, 248, 0.2);
+        font-family: var(--mono);
+        font-size: 12px;
+        line-height: 1.55;
+        color: #bae6fd;
+        overflow-x: auto;
+        white-space: pre;
+      }
+      .grid-2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .grid-ctrl {
+        display: grid;
+        grid-template-columns: 320px minmax(0, 1fr);
+        gap: 18px;
+        align-items: start;
+      }
+      @media (max-width: 960px) {
+        .grid-2,
+        .grid-ctrl {
+          grid-template-columns: 1fr;
+        }
+      }
+      .controls {
+        background: rgba(7, 13, 26, 0.65);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 11px;
+      }
+      .ctrl-row {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .ctrl-label {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 12px;
+        color: #cbd5e1;
+        gap: 8px;
+      }
+      .ctrl-val {
+        font-family: var(--mono);
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--cyan);
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      input[type='range'] {
+        width: 100%;
+        accent-color: var(--cyan);
+        cursor: pointer;
+      }
+      .btn-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      button.chip {
+        padding: 5px 10px;
+        border-radius: 8px;
+        border: 1px solid rgba(148, 163, 184, 0.3);
+        background: #1e293b;
+        color: #e2e8f0;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.chip:hover {
+        border-color: var(--cyan);
+        color: #fff;
+      }
+      button.chip.active {
+        background: #0284c7;
+        border-color: #7dd3fc;
+        color: #fff;
+      }
+      button.chip.warn {
+        background: #b45309;
+        border-color: #fcd34d;
+        color: #fff;
+      }
+      label.toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        color: #e2e8f0;
+        cursor: pointer;
+      }
+      .canvas-card {
+        background: #060b16;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .canvas-bar {
+        padding: 8px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        color: #cbd5e1;
+        background: rgba(15, 23, 42, 0.85);
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+      }
+      canvas.viz {
+        width: 100%;
+        height: auto;
+        display: block;
+      }
+      .metrics {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+        gap: 8px;
+        margin-top: 12px;
+      }
+      .metric {
+        padding: 8px 10px;
+        border-radius: 9px;
+        background: rgba(7, 13, 26, 0.72);
+        border: 1px solid var(--border);
+      }
+      .metric .k {
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .metric .v {
+        font-family: var(--mono);
+        font-size: 14px;
+        font-weight: 700;
+        margin-top: 2px;
+      }
+      .ok {
+        color: var(--green);
+      }
+      .warn-txt {
+        color: var(--amber);
+      }
+      .bad {
+        color: var(--rose);
+      }
+      .callout {
+        margin-top: 12px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: rgba(56, 189, 248, 0.08);
+        border-left: 3px solid var(--cyan);
+        font-size: 12.5px;
+        color: #dbeafe;
+      }
+      .hint-sm {
+        font-size: 11px;
+        color: var(--muted);
+      }
+      footer {
+        margin-top: 32px;
+        text-align: center;
+        color: var(--muted);
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span>Auto Spatializer 3D — Interactive Algorithm Explorer</span>
+        </div>
+        <nav class="toc">
+          <a href="#lab-stereo">1. Forward Pop-Out &amp; 6DoF Rays</a>
+          <a href="#lab-bilateral">2. Bilateral Depth Filter</a>
+          <a href="#lab-temporal">3. Temporal EMA &amp; Cut Snap</a>
+          <a href="#lab-fsr">4. GPU EASU + FSR RCAS</a>
+          <a href="#lab-tiles">5. Tiled AI Super-Res</a>
+          <a href="#lab-ibl">6. World-Locked IBL &amp; HRTF Audio</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="hero">
+        <h1>How Auto Spatializer 3D Turns 2D Video into Standing-Out WebXR</h1>
+        <p>
+          Every widget below runs the <strong>exact mathematical algorithms</strong> used inside the
+          extension's WebGL2 shaders, depth post-processor, tiled super-resolution engine, and
+          spatial audio pipeline. Drag sliders and toggle switches to see how each parameter affects
+          3D pop-out, binocular comfort, edge sharpness, temporal stability, and head-tracked audio.
+        </p>
+        <div class="pipeline-strip">
+          <div class="pipe-node">
+            <div class="step">Stage 1 · AI Depth</div>
+            <div class="name">Depth Anything V2</div>
+            <div class="desc">V2-Base FP16 (WebGPU) predicts per-pixel relative depth.</div>
+          </div>
+          <div class="pipe-node">
+            <div class="step">Stage 2 · Stabilize</div>
+            <div class="name">Motion-Adaptive EMA</div>
+            <div class="desc">Suppresses video shimmer, snaps cleanly on hard scene cuts.</div>
+          </div>
+          <div class="pipe-node">
+            <div class="step">Stage 3 · Mesh</div>
+            <div class="name">Bilateral + Ray Pop-Out</div>
+            <div class="desc">Head-tracked cyclopean rays push foreground subjects toward you.</div>
+          </div>
+          <div class="pipe-node">
+            <div class="step">Stage 4 · Enhance</div>
+            <div class="name">EASU + RCAS / Tiled SR</div>
+            <div class="desc">Live 90Hz FSR shader + tiled Swin2SR 4x / APISR 2x restoration.</div>
+          </div>
+          <div class="pipe-node">
+            <div class="step">Stage 5 · Immerse</div>
+            <div class="name">4K IBL + HRTF Audio</div>
+            <div class="desc">World-locked Venice Sunrise 360° IBL + HMD-tracked 3D sound.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- =================================================================== -->
+      <!-- LAB 1: FORWARD STAND-OUT STEREO PROJECTION & 6DoF RAY ALIGNMENT     -->
+      <!-- =================================================================== -->
+      <section class="lab" id="lab-stereo">
+        <div class="lab-head">
+          <h2>1. Forward Stand-Out Inverse-Depth Projection &amp; 6DoF Head-Tracked Rays</h2>
+          <span class="src-tag">src/shared/spatial_renderer.ts · SCREEN_VERT &amp; vr_comfort.ts</span>
+        </div>
+        <div class="lab-body">
+          <p class="lab-intro">
+            Why do some 3D videos look like a recessed diorama <em>embedded behind a panel</em>,
+            while others physically <strong>stand out in front of the plane toward you</strong>?
+            Everything revolves around <code>uConvergence</code> (the zero-parallax plane), the
+            foreground stand-out boost, and <strong>cyclopean head-tracked ray projection</strong>
+            (which eliminates rubber-sheet waving when you translate your head in 6DoF).
+          </p>
+          <div class="formula-box">shapedDepth = clamp(0.5 + dCent * (contrast - (contrast - 1) * 4 * dCent^2), 0, 1)  // zero-clipping S-curve
+deltaInvZ   = dSigned &gt; 0 ? maxPopD * tanh(rawPopD / maxPopD) * edgePop              // VAC-safe pop-out (D)
+                          : -maxRecessD * tanh(rawRecessD / maxRecessD) * edgeBg     // spacious backdrop (D)
+targetInvZ  = clamp(baseInvZ + deltaInvZ, baseInvZ * 0.52, 1.0 / 0.95)               // hard &gt;= 0.95m eye safety
+localPos    = headPos + (screenPos - headPos) * ((zNew - headZ) / (screenZ - headZ)) // 6DoF ray alignment</div>
+
+          <div class="grid-ctrl">
+            <div class="controls">
+              <div class="ctrl-row">
+                <div class="ctrl-label"><span>3D Preset</span></div>
+                <div class="btn-row" id="stereo-presets">
+                  <button class="chip" data-preset="subtle">Subtle</button>
+                  <button class="chip" data-preset="cinema">Cinema</button>
+                  <button class="chip active" data-preset="portrait">People (Default)</button>
+                  <button class="chip" data-preset="popout">Pop-Out</button>
+                  <button class="chip" data-preset="extreme">Extreme</button>
+                </div>
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Screen Distance (<code>screenDistance</code>)</span>
+                  <span class="ctrl-val" id="val-dist">2.70 m</span>
+                </div>
+                <input id="sl-dist" type="range" min="1.1" max="4.5" step="0.05" value="2.7" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Depth Relief (<code>depthScale</code>)</span>
+                  <span class="ctrl-val" id="val-depth">0.38</span>
+                </div>
+                <input id="sl-depth" type="range" min="0.05" max="0.55" step="0.01" value="0.38" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Convergence Plane (<code>convergence</code>)</span>
+                  <span class="ctrl-val" id="val-conv">0.48</span>
+                </div>
+                <input id="sl-conv" type="range" min="0.22" max="0.85" step="0.01" value="0.48" />
+                <div class="hint-sm">~0.48 keeps walls behind the surface while foreground people stand out +0.78m cleanly (1.70° span)</div>
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Curvature (<code>curvature</code>)</span>
+                  <span class="ctrl-val" id="val-curve">0.14</span>
+                </div>
+                <input id="sl-curve" type="range" min="0.00" max="0.45" step="0.01" value="0.14" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>6DoF Head Side Shift (<code>uHeadLocalPos.x</code>)</span>
+                  <span class="ctrl-val" id="val-headx">0.00 m</span>
+                </div>
+                <input id="sl-headx" type="range" min="-0.45" max="0.45" step="0.01" value="0" />
+              </div>
+              <label class="toggle">
+                <input id="chk-comfort" type="checkbox" />
+                <span><strong>VR Comfort Mode</strong> (caps depth &amp; pop-out)</span>
+              </label>
+              <label class="toggle">
+                <input id="chk-headtrack" type="checkbox" checked />
+                <span><strong>Head-Tracked Ray Alignment</strong> (uncheck to see waving!)</span>
+              </label>
+              <div class="ctrl-row">
+                <div class="ctrl-label"><span>Preview Mode</span></div>
+                <div class="btn-row" id="stereo-view-modes">
+                  <button class="chip active" data-vmode="parallax">3D Parallax</button>
+                  <button class="chip" data-vmode="anaglyph">Anaglyph (R/C)</button>
+                  <button class="chip" data-vmode="sbs">Side-by-Side</button>
+                  <button class="chip" data-vmode="depth">Depth Map</button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="grid-2">
+                <div class="canvas-card">
+                  <div class="canvas-bar">
+                    <span>Top-Down X-Z Cross-Section</span>
+                    <span class="hint-sm">Cyan = Stand-Out · Slate = Recessed</span>
+                  </div>
+                  <canvas id="cv-topdown" class="viz" width="460" height="330"></canvas>
+                </div>
+                <div class="canvas-card">
+                  <div class="canvas-bar">
+                    <span>Live Projected 3D View</span>
+                    <span class="hint-sm">Drag Head Side Shift to test waving</span>
+                  </div>
+                  <canvas id="cv-stereo" class="viz" width="460" height="330"></canvas>
+                </div>
+              </div>
+              <div class="metrics">
+                <div class="metric">
+                  <div class="k">Foreground Z</div>
+                  <div class="v ok" id="m-fgz">-1.42 m</div>
+                </div>
+                <div class="metric">
+                  <div class="k">HUD Panel Z</div>
+                  <div class="v" id="m-panz">-1.68 m</div>
+                </div>
+                <div class="metric">
+                  <div class="k">Screen Plane Z</div>
+                  <div class="v" id="m-scrz">-2.00 m</div>
+                </div>
+                <div class="metric">
+                  <div class="k">Background Z</div>
+                  <div class="v" id="m-bgz">-2.75 m</div>
+                </div>
+                <div class="metric">
+                  <div class="k">Pop Ahead of Screen</div>
+                  <div class="v ok" id="m-pop">+0.58 m (82° H)</div>
+                </div>
+                <div class="metric">
+                  <div class="k">Binocular Vergence</div>
+                  <div class="v ok" id="m-verg">1.25°</div>
+                </div>
+              </div>
+              <div class="callout" id="stereo-callout">
+                At <code>screenDistance = 2.00 m</code> (matching the VR lens optical focus) and
+                <code>convergence = 0.50</code>, background walls stay behind the surface while
+                foreground people step <strong>+0.58 m out in front</strong> inside Percival's
+                clinical comfort zone (<code>1.25°</code> span, zero dizziness). Slide
+                <strong>6DoF Head Side Shift</strong> while toggling <strong>Head-Tracked Ray
+                Alignment</strong> off to see why fixed rays bend edges!
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- LAB 2: 9-TAP EDGE-PRESERVING BILATERAL DEPTH FILTER                 -->
+      <!-- =================================================================== -->
+      <section class="lab" id="lab-bilateral">
+        <div class="lab-head">
+          <h2>2. 9-Tap Edge-Preserving Bilateral Depth Filter</h2>
+          <span class="src-tag">src/shared/spatial_renderer.ts · sampleBilateralDepth()</span>
+        </div>
+        <div class="lab-body">
+          <p class="lab-intro">
+            Vision Transformer (ViT) depth models output depth on a 14×14 patch grid, creating faint
+            stair-step ripples on smooth walls and faces. A normal Gaussian blur fixes ripple but
+            melts sharp foreground silhouettes into sloppy ramps. Our bilateral filter multiplies
+            each neighbor by <code>exp(-|s - center| * sigma)</code> so flat surfaces smooth out
+            while depth cliffs stay razor-sharp.
+          </p>
+          <div class="formula-box">w_axial(i) = exp(-|sample_i - center| * rangeSigma)        // default rangeSigma = 15.0
+w_diag(i)  = 0.65 * exp(-|sample_i - center| * rangeSigma)  // 0.65 ≈ 1/sqrt(2) Euclidean weight
+filtered   = (center * centerWeight + Σ s_i * w_i) / (centerWeight + Σ w_i)</div>
+          <div class="grid-ctrl">
+            <div class="controls">
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Range Sigma (<code>exp(-|Δd| * k)</code>)</span>
+                  <span class="ctrl-val" id="val-bsigma">15.0</span>
+                </div>
+                <input id="sl-bsigma" type="range" min="0" max="35" step="0.5" value="15" />
+                <div class="hint-sm">0 = plain Gaussian blur (melts edge) · 15 = crisp silhouette</div>
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Spatial Step Radius (texels)</span>
+                  <span class="ctrl-val" id="val-brad">1.55</span>
+                </div>
+                <input id="sl-brad" type="range" min="0.5" max="4.0" step="0.05" value="1.55" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Center Anchor Weight</span>
+                  <span class="ctrl-val" id="val-bcw">2.0</span>
+                </div>
+                <input id="sl-bcw" type="range" min="0.5" max="5.0" step="0.1" value="2.0" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>ViT Patch Ripple Noise</span>
+                  <span class="ctrl-val" id="val-bnoise">0.08</span>
+                </div>
+                <input id="sl-bnoise" type="range" min="0.00" max="0.18" step="0.01" value="0.08" />
+              </div>
+            </div>
+            <div>
+              <div class="canvas-card">
+                <div class="canvas-bar">
+                  <span>1D Depth Cross-Section: Raw ViT Output (Amber) vs. Bilateral Filtered (Cyan)</span>
+                  <span class="hint-sm" id="bilat-metrics">Edge Retention: 100%</span>
+                </div>
+                <canvas id="cv-bilateral" class="viz" width="820" height="280"></canvas>
+              </div>
+              <div class="callout">
+                Drag <strong>Range Sigma</strong> down to <code>0</code>: the sharp head/shoulder
+                cliff smears into a slanted slope (causing stretched "rubber-sheet" halos in 3D).
+                Raise it to <code>15.0</code>: the flat-surface patch ripple vanishes while the
+                foreground cliff remains vertical.
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- LAB 3: MOTION-ADAPTIVE TEMPORAL EMA & SCENE-CUT SNAP                -->
+      <!-- =================================================================== -->
+      <section class="lab" id="lab-temporal">
+        <div class="lab-head">
+          <h2>3. Motion-Adaptive Temporal EMA, Subject Shaping &amp; Scene-Cut Reset</h2>
+          <span class="src-tag">src/shared/depth_preprocess.ts · normalizeDepthMap()</span>
+        </div>
+        <div class="lab-body">
+          <p class="lab-intro">
+            Per-frame monocular depth models fluctuate slightly in scale from frame to frame,
+            causing distracting 3D breathing/flicker. Our normalizer blends depth bounds &amp;
+            values over time with an Exponential Moving Average (EMA), enhances foreground portraits
+            with a gamma + sigmoid curve, and <strong>instantly resets EMA</strong> whenever frame
+            MAD exceeds <code>0.24</code> (a hard camera cut).
+          </p>
+          <div class="formula-box">sceneDiff = mean(|curNorm - prevSmoothed|)
+if (sceneDiff &gt; cutThreshold) useEma = false         // instant cut snap, zero ghosting
+else smoothed = emaAlpha * shaped(cur) + (1 - emaAlpha) * prevSmoothed
+shaped(x) = 0.68 * x^gamma + 0.32 / (1 + exp(-(x - medNorm) * 3.4))</div>
+          <div class="grid-ctrl">
+            <div class="controls">
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>EMA Alpha (<code>emaAlpha</code>)</span>
+                  <span class="ctrl-val" id="val-ema">0.24</span>
+                </div>
+                <input id="sl-ema" type="range" min="0.05" max="1.00" step="0.01" value="0.24" />
+                <div class="hint-sm">Lower = calmer static background · 1.0 = no temporal smoothing</div>
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Scene-Cut Snap Threshold</span>
+                  <span class="ctrl-val" id="val-cut">0.24</span>
+                </div>
+                <input id="sl-cut" type="range" min="0.08" max="0.60" step="0.02" value="0.24" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Frame-to-Frame Model Jitter</span>
+                  <span class="ctrl-val" id="val-jitter">0.06</span>
+                </div>
+                <input id="sl-jitter" type="range" min="0.00" max="0.18" step="0.01" value="0.06" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Foreground Gamma (<code>x^gamma</code>)</span>
+                  <span class="ctrl-val" id="val-gamma">0.86</span>
+                </div>
+                <input id="sl-gamma" type="range" min="0.55" max="1.35" step="0.02" value="0.86" />
+              </div>
+              <div class="btn-row">
+                <button class="chip warn" id="btn-scenecut">Trigger Hard Scene Cut</button>
+                <button class="chip" id="btn-pause-ema">Pause Timeline</button>
+              </div>
+            </div>
+            <div>
+              <div class="canvas-card">
+                <div class="canvas-bar">
+                  <span>Live Temporal Depth Stream: Raw Frame (Amber) vs. Stabilized Output (Cyan)</span>
+                  <span class="hint-sm" id="ema-status">Jitter Reduction: --</span>
+                </div>
+                <canvas id="cv-temporal" class="viz" width="820" height="260"></canvas>
+              </div>
+              <div class="callout">
+                Click <strong>Trigger Hard Scene Cut</strong>: with threshold <code>0.24</code>, the
+                cyan line jumps on frame 1 with zero lag. Raise threshold to <code>0.60</code> and
+                click again to see slow laggy ghosting when cut detection doesn't fire!
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- LAB 4: LIVE GPU SUPER-RESOLUTION (EASU + AMD FSR 1.0 RCAS)          -->
+      <!-- =================================================================== -->
+      <section class="lab" id="lab-fsr">
+        <div class="lab-head">
+          <h2>4. Live 90Hz GPU Super-Resolution: EASU Directional + FSR RCAS</h2>
+          <span class="src-tag">src/shared/spatial_renderer.ts · sampleSuperResColor()</span>
+        </div>
+        <div class="lab-body">
+          <p class="lab-intro">
+            During live 60–90Hz VR video playback, running a heavy neural SR model on every frame
+            would drop framerate. Instead, our fragment shader executes a two-stage GPU pass:
+            <strong>Stage 1</strong> blends softly along the detected edge tangent to clean diagonal
+            staircasing, and <strong>Stage 2</strong> runs AMD FSR 1.0 Robust Contrast-Adaptive
+            Sharpening (RCAS) with strict local neighborhood clamping to prevent ringing halos.
+          </p>
+          <div class="formula-box">Stage 1: w_axis = 1 / (0.04 + 12 * grad_axis²),  baseC = mix(c, dirAvg, aniso * 0.22 * uSrSharpen)
+Stage 2: rcasW  = clamp(max(-minL/(4*maxL), (1-maxL)/(4*minL-4)), -lobeCap, 0) * sharpen * edgeAtten
+output          = clamp((baseC + (n+s+w+e)*rcasW) / (1 + 4*rcasW), minNbr, maxNbr)</div>
+          <div class="grid-ctrl">
+            <div class="controls">
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>SR Strength (<code>uSrSharpen</code>)</span>
+                  <span class="ctrl-val" id="val-sr">0.42</span>
+                </div>
+                <input id="sl-sr" type="range" min="0.00" max="0.80" step="0.02" value="0.42" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>RCAS Max Negative Lobe</span>
+                  <span class="ctrl-val" id="val-lobe">0.22</span>
+                </div>
+                <input id="sl-lobe" type="range" min="0.00" max="0.32" step="0.01" value="0.22" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Split Comparison Slider</span>
+                  <span class="ctrl-val" id="val-split">50%</span>
+                </div>
+                <input id="sl-split" type="range" min="5" max="95" step="1" value="50" />
+              </div>
+              <label class="toggle">
+                <input id="chk-easu" type="checkbox" checked />
+                <span><strong>Stage 1: Directional Anti-Staircase</strong></span>
+              </label>
+              <label class="toggle">
+                <input id="chk-clamp" type="checkbox" checked />
+                <span><strong>Anti-Ringing Clamp</strong> (uncheck to see halos!)</span>
+              </label>
+            </div>
+            <div>
+              <div class="canvas-card">
+                <div class="canvas-bar">
+                  <span>Left: Raw Low-Res Video (Bilinear) · Right: Live GPU EASU + FSR RCAS</span>
+                  <span class="hint-sm">6× Zoomed Pixel Inspection</span>
+                </div>
+                <canvas id="cv-fsr" class="viz" width="820" height="290"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- LAB 5: OVERLAPPING TILED AI SUPER-RESOLUTION                        -->
+      <!-- =================================================================== -->
+      <section class="lab" id="lab-tiles">
+        <div class="lab-head">
+          <h2>5. Overlapping Tiled Neural Super-Resolution (Swin2SR 4× / APISR 2×)</h2>
+          <span class="src-tag">src/shared/sr_preprocess.ts · planSrTiles() &amp; blendSrTileIntoAccumulator()</span>
+        </div>
+        <div class="lab-body">
+          <p class="lab-intro">
+            Transformer and RRDB neural upscalers scale quadratically in GPU memory
+            (<code>O(N²)</code>). To upscale crisp high-res frames without GPU out-of-memory errors
+            or grid seams, we split the frame into overlapping tiles, pad each tile to the model's
+            attention multiple (<code>4</code> for APISR, <code>8</code> for Swin2SR), and accumulate
+            tiles using feathered ramp weights <code>w = wx * wy</code> across interior overlap bands.
+          </p>
+          <div class="formula-box">step = max(16, tileSize - overlap)
+wx   = min(hasLeftEdge ? (tx+0.5)/outOverlap : 1, hasRightEdge ? (tileOutW-tx-0.5)/outOverlap : 1)
+pixel = (Σ tileRgb_k * wx_k * wy_k) / (Σ wx_k * wy_k)</div>
+          <div class="grid-ctrl">
+            <div class="controls">
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Source Width</span>
+                  <span class="ctrl-val" id="val-tw">768 px</span>
+                </div>
+                <input id="sl-tw" type="range" min="192" max="1024" step="32" value="768" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Source Height</span>
+                  <span class="ctrl-val" id="val-th">432 px</span>
+                </div>
+                <input id="sl-th" type="range" min="144" max="768" step="24" value="432" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Tile Size (<code>tileSize</code>)</span>
+                  <span class="ctrl-val" id="val-tsize">256 px</span>
+                </div>
+                <input id="sl-tsize" type="range" min="128" max="384" step="16" value="256" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Overlap Margin (<code>overlap</code>)</span>
+                  <span class="ctrl-val" id="val-tover">16 px</span>
+                </div>
+                <input id="sl-tover" type="range" min="0" max="48" step="4" value="16" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label"><span>SR Model Scale</span></div>
+                <div class="btn-row" id="tile-scale-btns">
+                  <button class="chip" data-scale="2">APISR 2× (pad 4)</button>
+                  <button class="chip active" data-scale="4">Swin2SR RealWorld 4× (pad 8)</button>
+                </div>
+              </div>
+              <label class="toggle">
+                <input id="chk-feather" type="checkbox" checked />
+                <span><strong>Feathered Seam Blending</strong> (uncheck to see hard seam)</span>
+              </label>
+            </div>
+            <div>
+              <div class="canvas-card">
+                <div class="canvas-bar">
+                  <span>Tile Partition Map &amp; Seam Blending Profile</span>
+                  <span class="hint-sm" id="tile-summary">Tiles: --</span>
+                </div>
+                <canvas id="cv-tiles" class="viz" width="820" height="270"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- LAB 6: WORLD-LOCKED 360° IBL SKY DOME & HMD-TRACKED HRTF AUDIO      -->
+      <!-- =================================================================== -->
+      <section class="lab" id="lab-ibl">
+        <div class="lab-head">
+          <h2>6. World-Locked 360° Sky Dome Matrix &amp; HMD-Tracked HRTF Spatial Audio</h2>
+          <span class="src-tag">src/shared/ibl_env.ts · writeSkyRayMatrixInto() &amp; content/spatial_audio.ts</span>
+        </div>
+        <div class="lab-body">
+          <p class="lab-intro">
+            When you rotate your head in VR, two things must stay firmly anchored in world space:
+            (1) the 360° <strong>Venice Sunrise</strong> sky dome &amp; limestone piazza floor via the camera-to-world inverse rotation
+            <code>R_view^T · P_clip_to_view</code> (using <code>R_view</code> without transposing
+            makes the sky spin the wrong way!), and (2) the <strong>HRTF 3D audio source</strong>
+            locked at the virtual screen center so turning your head shifts sound naturally between
+            your left and right ears.
+          </p>
+          <div class="formula-box">skyRayWorld = R_view^T * [(ndcX + proj[8]) / proj[0], (ndcY + proj[9]) / proj[5], -1]
+equirectUV  = [atan(d.z, d.x) / (2π) + 0.5,  0.5 - asin(clamp(d.y, -1, 1)) / π]
+earPanDot   = dot(normalize(screenWorldPos - listenerPos), listenerRightVec)</div>
+          <div class="grid-ctrl">
+            <div class="controls">
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>HMD Head Yaw</span>
+                  <span class="ctrl-val" id="val-hyaw">0°</span>
+                </div>
+                <input id="sl-hyaw" type="range" min="-180" max="180" step="1" value="0" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>HMD Head Pitch</span>
+                  <span class="ctrl-val" id="val-hpitch">0°</span>
+                </div>
+                <input id="sl-hpitch" type="range" min="-60" max="60" step="1" value="0" />
+              </div>
+              <div class="ctrl-row">
+                <div class="ctrl-label">
+                  <span>Audio Distance Rolloff</span>
+                  <span class="ctrl-val" id="val-adist">1.60 m</span>
+                </div>
+                <input id="sl-adist" type="range" min="1.1" max="4.5" step="0.1" value="1.6" />
+              </div>
+              <label class="toggle">
+                <input id="chk-worldlock" type="checkbox" checked />
+                <span><strong>World-Locked <code>R_view^T</code></strong> (uncheck to see inverse-spin bug)</span>
+              </label>
+              <div class="btn-row">
+                <button class="chip" id="btn-look-left">Look 90° Left</button>
+                <button class="chip" id="btn-look-center">Center 0°</button>
+                <button class="chip" id="btn-look-right">Look 90° Right</button>
+              </div>
+            </div>
+            <div>
+              <div class="grid-2">
+                <div class="canvas-card">
+                  <div class="canvas-bar">
+                    <span>360° Venice Sunrise Sky Viewport</span>
+                    <span class="hint-sm" id="sky-ray-readout">Ray: (0.00, 0.00, -1.00)</span>
+                  </div>
+                  <canvas id="cv-sky" class="viz" width="420" height="260"></canvas>
+                </div>
+                <div class="canvas-card">
+                  <div class="canvas-bar">
+                    <span>Top-Down HRTF Binaural Audio Field</span>
+                    <span class="hint-sm" id="hrtf-readout">L: 50% · R: 50%</span>
+                  </div>
+                  <canvas id="cv-hrtf" class="viz" width="420" height="260"></canvas>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <footer>
+        Auto Spatializer 3D · Local WebGPU/WASM Depth Anything V2 + WebXR Engine · Zero External Dependencies
+      </footer>
+    </main>
+
+    <script>
+      // =========================================================================
+      // SHARED MATH HELPERS (Exact mirror of src/shared/vr_comfort.ts)
+      // =========================================================================
+      const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+      const smoothstep = (e0, e1, x) => {
+        const t = clamp((x - e0) / (e1 - e0), 0, 1);
+        return t * t * (3 - 2 * t);
+      };
+
+      const DEPTH_PRESETS = {
+        subtle: { depthScale: 0.14, convergence: 0.7, curvature: 0.08, comfortMode: true, xrDepthBoost: 1.0, depthContrast: 1.04 },
+        cinema: { depthScale: 0.22, convergence: 0.58, curvature: 0.1, comfortMode: false, xrDepthBoost: 1.55, depthContrast: 1.1 },
+        portrait: { depthScale: 0.28, convergence: 0.54, curvature: 0.1, comfortMode: false, xrDepthBoost: 1.75, depthContrast: 1.14 },
+        popout: { depthScale: 0.36, convergence: 0.46, curvature: 0.1, comfortMode: false, xrDepthBoost: 2.05, depthContrast: 1.18 },
+        extreme: { depthScale: 0.44, convergence: 0.4, curvature: 0.08, comfortMode: false, xrDepthBoost: 2.3, depthContrast: 1.22 },
+      };
+
+      const CINEMA_WIDTH_RATIO = 2 * Math.tan((34 * Math.PI) / 180); // 68° H zero-dizziness cinema envelope
+
+      function applyComfortBounds(p) {
+        if (p.comfortMode) {
+          return {
+            depthScale: clamp(p.depthScale, 0.06, 0.3),
+            convergence: clamp(p.convergence, 0.6, 0.85),
+            curvature: clamp(p.curvature, 0.06, 0.3),
+            popOutScale: 0.55,
+            edgeFeather: 0.095,
+          };
+        }
+        return {
+          depthScale: clamp(p.depthScale, 0.05, 0.55),
+          convergence: clamp(p.convergence, 0.22, 0.85),
+          curvature: clamp(p.curvature, 0.0, 0.45),
+          popOutScale: 1.0,
+          edgeFeather: 0.09,
+        };
+      }
+
+      function computeEffectiveDepth(baseDepth, dist, presetId, comfortMode) {
+        const cfg = DEPTH_PRESETS[presetId] || DEPTH_PRESETS.portrait;
+        const safeDist = clamp(dist, 1.1, 6.0);
+        const distFactor = clamp(safeDist / 2.0, 0.7, 2.5);
+        const boost = comfortMode ? Math.min(cfg.xrDepthBoost, 1.15) : cfg.xrDepthBoost;
+        return Math.min(safeDist * 0.85, baseDepth * distFactor * boost);
+      }
+
+      function projectVertex(u, v, rawDepth, st) {
+        const b = applyComfortBounds(st);
+        const cfg = DEPTH_PRESETS[st.preset] || DEPTH_PRESETS.portrait;
+        const effDepth = computeEffectiveDepth(b.depthScale, st.dist, st.preset, st.comfortMode);
+        const contrast = clamp(st.comfortMode ? Math.min(cfg.depthContrast, 1.1) : cfg.depthContrast, 1.0, 1.4);
+        const screenW = clamp(st.dist, 1.1, 6.0) * CINEMA_WIDTH_RATIO;
+        const screenH = screenW / (16 / 9);
+
+        const dCent = rawDepth - 0.5;
+        const shaped = clamp(0.5 + dCent * (contrast - (contrast - 1.0) * 4.0 * dCent * dCent), 0, 1);
+
+        const cx = u - 0.5;
+        const cy = 0.5 - v;
+        const curveZ = b.curvature * cx * cx * 0.95;
+        const sx = cx * screenW;
+        const sy = cy * screenH - 0.04;
+        const sz = -st.dist + curveZ;
+
+        const edgePop =
+          smoothstep(0, b.edgeFeather, u) *
+          smoothstep(0, b.edgeFeather, 1 - u) *
+          smoothstep(0, b.edgeFeather * 0.85, v) *
+          smoothstep(0, b.edgeFeather * 0.85, 1 - v);
+        const bgFeather = Math.max(0.005, b.edgeFeather * 0.25);
+        const edgeBg =
+          smoothstep(0, bgFeather, u) *
+          smoothstep(0, bgFeather, 1 - u) *
+          smoothstep(0, bgFeather, v) *
+          smoothstep(0, bgFeather, 1 - v);
+
+        const absSz = Math.max(0.5, -sz);
+        const baseInvZ = 1.0 / absSz;
+        const depthRatio = Math.max(0, effDepth / absSz);
+        const isComfort = b.popOutScale < 0.8;
+        const dSigned = shaped - b.convergence;
+
+        let deltaInvZ = 0;
+        if (dSigned > 0) {
+          const fgNorm = dSigned / Math.max(0.2, 1.0 - b.convergence);
+          const fgLifted = isComfort ? fgNorm : Math.pow(fgNorm, 0.88);
+          const maxPopD = isComfort ? 0.08 : 0.36;
+          const rawPopD = fgLifted * depthRatio * 0.72 * b.popOutScale;
+          deltaInvZ = maxPopD * Math.tanh(rawPopD / maxPopD) * edgePop;
+        } else {
+          const bgNorm = -dSigned / Math.max(0.2, b.convergence);
+          const maxRecessD = Math.min(baseInvZ * 0.34, isComfort ? 0.11 : 0.16);
+          const rawRecessD = bgNorm * depthRatio * 0.38;
+          deltaInvZ = -maxRecessD * Math.tanh(rawRecessD / maxRecessD) * edgeBg;
+        }
+
+        const headX = st.headTrack ? st.headX : 0;
+        const headZ = 0;
+        const relZ = Math.min(-0.5, sz - headZ);
+        const targetInvZ = clamp(baseInvZ + deltaInvZ, baseInvZ * 0.52, 1.0 / 0.9);
+        const zNew = Math.min(headZ - 0.55, -1.0 / targetInvZ);
+        const rayScale = (zNew - headZ) / relZ;
+        return {
+          x: headX + (sx - headX) * rayScale,
+          y: sy * rayScale,
+          z: zNew,
+          screenZ: sz,
+        };
+      }
+
+      const vergenceDeg = (z) => (2 * Math.atan(0.032 / Math.max(0.25, -z)) * 180) / Math.PI;
+
+      // =========================================================================
+      // LAB 1: STEREO TOP-DOWN + LIVE 3D PREVIEW
+      // =========================================================================
+      const stereoState = {
+        preset: 'portrait',
+        dist: 2.7,
+        depthScale: 0.28,
+        convergence: 0.54,
+        curvature: 0.1,
+        headX: 0,
+        comfortMode: false,
+        headTrack: true,
+        viewMode: 'parallax',
+      };
+
+      // Synthetic portrait scene profile along horizontal slice (u in [0,1])
+      function sceneDepthAt(u, v) {
+        // Background landscape ~0.12, midground table ~0.48, foreground person ~0.92
+        const dx = (u - 0.5) * 1.78;
+        const dyHead = v - 0.36;
+        const headDist = Math.hypot(dx / 0.22, dyHead / 0.19);
+        const torsoDist = Math.hypot(dx / 0.38, (v - 0.78) / 0.34);
+        if (headDist < 1.0) return 0.94 - headDist * 0.09;
+        if (torsoDist < 1.0 && v > 0.48) return 0.88 - torsoDist * 0.11;
+        // Left midground object
+        const propDist = Math.hypot((u - 0.22) / 0.11, (v - 0.68) / 0.22);
+        if (propDist < 1.0) return 0.56 - propDist * 0.06;
+        // Horizon depth gradient
+        return 0.08 + smoothstep(0.35, 0.95, v) * 0.16;
+      }
+
+      function sceneColorAt(u, v) {
+        const dx = (u - 0.5) * 1.78;
+        const headDist = Math.hypot(dx / 0.22, (v - 0.36) / 0.19);
+        const torsoDist = Math.hypot(dx / 0.38, (v - 0.78) / 0.34);
+        if (headDist < 1.0) {
+          const shade = 1.0 - headDist * 0.25;
+          return [238 * shade, 194 * shade, 162 * shade];
+        }
+        if (torsoDist < 1.0 && v > 0.48) {
+          const shade = 1.0 - torsoDist * 0.32;
+          return [64 * shade, 178 * shade, 235 * shade];
+        }
+        const propDist = Math.hypot((u - 0.22) / 0.11, (v - 0.68) / 0.22);
+        if (propDist < 1.0) return [72, 196, 138];
+        // Dawn mountain background
+        const ridge = 0.52 - 0.1 * Math.sin(u * 9.5) - 0.05 * Math.cos(u * 17.0);
+        if (v < ridge) {
+          const t = clamp(v / ridge, 0, 1);
+          return [110 + t * 115, 118 + t * 65, 190 - t * 20];
+        }
+        return [84, 72, 92];
+      }
+
+      function renderLab1() {
+        document.getElementById('val-dist').textContent = `${stereoState.dist.toFixed(2)} m`;
+        document.getElementById('val-depth').textContent = stereoState.depthScale.toFixed(2);
+        document.getElementById('val-conv').textContent = stereoState.convergence.toFixed(2);
+        document.getElementById('val-curve').textContent = stereoState.curvature.toFixed(2);
+        document.getElementById('val-headx').textContent = `${stereoState.headX >= 0 ? '+' : ''}${stereoState.headX.toFixed(2)} m`;
+
+        // 1. Top-down X-Z diagram
+        const cv = document.getElementById('cv-topdown');
+        const ctx = cv.getContext('2d');
+        const W = cv.width, H = cv.height;
+        ctx.fillStyle = '#060b16';
+        ctx.fillRect(0, 0, W, H);
+
+        const maxZ = Math.max(3.2, stereoState.dist * 1.55);
+        const toPx = (x, z) => [W * 0.5 + x * (W * 0.155), H - 36 + (z / maxZ) * (H - 64)];
+
+        // Distance grid rings
+        ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+        ctx.lineWidth = 1;
+        ctx.font = '11px ui-monospace, monospace';
+        ctx.fillStyle = '#64748b';
+        for (let z = 0.5; z <= maxZ; z += 0.5) {
+          const [, py] = toPx(0, -z);
+          ctx.beginPath();
+          ctx.moveTo(16, py);
+          ctx.lineTo(W - 16, py);
+          ctx.stroke();
+          ctx.fillText(`-${z.toFixed(1)}m`, 8, py - 3);
+        }
+
+        // Reference screen plane & HUD panel plane
+        const scrW = clamp(stereoState.dist, 1.1, 6.0) * CINEMA_WIDTH_RATIO;
+        const [slx, sly] = toPx(-scrW * 0.5, -stereoState.dist);
+        const [srx] = toPx(scrW * 0.5, -stereoState.dist);
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(slx, sly);
+        ctx.lineTo(srx, sly);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillText('Screen', Math.min(W - 46, srx + 4), sly + 4);
+
+        const panelZ = -clamp(stereoState.dist * 0.84, 1.15, 2.2);
+        const [plx, ply] = toPx(-0.55, panelZ);
+        const [prx] = toPx(0.55, panelZ);
+        ctx.strokeStyle = 'rgba(167, 139, 250, 0.7)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(plx, ply);
+        ctx.lineTo(prx, ply);
+        ctx.stroke();
+        ctx.fillStyle = '#a78bfa';
+        ctx.fillText('VR HUD', prx + 6, ply + 4);
+
+        // User head & eyes
+        const [hx, hy] = toPx(stereoState.headX, 0);
+        const [lex, ley] = toPx(stereoState.headX - 0.032, 0);
+        const [rex, rey] = toPx(stereoState.headX + 0.032, 0);
+
+        // Draw displaced mesh profile at v=0.45 (eye level across portrait)
+        const samples = 90;
+        const pts = [];
+        for (let i = 0; i <= samples; i++) {
+          const u = i / samples;
+          const d = sceneDepthAt(u, 0.45);
+          const p = projectVertex(u, 0.45, d, stereoState);
+          pts.push({ u, d, ...p, px: toPx(p.x, p.z) });
+        }
+
+        // Cyclopean rays from head (or fixed origin if headTrack=false)
+        const [rayOx, rayOy] = toPx(stereoState.headTrack ? stereoState.headX : 0, 0);
+        ctx.strokeStyle = stereoState.headTrack
+          ? 'rgba(56, 189, 248, 0.16)'
+          : 'rgba(251, 113, 133, 0.25)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= samples; i += 10) {
+          ctx.beginPath();
+          ctx.moveTo(rayOx, rayOy);
+          ctx.lineTo(pts[i].px[0], pts[i].px[1]);
+          ctx.stroke();
+        }
+
+        // Draw displaced 3D surface segments colored by stand-out vs recessed
+        ctx.lineWidth = 4;
+        for (let i = 1; i < pts.length; i++) {
+          const a = pts[i - 1], b = pts[i];
+          const midZ = (a.z + b.z) * 0.5;
+          const refZ = (a.screenZ + b.screenZ) * 0.5;
+          ctx.strokeStyle = midZ > refZ + 0.04 ? '#38bdf8' : midZ < refZ - 0.04 ? '#64748b' : '#fbbf24';
+          ctx.beginPath();
+          ctx.moveTo(a.px[0], a.px[1]);
+          ctx.lineTo(b.px[0], b.px[1]);
+          ctx.stroke();
+        }
+
+        // Draw user head + eyes
+        ctx.fillStyle = '#0f172a';
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(lex, ley - 4, 3.5, 0, Math.PI * 2);
+        ctx.arc(rex, rey - 4, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillText('User HMD', hx - 26, hy + 24);
+
+        // Metrics
+        const fg = projectVertex(0.5, 0.45, 0.95, stereoState);
+        const bg = projectVertex(0.5, 0.45, 0.05, stereoState);
+        const popScreen = fg.z - -stereoState.dist;
+        const bgBack = -stereoState.dist - bg.z;
+        const span = fg.z - bg.z;
+        const fwdPct = Math.round((Math.max(0, popScreen) / Math.max(0.01, span)) * 100);
+        const verg = vergenceDeg(fg.z) - vergenceDeg(bg.z);
+
+        document.getElementById('m-fgz').textContent = `${fg.z.toFixed(2)} m`;
+        document.getElementById('m-panz').textContent = `${panelZ.toFixed(2)} m`;
+        document.getElementById('m-scrz').textContent = `-${stereoState.dist.toFixed(2)} m`;
+        document.getElementById('m-bgz').textContent = `${bg.z.toFixed(2)} m`;
+        const popEl = document.getElementById('m-pop');
+        popEl.textContent = `${popScreen >= 0 ? '+' : ''}${popScreen.toFixed(2)} m (${fwdPct}%)`;
+        popEl.className = `v ${popScreen > bgBack ? 'ok' : 'warn-txt'}`;
+        const vEl = document.getElementById('m-verg');
+        vEl.textContent = `${verg.toFixed(2)}°`;
+        vEl.className = `v ${verg >= 1.1 && verg <= 3.2 ? 'ok' : verg > 3.2 ? 'bad' : 'warn-txt'}`;
+
+        // 2. Live 3D Projected View (Parallax / Anaglyph / SBS / Depth Map)
+        const sv = document.getElementById('cv-stereo');
+        const sctx = sv.getContext('2d');
+        const SW = sv.width, SH = sv.height;
+        sctx.fillStyle = '#090e1c';
+        sctx.fillRect(0, 0, SW, SH);
+
+        const renderEye = (eyeOffsetX, xOff, wRect, tint) => {
+          const cols = 64, rows = 44;
+          const fov = 0.85;
+          const f = (wRect * 0.5) / Math.tan(fov * 0.5);
+          const camX = stereoState.headX + eyeOffsetX;
+          const proj = (p) => {
+            const dx = p.x - camX;
+            const dy = p.y;
+            const dz = Math.max(0.25, -p.z);
+            return [xOff + wRect * 0.5 + (dx / dz) * f, SH * 0.5 - (dy / dz) * f];
+          };
+          const grid = [];
+          for (let r = 0; r <= rows; r++) {
+            const v = r / rows;
+            const row = [];
+            for (let c = 0; c <= cols; c++) {
+              const u = c / cols;
+              const d = sceneDepthAt(u, v);
+              const p = projectVertex(u, v, d, stereoState);
+              const [px, py] = proj(p);
+              row.push({ px, py, z: p.z, d, col: sceneColorAt(u, v) });
+            }
+            grid.push(row);
+          }
+          // Painter's sort back-to-front by Z
+          const quads = [];
+          for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+              const a = grid[r][c], b = grid[r][c + 1], d0 = grid[r + 1][c + 1], e = grid[r + 1][c];
+              quads.push({ a, b, d0, e, z: (a.z + b.z + d0.z + e.z) * 0.25 });
+            }
+          }
+          quads.sort((p, q) => p.z - q.z);
+          for (const q of quads) {
+            let [rr, gg, bb] = q.a.col;
+            if (stereoState.viewMode === 'depth') {
+              const g = Math.round(q.a.d * 255);
+              rr = g * 0.55 + 40; gg = g * 0.92; bb = 255 - g * 0.4;
+            } else if (tint === 'red') {
+              gg = 0; bb = 0;
+            } else if (tint === 'cyan') {
+              rr = 0;
+            }
+            sctx.fillStyle = `rgb(${rr | 0},${gg | 0},${bb | 0})`;
+            sctx.beginPath();
+            sctx.moveTo(q.a.px, q.a.py);
+            sctx.lineTo(q.b.px, q.b.py);
+            sctx.lineTo(q.d0.px, q.d0.py);
+            sctx.lineTo(q.e.px, q.e.py);
+            sctx.closePath();
+            sctx.fill();
+          }
+        };
+
+        if (stereoState.viewMode === 'sbs') {
+          renderEye(-0.032, 0, SW * 0.5, null);
+          renderEye(0.032, SW * 0.5, SW * 0.5, null);
+          sctx.strokeStyle = 'rgba(148,163,184,0.4)';
+          sctx.beginPath();
+          sctx.moveTo(SW * 0.5, 0);
+          sctx.lineTo(SW * 0.5, SH);
+          sctx.stroke();
+        } else if (stereoState.viewMode === 'anaglyph') {
+          sctx.globalCompositeOperation = 'source-over';
+          renderEye(-0.032, 0, SW, 'red');
+          sctx.globalCompositeOperation = 'lighter';
+          renderEye(0.032, 0, SW, 'cyan');
+          sctx.globalCompositeOperation = 'source-over';
+        } else {
+          renderEye(0, 0, SW, null);
+        }
+      }
+
+      document.querySelectorAll('#stereo-presets button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const p = btn.dataset.preset;
+          const cfg = DEPTH_PRESETS[p];
+          stereoState.preset = p;
+          stereoState.depthScale = cfg.depthScale;
+          stereoState.convergence = cfg.convergence;
+          stereoState.curvature = cfg.curvature;
+          stereoState.comfortMode = cfg.comfortMode;
+          document.getElementById('sl-depth').value = cfg.depthScale;
+          document.getElementById('sl-conv').value = cfg.convergence;
+          document.getElementById('sl-curve').value = cfg.curvature;
+          document.getElementById('chk-comfort').checked = cfg.comfortMode;
+          document.querySelectorAll('#stereo-presets button').forEach((b) => b.classList.toggle('active', b === btn));
+          renderLab1();
+        });
+      });
+      document.querySelectorAll('#stereo-view-modes button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          stereoState.viewMode = btn.dataset.vmode;
+          document.querySelectorAll('#stereo-view-modes button').forEach((b) => b.classList.toggle('active', b === btn));
+          renderLab1();
+        });
+      });
+      ['sl-dist', 'sl-depth', 'sl-conv', 'sl-curve', 'sl-headx'].forEach((id) => {
+        document.getElementById(id).addEventListener('input', () => {
+          stereoState.dist = Number(document.getElementById('sl-dist').value);
+          stereoState.depthScale = Number(document.getElementById('sl-depth').value);
+          stereoState.convergence = Number(document.getElementById('sl-conv').value);
+          stereoState.curvature = Number(document.getElementById('sl-curve').value);
+          stereoState.headX = Number(document.getElementById('sl-headx').value);
+          renderLab1();
+        });
+      });
+      document.getElementById('chk-comfort').addEventListener('change', (e) => {
+        stereoState.comfortMode = e.target.checked;
+        renderLab1();
+      });
+      document.getElementById('chk-headtrack').addEventListener('change', (e) => {
+        stereoState.headTrack = e.target.checked;
+        renderLab1();
+      });
+
+      // =========================================================================
+      // LAB 2: 9-TAP EDGE-PRESERVING BILATERAL DEPTH FILTER
+      // =========================================================================
+      function renderLab2() {
+        const sigma = Number(document.getElementById('sl-bsigma').value);
+        const rad = Number(document.getElementById('sl-brad').value);
+        const cw = Number(document.getElementById('sl-bcw').value);
+        const noiseAmp = Number(document.getElementById('sl-bnoise').value);
+        document.getElementById('val-bsigma').textContent = sigma.toFixed(1);
+        document.getElementById('val-brad').textContent = rad.toFixed(2);
+        document.getElementById('val-bcw').textContent = cw.toFixed(1);
+        document.getElementById('val-bnoise').textContent = noiseAmp.toFixed(2);
+
+        const N = 160;
+        const clean = new Float32Array(N);
+        const raw = new Float32Array(N);
+        for (let i = 0; i < N; i++) {
+          const base = i >= 55 && i <= 108 ? 0.85 : 0.22;
+          clean[i] = base;
+          // Deterministic ViT patch-grid ripple + slight jitter
+          const patchRipple = Math.sin(i * 0.9) * 0.6 + Math.cos(i * 2.1) * 0.4;
+          raw[i] = clamp(base + patchRipple * noiseAmp, 0, 1);
+        }
+
+        const filtered = new Float32Array(N);
+        const step = Math.max(1, Math.round(rad * 2));
+        for (let i = 0; i < N; i++) {
+          const c = raw[i];
+          const sL = raw[Math.max(0, i - step)];
+          const sR = raw[Math.min(N - 1, i + step)];
+          const sL2 = raw[Math.max(0, i - step * 2)];
+          const sR2 = raw[Math.min(N - 1, i + step * 2)];
+          const wL = Math.exp(-Math.abs(sL - c) * sigma);
+          const wR = Math.exp(-Math.abs(sR - c) * sigma);
+          const wL2 = 0.65 * Math.exp(-Math.abs(sL2 - c) * sigma);
+          const wR2 = 0.65 * Math.exp(-Math.abs(sR2 - c) * sigma);
+          filtered[i] = (c * cw + sL * wL + sR * wR + sL2 * wL2 + sR2 * wR2) / (cw + wL + wR + wL2 + wR2);
+        }
+
+        const rawEdge = Math.abs(raw[56] - raw[53]);
+        const filtEdge = Math.abs(filtered[56] - filtered[53]);
+        const retention = Math.min(100, Math.round((filtEdge / Math.max(0.01, rawEdge)) * 100));
+        let rawFlat = 0, filtFlat = 0;
+        for (let i = 10; i < 45; i++) {
+          rawFlat += Math.abs(raw[i] - clean[i]);
+          filtFlat += Math.abs(filtered[i] - clean[i]);
+        }
+        const smoothPct = Math.round((1 - filtFlat / Math.max(1e-4, rawFlat)) * 100);
+        document.getElementById('bilat-metrics').textContent =
+          `Silhouette Retention: ${retention}% · Flat Ripple Cut: ${Math.max(0, smoothPct)}%`;
+
+        const cv = document.getElementById('cv-bilateral');
+        const ctx = cv.getContext('2d');
+        const W = cv.width, H = cv.height;
+        ctx.fillStyle = '#060b16';
+        ctx.fillRect(0, 0, W, H);
+
+        // Grid
+        ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+        for (let g = 0.2; g <= 0.8; g += 0.2) {
+          const y = H - 24 - g * (H - 50);
+          ctx.beginPath(); ctx.moveTo(24, y); ctx.lineTo(W - 20, y); ctx.stroke();
+        }
+        const drawLine = (arr, color, width, dash = []) => {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = width;
+          ctx.setLineDash(dash);
+          ctx.beginPath();
+          for (let i = 0; i < N; i++) {
+            const x = 24 + (i / (N - 1)) * (W - 44);
+            const y = H - 24 - arr[i] * (H - 50);
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+        };
+        drawLine(clean, 'rgba(148,163,184,0.35)', 1.5, [4, 4]);
+        drawLine(raw, 'rgba(251,191,36,0.75)', 2);
+        drawLine(filtered, '#38bdf8', 3);
+
+        ctx.font = '12px system-ui, sans-serif';
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText('Ground Truth Edge (dashed)', 30, 20);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillText('Raw Patch-Noisy Depth', 220, 20);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillText('Bilateral Filtered Output', 395, 20);
+      }
+      ['sl-bsigma', 'sl-brad', 'sl-bcw', 'sl-bnoise'].forEach((id) =>
+        document.getElementById(id).addEventListener('input', renderLab2),
+      );
+
+      // =========================================================================
+      // LAB 3: MOTION-ADAPTIVE TEMPORAL EMA & SCENE-CUT SNAP
+      // =========================================================================
+      const emaHistory = [];
+      let emaPaused = false;
+      let emaTarget = 0.28;
+      let emaPrev = 0.28;
+      let emaTick = 0;
+
+      function stepEma() {
+        const alpha = Number(document.getElementById('sl-ema').value);
+        const cutThresh = Number(document.getElementById('sl-cut').value);
+        const jitter = Number(document.getElementById('sl-jitter').value);
+        const gamma = Number(document.getElementById('sl-gamma').value);
+        document.getElementById('val-ema').textContent = alpha.toFixed(2);
+        document.getElementById('val-cut').textContent = cutThresh.toFixed(2);
+        document.getElementById('val-jitter').textContent = jitter.toFixed(2);
+        document.getElementById('val-gamma').textContent = gamma.toFixed(2);
+
+        if (!emaPaused) {
+          emaTick++;
+          const rawNorm = clamp(
+            emaTarget + (Math.sin(emaTick * 1.7) * 0.55 + (Math.random() - 0.5) * 1.4) * jitter,
+            0,
+            1,
+          );
+          const shaped = clamp(
+            0.68 * Math.pow(rawNorm, gamma) + 0.32 / (1 + Math.exp(-(rawNorm - 0.5) * 3.4)),
+            0,
+            1,
+          );
+          const diff = Math.abs(rawNorm - emaPrev);
+          const snapped = diff > cutThresh;
+          const out = snapped ? shaped : alpha * shaped + (1 - alpha) * emaPrev;
+          emaPrev = out;
+          emaHistory.push({ raw: rawNorm, out, snapped });
+          if (emaHistory.length > 140) emaHistory.shift();
+        }
+
+        const cv = document.getElementById('cv-temporal');
+        const ctx = cv.getContext('2d');
+        const W = cv.width, H = cv.height;
+        ctx.fillStyle = '#060b16';
+        ctx.fillRect(0, 0, W, H);
+        ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+        for (let g = 0.2; g <= 0.8; g += 0.2) {
+          const y = H - 22 - g * (H - 46);
+          ctx.beginPath(); ctx.moveTo(16, y); ctx.lineTo(W - 16, y); ctx.stroke();
+        }
+
+        if (emaHistory.length > 2) {
+          const plot = (key, color, lw) => {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = lw;
+            ctx.beginPath();
+            emaHistory.forEach((pt, idx) => {
+              const x = 16 + (idx / 139) * (W - 32);
+              const y = H - 22 - pt[key] * (H - 46);
+              if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+          };
+          plot('raw', 'rgba(251,191,36,0.75)', 2);
+          plot('out', '#38bdf8', 3);
+
+          // Highlight scene-cut snaps
+          emaHistory.forEach((pt, idx) => {
+            if (pt.snapped) {
+              const x = 16 + (idx / 139) * (W - 32);
+              ctx.strokeStyle = 'rgba(251,113,133,0.75)';
+              ctx.lineWidth = 1.5;
+              ctx.setLineDash([4, 4]);
+              ctx.beginPath(); ctx.moveTo(x, 14); ctx.lineTo(x, H - 18); ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          });
+
+          let rJit = 0, oJit = 0;
+          for (let i = 1; i < emaHistory.length; i++) {
+            if (emaHistory[i].snapped) continue;
+            rJit += Math.abs(emaHistory[i].raw - emaHistory[i - 1].raw);
+            oJit += Math.abs(emaHistory[i].out - emaHistory[i - 1].out);
+          }
+          const red = Math.max(0, Math.round((1 - oJit / Math.max(1e-4, rJit)) * 100));
+          document.getElementById('ema-status').textContent = `Temporal Jitter Cut: ${red}%`;
+        }
+      }
+      document.getElementById('btn-scenecut').addEventListener('click', () => {
+        emaTarget = emaTarget < 0.5 ? 0.82 : 0.24;
+      });
+      document.getElementById('btn-pause-ema').addEventListener('click', (e) => {
+        emaPaused = !emaPaused;
+        e.target.textContent = emaPaused ? 'Resume Timeline' : 'Pause Timeline';
+      });
+      // Pre-seed 85 frames (including one hard scene cut) so the chart is immediately rich on load
+      for (let i = 0; i < 85; i++) {
+        if (i === 42) emaTarget = 0.80;
+        if (i === 68) emaTarget = 0.30;
+        stepEma();
+      }
+      setInterval(stepEma, 75);
+
+      // =========================================================================
+      // LAB 4: LIVE GPU EASU + FSR RCAS SUPER-RESOLUTION
+      // =========================================================================
+      const fsrSrcW = 136, fsrSrcH = 48;
+      const fsrSrc = new Float32Array(fsrSrcW * fsrSrcH * 3);
+      // Build crisp diagonal edge + fine stripe + subtle low-res blur test chart
+      for (let y = 0; y < fsrSrcH; y++) {
+        for (let x = 0; x < fsrSrcW; x++) {
+          let r = 0.14, g = 0.19, b = 0.30;
+          // Diagonal warm bar
+          const diag = (x - 42) * 0.72 - (y - 24) * 1.15;
+          const bar = smoothstep(-3.0, 2.2, diag) * (1 - smoothstep(14.0, 19.2, diag));
+          r += bar * 0.78; g += bar * 0.56; b += bar * 0.16;
+          // Circular ring on right
+          const cd = Math.hypot(x - 98, y - 24);
+          const ring = smoothstep(13.5, 11.2, cd) * smoothstep(6.2, 8.5, cd);
+          r += ring * 0.20; g += ring * 0.68; b += ring * 0.64;
+          // Fine soft text-like bars on left
+          if (x > 10 && x < 34 && (y % 6 === 2 || y % 6 === 3)) {
+            r = 0.75; g = 0.82; b = 0.92;
+          }
+          const idx = (y * fsrSrcW + x) * 3;
+          fsrSrc[idx] = clamp(r, 0, 1);
+          fsrSrc[idx + 1] = clamp(g, 0, 1);
+          fsrSrc[idx + 2] = clamp(b, 0, 1);
+        }
+      }
+
+      function renderLab4() {
+        const sr = Number(document.getElementById('sl-sr').value);
+        const lobeCap = Number(document.getElementById('sl-lobe').value);
+        const splitPct = Number(document.getElementById('sl-split').value);
+        const useEasu = document.getElementById('chk-easu').checked;
+        const useClamp = document.getElementById('chk-clamp').checked;
+        document.getElementById('val-sr').textContent = sr.toFixed(2);
+        document.getElementById('val-lobe').textContent = lobeCap.toFixed(2);
+        document.getElementById('val-split').textContent = `${splitPct}%`;
+
+        const cv = document.getElementById('cv-fsr');
+        const ctx = cv.getContext('2d');
+        const W = cv.width, H = cv.height;
+        const img = ctx.createImageData(W, H);
+        const splitX = Math.round((splitPct / 100) * W);
+
+        const sample = (sx, sy) => {
+          const x = clamp(sx, 0, fsrSrcW - 1), y = clamp(sy, 0, fsrSrcH - 1);
+          const x0 = Math.floor(x), y0 = Math.floor(y);
+          const x1 = Math.min(fsrSrcW - 1, x0 + 1), y1 = Math.min(fsrSrcH - 1, y0 + 1);
+          const fx = x - x0, fy = y - y0;
+          const out = [0, 0, 0];
+          for (let c = 0; c < 3; c++) {
+            const v00 = fsrSrc[(y0 * fsrSrcW + x0) * 3 + c];
+            const v10 = fsrSrc[(y0 * fsrSrcW + x1) * 3 + c];
+            const v01 = fsrSrc[(y1 * fsrSrcW + x0) * 3 + c];
+            const v11 = fsrSrc[(y1 * fsrSrcW + x1) * 3 + c];
+            out[c] = (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
+          }
+          return out;
+        };
+        const luma = (p) => 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+
+        for (let py = 0; py < H; py++) {
+          const sy = (py / H) * (fsrSrcH - 1);
+          for (let px = 0; px < W; px++) {
+            const sx = (px / W) * (fsrSrcW - 1);
+            const c = sample(sx, sy);
+            let out = c;
+            if (px > splitX && sr > 0.01) {
+              const n = sample(sx, sy - 1), s = sample(sx, sy + 1);
+              const w = sample(sx - 1, sy), e = sample(sx + 1, sy);
+              const nw = sample(sx - 1, sy - 1), ne = sample(sx + 1, sy - 1);
+              const sw = sample(sx - 1, sy + 1), se = sample(sx + 1, sy + 1);
+              const lC = luma(c), lN = luma(n), lS = luma(s), lW = luma(w), lE = luma(e);
+              let base = c;
+              if (useEasu) {
+                const gH = Math.abs(lW - lE), gV = Math.abs(lN - lS);
+                const gD1 = Math.abs(luma(nw) - luma(se)), gD2 = Math.abs(luma(ne) - luma(sw));
+                const wH = 1 / (0.04 + gH * gH * 12), wV = 1 / (0.04 + gV * gV * 12);
+                const wD1 = 0.7 / (0.04 + gD1 * gD1 * 12), wD2 = 0.7 / (0.04 + gD2 * gD2 * 12);
+                const wSum = wH + wV + wD1 + wD2;
+                const aniso = smoothstep(0.03, 0.24, Math.max(gH, gV, gD1, gD2) - Math.min(gH, gV, gD1, gD2));
+                const blend = aniso * 0.22 * sr;
+                base = [0, 1, 2].map((k) => {
+                  const dir = ((w[k] + e[k]) * 0.5 * wH + (n[k] + s[k]) * 0.5 * wV + (nw[k] + se[k]) * 0.5 * wD1 + (ne[k] + sw[k]) * 0.5 * wD2) / wSum;
+                  return c[k] * (1 - blend) + dir * blend;
+                });
+              }
+              const minL = Math.min(lC, lN, lS, lW, lE);
+              const maxL = Math.max(lC, lN, lS, lW, lE);
+              const hitMin = minL / Math.max(4 * maxL, 1e-4);
+              const hitMax = (1 - maxL) / Math.min(4 * minL - 4, -1e-4);
+              const lobe = clamp(Math.max(-hitMin, hitMax), -lobeCap, 0) * clamp(sr * 1.45, 0, 1);
+              const denom = 1 + 4 * lobe;
+              out = [0, 1, 2].map((k) => {
+                const v = (base[k] + (n[k] + s[k] + w[k] + e[k]) * lobe) / denom;
+                if (!useClamp) return clamp(v, 0, 1);
+                return clamp(v, Math.min(c[k], n[k], s[k], w[k], e[k]), Math.max(c[k], n[k], s[k], w[k], e[k]));
+              });
+            }
+            const oIdx = (py * W + px) * 4;
+            img.data[oIdx] = (out[0] * 255) | 0;
+            img.data[oIdx + 1] = (out[1] * 255) | 0;
+            img.data[oIdx + 2] = (out[2] * 255) | 0;
+            img.data[oIdx + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(splitX, 0); ctx.lineTo(splitX, H); ctx.stroke();
+      }
+      ['sl-sr', 'sl-lobe', 'sl-split'].forEach((id) =>
+        document.getElementById(id).addEventListener('input', renderLab4),
+      );
+      ['chk-easu', 'chk-clamp'].forEach((id) =>
+        document.getElementById(id).addEventListener('change', renderLab4),
+      );
+
+      // =========================================================================
+      // LAB 5: OVERLAPPING TILED AI SUPER-RESOLUTION
+      // =========================================================================
+      let tileScale = 4;
+      function planTiles(width, height, tileSize, overlap) {
+        if (width <= tileSize && height <= tileSize) return [{ x: 0, y: 0, w: width, h: height }];
+        const starts = (tot) => {
+          if (tot <= tileSize) return [0];
+          const step = Math.max(16, tileSize - overlap);
+          const arr = [];
+          for (let pos = 0; pos < tot; pos += step) {
+            const c = Math.min(pos, tot - tileSize);
+            if (!arr.length || arr[arr.length - 1] !== c) arr.push(c);
+            if (c + tileSize >= tot) break;
+          }
+          return arr;
+        };
+        const out = [];
+        for (const y of starts(height)) {
+          for (const x of starts(width)) {
+            out.push({ x, y, w: Math.min(tileSize, width - x), h: Math.min(tileSize, height - y) });
+          }
+        }
+        return out;
+      }
+
+      function renderLab5() {
+        const w = Number(document.getElementById('sl-tw').value);
+        const h = Number(document.getElementById('sl-th').value);
+        const tsize = Number(document.getElementById('sl-tsize').value);
+        const over = Number(document.getElementById('sl-tover').value);
+        const feathered = document.getElementById('chk-feather').checked;
+        document.getElementById('val-tw').textContent = `${w} px`;
+        document.getElementById('val-th').textContent = `${h} px`;
+        document.getElementById('val-tsize').textContent = `${tsize} px`;
+        document.getElementById('val-tover').textContent = `${over} px`;
+
+        const tiles = planTiles(w, h, tsize, over);
+        document.getElementById('tile-summary').textContent =
+          `${tiles.length} tile${tiles.length > 1 ? 's' : ''} · Output: ${w * tileScale}×${h * tileScale} px`;
+
+        const cv = document.getElementById('cv-tiles');
+        const ctx = cv.getContext('2d');
+        const W = cv.width, H = cv.height;
+        ctx.fillStyle = '#060b16';
+        ctx.fillRect(0, 0, W, H);
+
+        // Left: tile layout map
+        const mapBoxW = W * 0.55 - 32, mapBoxH = H - 40;
+        const sc = Math.min(mapBoxW / w, mapBoxH / h);
+        const ox = 20 + (mapBoxW - w * sc) * 0.5;
+        const oy = 20 + (mapBoxH - h * sc) * 0.5;
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(ox, oy, w * sc, h * sc);
+
+        const palette = [
+          'rgba(56,189,248,0.22)',
+          'rgba(167,139,250,0.22)',
+          'rgba(45,212,191,0.22)',
+          'rgba(251,191,36,0.22)',
+        ];
+        tiles.forEach((t, i) => {
+          const rx = ox + t.x * sc;
+          const ry = oy + t.y * sc;
+          const rw = t.w * sc;
+          const rh = t.h * sc;
+          ctx.fillStyle = palette[i % palette.length];
+          ctx.strokeStyle = 'rgba(241,245,249,0.7)';
+          ctx.lineWidth = 1.5;
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.strokeRect(rx, ry, rw, rh);
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = '11px ui-monospace, monospace';
+          // Anchor right-clamped / bottom-clamped tiles to their outer corner so overlapping tile labels never collide
+          const atRightEdge = t.x > 0 && t.x + t.w >= w;
+          const atBottomEdge = t.y > 0 && t.y + t.h >= h;
+          ctx.textAlign = atRightEdge ? 'right' : 'left';
+          const lx = atRightEdge ? rx + rw - 6 : rx + 6;
+          const ly = atBottomEdge ? ry + rh - 7 : ry + 15;
+          ctx.fillText(`T${i + 1}`, lx, ly);
+        });
+        ctx.textAlign = 'left';
+
+        // Right: 1D weight feathering graph across an interior tile overlap band
+        const gx = W * 0.58, gy = 26, gw = W * 0.39, gh = H - 62;
+        ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+        ctx.strokeRect(gx, gy, gw, gh);
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px system-ui, sans-serif';
+        ctx.fillText(feathered ? 'Feathered Ramp Blend (Zero Seam)' : 'Hard Cut (Visible Brightness Seam)', gx + 8, gy + 16);
+
+        const drawRamp = (isLeft, color) => {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          for (let i = 0; i <= 100; i++) {
+            const t = i / 100;
+            let weight;
+            if (!feathered || over === 0) {
+              weight = isLeft ? (t <= 0.5 ? 1 : 0) : t > 0.5 ? 1 : 0;
+            } else {
+              const band = Math.max(0.08, (over / tsize) * 2.5);
+              const u = clamp((t - (0.5 - band * 0.5)) / band, 0, 1);
+              weight = isLeft ? 1 - u : u;
+            }
+            const x = gx + 12 + t * (gw - 24);
+            const y = gy + gh - 16 - weight * (gh - 48);
+            if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        };
+        drawRamp(true, '#38bdf8');
+        drawRamp(false, '#a78bfa');
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillText('Tile A Weight', gx + 12, gy + gh + 18);
+        ctx.fillStyle = '#a78bfa';
+        ctx.fillText('Tile B Weight', gx + 115, gy + gh + 18);
+      }
+      ['sl-tw', 'sl-th', 'sl-tsize', 'sl-tover'].forEach((id) =>
+        document.getElementById(id).addEventListener('input', renderLab5),
+      );
+      document.getElementById('chk-feather').addEventListener('change', renderLab5);
+      document.querySelectorAll('#tile-scale-btns button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          tileScale = Number(btn.dataset.scale);
+          document.querySelectorAll('#tile-scale-btns button').forEach((b) => b.classList.toggle('active', b === btn));
+          renderLab5();
+        });
+      });
+
+      // =========================================================================
+      // LAB 6: WORLD-LOCKED IBL SKY DOME & HMD-TRACKED HRTF SPATIAL AUDIO
+      // =========================================================================
+      function renderLab6() {
+        const yawDeg = Number(document.getElementById('sl-hyaw').value);
+        const pitchDeg = Number(document.getElementById('sl-hpitch').value);
+        const adist = Number(document.getElementById('sl-adist').value);
+        const worldLock = document.getElementById('chk-worldlock').checked;
+        document.getElementById('val-hyaw').textContent = `${yawDeg}°`;
+        document.getElementById('val-hpitch').textContent = `${pitchDeg}°`;
+        document.getElementById('val-adist').textContent = `${adist.toFixed(1)} m`;
+
+        const yaw = (yawDeg * Math.PI) / 180;
+        const pitch = (pitchDeg * Math.PI) / 180;
+        // Correct world-locked rotation uses +yaw (R_view^T); bug flips sign (-yaw).
+        const effYaw = worldLock ? yaw : -yaw;
+        const fx = -Math.sin(effYaw) * Math.cos(pitch);
+        const fy = Math.sin(pitch);
+        const fz = -Math.cos(effYaw) * Math.cos(pitch);
+        document.getElementById('sky-ray-readout').textContent =
+          `Ray: (${fx.toFixed(2)}, ${fy.toFixed(2)}, ${fz.toFixed(2)})`;
+
+        // 1. Venice Sunrise 360° Sky Preview
+        const scv = document.getElementById('cv-sky');
+        const sctx = scv.getContext('2d');
+        const SW = scv.width, SH = scv.height;
+        const img = sctx.createImageData(SW, SH);
+        const cy = Math.cos(effYaw), sy = Math.sin(effYaw);
+        const cp = Math.cos(pitch), sp = Math.sin(pitch);
+
+        for (let py = 0; py < SH; py += 2) {
+          const ndcY = 1 - (py / SH) * 2;
+          for (let px = 0; px < SW; px += 2) {
+            const ndcX = (px / SW) * 2 - 1;
+            const vx = ndcX * 0.95, vy = ndcY * 0.62, vz = -1.0;
+            const vLen = Math.hypot(vx, vy, vz);
+            let rx = vx / vLen, ry = vy / vLen, rz = vz / vLen;
+            // Pitch then yaw
+            const ry2 = ry * cp - rz * sp;
+            const rz2 = ry * sp + rz * cp;
+            const wx = rx * cy - rz2 * sy;
+            const wz = rx * sy + rz2 * cy;
+            const az = Math.atan2(wz, wx);
+            const ridge = -0.05 + 0.08 * Math.sin(az * 3.0) + 0.04 * Math.cos(az * 7.0);
+            let r, g, b;
+            if (ry2 > ridge) {
+              const h = Math.pow(1 - clamp((ry2 - ridge) / (1 - ridge), 0, 1), 2.4);
+              const sun = Math.pow(Math.max(0, Math.cos(az + Math.PI * 0.5)), 4.0) * h;
+              r = clamp(0.36 + 0.44 * h + sun * 0.25, 0, 1);
+              g = clamp(0.38 + 0.28 * h + sun * 0.18, 0, 1);
+              b = clamp(0.62 + 0.16 * h - sun * 0.05, 0, 1);
+            } else {
+              const gd = clamp((ridge - ry2) * 3.0, 0, 1);
+              r = 0.28 + 0.16 * (1 - gd);
+              g = 0.22 + 0.12 * (1 - gd);
+              b = 0.25 + 0.10 * (1 - gd);
+            }
+            for (let dy = 0; dy < 2 && py + dy < SH; dy++) {
+              for (let dx = 0; dx < 2 && px + dx < SW; dx++) {
+                const idx = ((py + dy) * SW + (px + dx)) * 4;
+                img.data[idx] = (r * 255) | 0;
+                img.data[idx + 1] = (g * 255) | 0;
+                img.data[idx + 2] = (b * 255) | 0;
+                img.data[idx + 3] = 255;
+              }
+            }
+          }
+        }
+        sctx.putImageData(img, 0, 0);
+        // Draw floating world-locked screen marker when facing forward
+        if (fz < -0.25) {
+          const sx = SW * 0.5 + (Math.sin(yaw) * SW * 0.55);
+          const sy = SH * 0.5 + (Math.sin(pitch) * SH * 0.55);
+          sctx.strokeStyle = '#38bdf8';
+          sctx.lineWidth = 2;
+          sctx.strokeRect(sx - 56, sy - 32, 112, 64);
+          sctx.fillStyle = 'rgba(15, 23, 42, 0.55)';
+          sctx.fillRect(sx - 56, sy - 32, 112, 64);
+          sctx.fillStyle = '#e2e8f0';
+          sctx.font = '11px system-ui, sans-serif';
+          sctx.fillText('3D Screen', sx - 26, sy + 4);
+        }
+
+        // 2. HRTF Spatial Audio Top-Down Field
+        const hcv = document.getElementById('cv-hrtf');
+        const hctx = hcv.getContext('2d');
+        const HW = hcv.width, HH = hcv.height;
+        hctx.fillStyle = '#060b16';
+        hctx.fillRect(0, 0, HW, HH);
+
+        const cx = HW * 0.5, cyH = HH * 0.68;
+        const pxPerM = 34;
+        const scrY = cyH - adist * pxPerM;
+
+        // Sound cone waves from virtual screen
+        const rolloffGain = 1.4 / (1.4 + 0.65 * Math.max(0, adist - 1.4));
+        for (let r = 1; r <= 4; r++) {
+          hctx.strokeStyle = `rgba(56, 189, 248, ${0.32 - r * 0.06})`;
+          hctx.lineWidth = 1.5;
+          hctx.beginPath();
+          hctx.arc(cx, scrY, r * 30, Math.PI * 0.18, Math.PI * 0.82);
+          hctx.stroke();
+        }
+        // Screen bar
+        hctx.strokeStyle = '#fbbf24';
+        hctx.lineWidth = 5;
+        hctx.beginPath();
+        hctx.moveTo(cx - 44, scrY);
+        hctx.lineTo(cx + 44, scrY);
+        hctx.stroke();
+        hctx.fillStyle = '#fbbf24';
+        hctx.font = '11px ui-monospace, monospace';
+        hctx.fillText(`Audio Source (-${adist.toFixed(1)}m)`, cx - 64, scrY - 10);
+
+        // Listener forward & right vectors in world XZ (yaw left = positive)
+        const fwdX = -Math.sin(yaw), fwdZ = -Math.cos(yaw);
+        const rightX = Math.cos(yaw), rightZ = -Math.sin(yaw);
+        // Direction from listener (0,0) to screen (0,-1)
+        const lateralDot = rightX * 0 + rightZ * -1; // +1 means screen is directly to Right Ear
+        const rightShare = Math.round(((lateralDot + 1) * 0.5) * 100);
+        const leftShare = 100 - rightShare;
+        document.getElementById('hrtf-readout').textContent =
+          `L: ${leftShare}% · R: ${rightShare}% · Gain: ${Math.round(rolloffGain * 100)}%`;
+
+        // Draw listener head & nose direction
+        hctx.strokeStyle = '#38bdf8';
+        hctx.lineWidth = 2;
+        hctx.beginPath();
+        hctx.moveTo(cx, cyH);
+        hctx.lineTo(cx + fwdX * 36, cyH + fwdZ * 36);
+        hctx.stroke();
+
+        hctx.fillStyle = '#0f172a';
+        hctx.strokeStyle = '#e2e8f0';
+        hctx.lineWidth = 2;
+        hctx.beginPath();
+        hctx.arc(cx, cyH, 16, 0, Math.PI * 2);
+        hctx.fill();
+        hctx.stroke();
+
+        // Left & right ear intensity dots
+        const lEarX = cx - rightX * 18, lEarY = cyH - rightZ * 18;
+        const rEarX = cx + rightX * 18, rEarY = cyH + rightZ * 18;
+        hctx.fillStyle = `rgba(56,189,248,${0.3 + (leftShare / 100) * 0.7})`;
+        hctx.beginPath(); hctx.arc(lEarX, lEarY, 5 + (leftShare / 100) * 5, 0, Math.PI * 2); hctx.fill();
+        hctx.fillStyle = `rgba(45,212,191,${0.3 + (rightShare / 100) * 0.7})`;
+        hctx.beginPath(); hctx.arc(rEarX, rEarY, 5 + (rightShare / 100) * 5, 0, Math.PI * 2); hctx.fill();
+
+        // Ear level bars at bottom
+        hctx.fillStyle = '#94a3b8';
+        hctx.fillText(`Left Ear (${leftShare}%)`, 18, HH - 16);
+        hctx.fillStyle = '#38bdf8';
+        hctx.fillRect(118, HH - 24, (leftShare / 100) * 80, 10);
+        hctx.fillStyle = '#94a3b8';
+        hctx.fillText(`Right Ear (${rightShare}%)`, 220, HH - 16);
+        hctx.fillStyle = '#2dd4bf';
+        hctx.fillRect(326, HH - 24, (rightShare / 100) * 80, 10);
+      }
+
+      ['sl-hyaw', 'sl-hpitch', 'sl-adist'].forEach((id) =>
+        document.getElementById(id).addEventListener('input', renderLab6),
+      );
+      document.getElementById('chk-worldlock').addEventListener('change', renderLab6);
+      document.getElementById('btn-look-left').addEventListener('click', () => {
+        document.getElementById('sl-hyaw').value = 90;
+        renderLab6();
+      });
+      document.getElementById('btn-look-center').addEventListener('click', () => {
+        document.getElementById('sl-hyaw').value = 0;
+        document.getElementById('sl-hpitch').value = 0;
+        renderLab6();
+      });
+      document.getElementById('btn-look-right').addEventListener('click', () => {
+        document.getElementById('sl-hyaw').value = -90;
+        renderLab6();
+      });
+
+      // Initial render of all 6 interactive labs
+      renderLab1();
+      renderLab2();
+      stepEma();
+      renderLab4();
+      renderLab5();
+      renderLab6();
+    </script>
+  </body>
+</html>

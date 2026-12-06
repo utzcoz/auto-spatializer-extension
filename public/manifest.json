@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "Auto Spatializer — Local 2D to 3D WebXR",
+  "version": "1.0.0",
+  "incognito": "split",
+  "description": "Convert 2D web videos and images into 3D WebXR experiences using a local Depth Anything model (downloaded on first use) and optional Gemma tuning.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": ["storage", "offscreen", "tabCapture", "activeTab"],
+  "host_permissions": ["<all_urls>"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Auto Spatializer",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*", "file://*/*"],
+      "js": ["content.js"],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["assets/venice_sunrise_ibl.jpg"],
+      "matches": ["http://*/*", "https://*/*", "file://*/*"]
+    }
+  ]
+}

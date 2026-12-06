@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Common Web UI Elements — Auto Spatializer E2E Fixture</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #0f172a;
+        color: #f8fafc;
+        line-height: 1.45;
+      }
+      .navbar {
+        position: sticky;
+        top: 0;
+        z-index: 100;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        padding: 12px 20px;
+        background: rgba(15, 23, 42, 0.94);
+        border-bottom: 1px solid #334155;
+        backdrop-filter: blur(8px);
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 700;
+      }
+      .nav-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: 1;
+        flex-wrap: wrap;
+      }
+      input[type="search"], input[type="text"], textarea, select {
+        padding: 7px 10px;
+        border-radius: 8px;
+        border: 1px solid #475569;
+        background: #1e293b;
+        color: #f8fafc;
+        font: inherit;
+      }
+      button {
+        padding: 7px 13px;
+        border-radius: 8px;
+        border: 1px solid #475569;
+        background: #1e293b;
+        color: #f8fafc;
+        font: 600 13px/1.2 inherit;
+        cursor: pointer;
+      }
+      button.primary {
+        background: #2563eb;
+        border-color: #60a5fa;
+      }
+      .avatar {
+        width: 36px;
+        height: 36px;
+        border-radius: 50%;
+        object-fit: cover;
+      }
+      .container {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 24px 20px 140px;
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
+        gap: 24px;
+      }
+      .card {
+        background: #1e293b;
+        border: 1px solid #334155;
+        border-radius: 14px;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .card h2 {
+        margin: 0;
+        font-size: 16px;
+        color: #e2e8f0;
+      }
+      .video-frame {
+        position: relative;
+        width: 420px;
+        max-width: 100%;
+        height: 236px;
+        border-radius: 10px;
+        overflow: hidden;
+        background: #020617;
+      }
+      .click-shield {
+        position: absolute;
+        inset: 0;
+        z-index: 2;
+        cursor: pointer;
+      }
+      video, .media-img, canvas.media-canvas, svg.media-svg {
+        display: block;
+        width: 420px;
+        max-width: 100%;
+        height: 236px;
+        border-radius: 10px;
+        background: #020617;
+      }
+      .player-chrome, .card-actions, .tab-bar {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .player-chrome input[type="range"] {
+        flex: 1;
+        min-width: 120px;
+      }
+      .gradient-banner {
+        width: 420px;
+        max-width: 100%;
+        height: 236px;
+        border-radius: 10px;
+        padding: 20px;
+        background-image: linear-gradient(135deg, #1d4ed8, #7e22ce);
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+      }
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 500;
+        background: rgba(2, 6, 23, 0.85);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      .modal-backdrop[hidden] {
+        display: none;
+      }
+      .modal-panel {
+        background: #1e293b;
+        border: 1px solid #475569;
+        border-radius: 14px;
+        padding: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      .form-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      details {
+        border: 1px solid #334155;
+        border-radius: 10px;
+        padding: 10px 12px;
+        background: #0f172a;
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+      }
+      .muted {
+        color: #94a3b8;
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- 1. Sticky Top Navigation Bar -->
+    <header class="navbar">
+      <div class="brand">
+        <svg id="nav-logo" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+          <rect width="24" height="24" rx="6" fill="#2563eb" />
+          <circle cx="12" cy="12" r="6" fill="#38bdf8" />
+        </svg>
+        <span>MediaHub UI</span>
+      </div>
+      <div class="nav-controls">
+        <input id="nav-search" type="search" placeholder="Search photos & videos..." aria-label="Search media" />
+        <select id="nav-category" aria-label="Category filter">
+          <option value="all">All Media</option>
+          <option value="photos">Photos</option>
+          <option value="videos">Videos</option>
+        </select>
+        <button id="nav-action" type="button" class="primary">Apply Filter</button>
+        <span id="nav-status" class="muted">Filter: all</span>
+      </div>
+      <img id="nav-avatar" class="avatar" alt="User Avatar" width="36" height="36" />
+    </header>
+
+    <main class="container">
+      <!-- 2. Video Player Chrome with Click-Shield Overlay & Scrubber -->
+      <section id="player-section" class="card">
+        <h2>Video Player Chrome &amp; Click Shield</h2>
+        <div class="video-frame">
+          <video id="player-video" width="420" height="236" muted autoplay loop playsinline></video>
+          <div id="player-shield" class="click-shield" title="Click video to toggle playback"></div>
+        </div>
+        <div class="player-chrome">
+          <button id="player-play-btn" type="button">Pause</button>
+          <button id="player-mute-btn" type="button">Unmute</button>
+          <input id="player-scrubber" type="range" min="0" max="100" value="15" aria-label="Seek timeline" />
+          <span id="player-state" class="muted">Playing · Muted</span>
+        </div>
+        <audio id="bg-audio" muted loop></audio>
+      </section>
+
+      <!-- 3. Product / Social Card & Pure Gradient Banner -->
+      <section id="feed-section" class="card">
+        <h2>Product Card (&lt;picture&gt;) + Social Actions</h2>
+        <picture>
+          <img id="product-img" class="media-img" alt="Mountain Backpack Product" width="420" height="236" />
+        </picture>
+        <div class="card-actions">
+          <button id="like-btn" type="button">Like (<span id="like-count">0</span>)</button>
+          <button id="cart-btn" type="button" class="primary">Add to Cart</button>
+          <button id="open-lightbox-btn" type="button">Open Lightbox Modal</button>
+        </div>
+        <div id="gradient-banner" class="gradient-banner">
+          <strong>Promo Banner (CSS Gradient Only)</strong>
+          <span class="muted">Must not trigger a 3D WebXR button</span>
+        </div>
+      </section>
+
+      <!-- 4. Image Carousel -->
+      <section id="carousel-section" class="card">
+        <h2>Image Carousel</h2>
+        <img id="carousel-slide-1" class="media-img" alt="Carousel Slide 1" width="420" height="236" />
+        <img id="carousel-slide-2" class="media-img" alt="Carousel Slide 2" width="420" height="236" hidden />
+        <div id="clipped-carousel-track" style="width: 420px; height: 24px; overflow: hidden; display: flex; margin-top: 8px; border-radius: 6px; border: 1px solid #334155;">
+          <div style="flex: 0 0 420px; padding: 2px 8px; font-size: 11px; color: #94a3b8;">Visible track item</div>
+          <img id="clipped-offscreen-slide" alt="Clipped Offscreen Slide" style="flex: 0 0 420px; width: 420px; height: 220px;" />
+        </div>
+        <div id="floating-popover" role="dialog" aria-label="Mini Login Popover" hidden style="position: fixed; top: 88px; right: 32px; width: 280px; background: #ffffff; color: #0f172a; padding: 14px; border-radius: 10px; box-shadow: 0 12px 30px rgba(0,0,0,0.45); z-index: 400;">
+          <strong>Floating Popover Card</strong>
+          <div style="margin-top: 8px; font-size: 12px;">Covers underlying content without spawning ghost media buttons.</div>
+        </div>
+        <div class="card-actions">
+          <button id="carousel-prev" type="button">Prev Slide</button>
+          <button id="carousel-next" type="button" class="primary">Next Slide</button>
+          <span id="carousel-indicator" class="muted">Slide 1 / 2</span>
+        </div>
+      </section>
+
+      <!-- 5. Tabs, Form Inputs & Native <details> Accordion -->
+      <section id="tabs-section" class="card">
+        <h2>Tabs, Form Inputs &amp; &lt;details&gt; Accordion</h2>
+        <div class="tab-bar" role="tablist">
+          <button id="tab-btn-form" type="button" role="tab" aria-selected="true" class="primary">Feedback Form</button>
+          <button id="tab-btn-media" type="button" role="tab" aria-selected="false">Hidden Media Tab</button>
+        </div>
+
+        <div id="tab-panel-form" class="form-stack">
+          <input id="comment-input" type="text" placeholder="Your name or headline..." />
+          <textarea id="notes-input" rows="3" placeholder="Share feedback about spatial quality..."></textarea>
+          <label><input id="subscribe-check" type="checkbox" /> Subscribe to updates</label>
+          <div class="card-actions">
+            <button id="submit-form-btn" type="button" class="primary">Submit Form</button>
+            <span id="form-status" class="muted">Not submitted</span>
+          </div>
+        </div>
+
+        <div id="tab-panel-media" class="form-stack" hidden>
+          <canvas id="tab-canvas" class="media-canvas" width="420" height="236"></canvas>
+          <svg class="media-svg" width="420" height="236" viewBox="0 0 420 236">
+            <image id="tab-svg-img" width="420" height="236" />
+          </svg>
+        </div>
+
+        <details id="accordion-media">
+          <summary id="accordion-summary">Expand Bonus Photo</summary>
+          <img id="accordion-img" class="media-img" alt="Bonus Accordion Landscape" width="420" height="236" style="margin-top: 10px;" />
+        </details>
+      </section>
+    </main>
+
+    <!-- 6. Lightbox Modal -->
+    <div id="photo-modal" class="modal-backdrop" hidden>
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-label="Photo Lightbox">
+        <img id="modal-img" class="media-img" alt="High-Resolution Lightbox Photo" width="420" height="236" />
+        <div class="card-actions">
+          <button id="close-lightbox-btn" type="button">Close Modal</button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      function makeSceneUrl(topColor, accentColor) {
+        const svg = `
+          <svg xmlns="http://www.w3.org/2000/svg" width="420" height="236" viewBox="0 0 420 236">
+            <defs>
+              <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="${topColor}"/>
+                <stop offset="100%" stop-color="#bae6fd"/>
+              </linearGradient>
+            </defs>
+            <rect width="420" height="236" fill="url(#g)"/>
+            <polygon points="0,236 105,96 220,236" fill="#475569"/>
+            <polygon points="150,236 285,72 420,236" fill="#334155"/>
+            <rect y="180" width="420" height="56" fill="#15803d"/>
+            <circle cx="210" cy="156" r="46" fill="${accentColor}"/>
+          </svg>`;
+        return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+      }
+
+      // Small 36x36 avatar & scene images
+      document.getElementById('nav-avatar').src = makeSceneUrl('#0ea5e9', '#fde047');
+      document.getElementById('product-img').src = makeSceneUrl('#0369a1', '#f97316');
+      document.getElementById('carousel-slide-1').src = makeSceneUrl('#4338ca', '#ec4899');
+      document.getElementById('carousel-slide-2').src = makeSceneUrl('#047857', '#facc15');
+      document.getElementById('clipped-offscreen-slide').src = makeSceneUrl('#be123c', '#38bdf8');
+      document.getElementById('modal-img').src = makeSceneUrl('#9a3412', '#22d3ee');
+      document.getElementById('tab-svg-img').setAttribute('href', makeSceneUrl('#6d28d9', '#fb7185'));
+      document.getElementById('accordion-img').src = makeSceneUrl('#0f766e', '#fbbf24');
+
+      // Nav interactions
+      const navSearch = document.getElementById('nav-search');
+      const navCat = document.getElementById('nav-category');
+      const navStatus = document.getElementById('nav-status');
+      document.getElementById('nav-action').addEventListener('click', () => {
+        navStatus.textContent = `Filter: ${navCat.value} | "${navSearch.value.trim()}"`;
+      });
+
+      // Video stream + player controls + shield
+      const vc = document.createElement('canvas');
+      vc.width = 420;
+      vc.height = 236;
+      const vctx = vc.getContext('2d');
+      let t = 0;
+      function drawVideo() {
+        t += 0.05;
+        vctx.fillStyle = '#090d16';
+        vctx.fillRect(0, 0, 420, 236);
+        vctx.fillStyle = '#1d4ed8';
+        vctx.fillRect(0, 156, 420, 80);
+        const cx = 210 + Math.sin(t) * 95;
+        vctx.fillStyle = '#f43f5e';
+        vctx.beginPath();
+        vctx.arc(cx, 118, 46, 0, Math.PI * 2);
+        vctx.fill();
+        requestAnimationFrame(drawVideo);
+      }
+      drawVideo();
+
+      const video = document.getElementById('player-video');
+      video.srcObject = vc.captureStream(30);
+      const playBtn = document.getElementById('player-play-btn');
+      const muteBtn = document.getElementById('player-mute-btn');
+      const playerState = document.getElementById('player-state');
+
+      function syncPlayerUi() {
+        playBtn.textContent = video.paused ? 'Play' : 'Pause';
+        muteBtn.textContent = video.muted ? 'Unmute' : 'Mute';
+        playerState.textContent = `${video.paused ? 'Paused' : 'Playing'} · ${video.muted ? 'Muted' : 'Audio On'}`;
+      }
+      function togglePlay() {
+        if (video.paused) video.play();
+        else video.pause();
+        syncPlayerUi();
+      }
+      video.addEventListener('play', syncPlayerUi);
+      video.addEventListener('pause', syncPlayerUi);
+      playBtn.addEventListener('click', togglePlay);
+      document.getElementById('player-shield').addEventListener('click', togglePlay);
+      muteBtn.addEventListener('click', () => {
+        video.muted = !video.muted;
+        syncPlayerUi();
+      });
+
+      // Product card interactions
+      const likeCountEl = document.getElementById('like-count');
+      document.getElementById('like-btn').addEventListener('click', () => {
+        likeCountEl.textContent = String(Number(likeCountEl.textContent) + 1);
+      });
+      const cartBtn = document.getElementById('cart-btn');
+      cartBtn.addEventListener('click', () => {
+        cartBtn.textContent = cartBtn.textContent === 'Add to Cart' ? 'In Cart' : 'Add to Cart';
+      });
+
+      // Carousel switching
+      const slide1 = document.getElementById('carousel-slide-1');
+      const slide2 = document.getElementById('carousel-slide-2');
+      const indicator = document.getElementById('carousel-indicator');
+      let slideIdx = 0;
+      function updateSlide() {
+        slide1.hidden = slideIdx !== 0;
+        slide2.hidden = slideIdx !== 1;
+        indicator.textContent = `Slide ${slideIdx + 1} / 2`;
+      }
+      document.getElementById('carousel-next').addEventListener('click', () => {
+        slideIdx = (slideIdx + 1) % 2;
+        updateSlide();
+      });
+      document.getElementById('carousel-prev').addEventListener('click', () => {
+        slideIdx = (slideIdx + 1) % 2;
+        updateSlide();
+      });
+
+      // Modal lightbox
+      const modal = document.getElementById('photo-modal');
+      document.getElementById('open-lightbox-btn').addEventListener('click', () => {
+        modal.hidden = false;
+      });
+      document.getElementById('close-lightbox-btn').addEventListener('click', () => {
+        modal.hidden = true;
+      });
+
+      // Tabs & form
+      const tabBtnForm = document.getElementById('tab-btn-form');
+      const tabBtnMedia = document.getElementById('tab-btn-media');
+      const panelForm = document.getElementById('tab-panel-form');
+      const panelMedia = document.getElementById('tab-panel-media');
+      tabBtnForm.addEventListener('click', () => {
+        panelForm.hidden = false;
+        panelMedia.hidden = true;
+        tabBtnForm.classList.add('primary');
+        tabBtnMedia.classList.remove('primary');
+      });
+      tabBtnMedia.addEventListener('click', () => {
+        panelForm.hidden = true;
+        panelMedia.hidden = false;
+        tabBtnMedia.classList.add('primary');
+        tabBtnForm.classList.remove('primary');
+      });
+
+      // Animated canvas in hidden tab
+      const tabCanvas = document.getElementById('tab-canvas');
+      const tcCtx = tabCanvas.getContext('2d');
+      let ct = 0;
+      function drawTabCanvas() {
+        ct += 0.04;
+        tcCtx.fillStyle = '#0f172a';
+        tcCtx.fillRect(0, 0, 420, 236);
+        tcCtx.fillStyle = '#0f766e';
+        tcCtx.fillRect(0, 160, 420, 76);
+        tcCtx.fillStyle = '#a855f7';
+        tcCtx.beginPath();
+        tcCtx.arc(210 + Math.cos(ct) * 90, 110, 42, 0, Math.PI * 2);
+        tcCtx.fill();
+        requestAnimationFrame(drawTabCanvas);
+      }
+      drawTabCanvas();
+
+      // Form submission
+      document.getElementById('submit-form-btn').addEventListener('click', () => {
+        const headline = document.getElementById('comment-input').value.trim();
+        const notes = document.getElementById('notes-input').value.trim();
+        const sub = document.getElementById('subscribe-check').checked;
+        document.getElementById('form-status').textContent =
+          `Saved: ${headline} | ${notes.length} chars | sub=${sub}`;
+      });
+    </script>
+  </body>
+</html>

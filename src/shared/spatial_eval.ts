@@ -1,0 +1,995 @@
+import { canSafelySpatializeVideoAudio, computeXrAudioPose } from '../content/spatial_audio';
+import { normalizeDepthMap, type TemporalDepthState } from './depth_preprocess';
+import { computeSafeXrScaleFactor } from './platform_compat';
+import {
+  computeContinuousTransitionStart,
+  computePanelCanvasSize,
+  computeRcasLobe,
+  computeTwoLayerStretchAlpha,
+  fitButtonLayout,
+} from './spatial_renderer';
+import { DEFAULT_SETTINGS } from './storage';
+import {
+  applyVrComfortBounds,
+  buildXrControlPanels,
+  computeComfortableScreenSize,
+  computeXrEffectiveDepthScale,
+  extractXrBinocularFovTangents,
+  getDepthPresetConfig,
+  projectSpatialVertex,
+} from './vr_comfort';
+
+export interface EvalCategoryResult<TMetrics extends Record<string, number | boolean>> {
+  name: string;
+  score: number;
+  passed: boolean;
+  metrics: TMetrics;
+  issues: string[];
+}
+
+export interface SpatializerEvaluationReport {
+  overallScore: number;
+  grade: 'A+' | 'A' | 'B' | 'C' | 'F';
+  passed: boolean;
+  categories: {
+    stereoPopAndDepth: EvalCategoryResult<{
+      defaultDistanceMeters: number;
+      screenZ: number;
+      panelZ: number;
+      foregroundZ: number;
+      midgroundZ: number;
+      backgroundZ: number;
+      popAheadOfScreenMeters: number;
+      popAheadOfPanelMeters: number;
+      backgroundBehindScreenMeters: number;
+      faceRoundnessMeters: number;
+      noseReliefMeters: number;
+      edgePopViolationMeters: number;
+      nearVergenceDeg: number;
+      focalDiopterOffset: number;
+      totalDepthSpanMeters: number;
+      totalVergenceSpanDeg: number;
+      comfortDisparityRatio: number;
+      screen16x9FovHDeg: number;
+      screen16x9FovVDeg: number;
+      screenPortraitFovVDeg: number;
+      narrowHmdClampedFovHDeg: number;
+      hudClearsScreen: boolean;
+      twoLayerSmoothFaceAlpha: number;
+      twoLayerCliffStretchAlpha: number;
+    }>;
+    antiWavingAndTemporalStability: EvalCategoryResult<{
+      maxRayAngularErrorDeg: number;
+      staticBackgroundJitterU8: number;
+      silhouetteEdgeRetention: number;
+      sceneCutFirstFrameConvergence: number;
+    }>;
+    antiFlickerSmoothness: EvalCategoryResult<{
+      maxTransitionDip: number;
+      maxOverlapSnap: number;
+      maxSingleFrameStep: number;
+      monotonicTransitions: boolean;
+      rcasWhiteSafe: boolean;
+      rcasHighlightBounded: boolean;
+      smoothPanFalseResets: number;
+    }>;
+    hudLegibilityAndLayout: EvalCategoryResult<{
+      evaluatedVariants: number;
+      clippedButtons: number;
+      overlappingPanelPairs: number;
+      minFontPx: number;
+      maxAspectDistortion: number;
+    }>;
+    spatialAudioFidelity: EvalCategoryResult<{
+      maxOrthonormalityError: number;
+      rightEarLateralizationDot: number;
+      corsGateAccuracy: number;
+    }>;
+    xrMaxResolutionUtilization: EvalCategoryResult<{
+      desktopNativeUtilRatio: number;
+      androidNativeUtilRatio: number;
+      gpuCapRespected: boolean;
+    }>;
+  };
+}
+
+const HUMAN_IPD_METERS = 0.064;
+const VR_OPTICAL_FOCAL_DIOPTERS = 0.5; // Standard 2.0m VR lens focal plane
+
+function vergenceDegAtZ(zMeters: number): number {
+  const dist = Math.max(0.25, -zMeters);
+  return (2 * Math.atan((HUMAN_IPD_METERS * 0.5) / dist) * 180) / Math.PI;
+}
+
+function clampScore(v: number): number {
+  return Math.round(Math.max(0, Math.min(100, v)) * 10) / 10;
+}
+
+export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['categories']['stereoPopAndDepth'] {
+  const dist = DEFAULT_SETTINGS.screenDistance;
+  const preset = DEFAULT_SETTINGS.depthPreset;
+  const cfg = getDepthPresetConfig(preset);
+  const bounds = applyVrComfortBounds({
+    depthScale: DEFAULT_SETTINGS.depthScale,
+    convergence: DEFAULT_SETTINGS.convergence,
+    curvature: DEFAULT_SETTINGS.curvature,
+    comfortMode: DEFAULT_SETTINGS.comfortMode,
+  });
+  const screenSize = computeComfortableScreenSize(16 / 9, dist);
+  const portraitSize = computeComfortableScreenSize(9 / 16, dist);
+  const effectiveDepth = computeXrEffectiveDepthScale(
+    bounds.depthScale,
+    dist,
+    preset,
+    DEFAULT_SETTINGS.comfortMode,
+  );
+  const videoPanels = buildXrControlPanels(dist, true);
+  const interactivePanel = videoPanels.find((p) => p.id === 'video-play-pause')!;
+  const dockBg = videoPanels.find((p) => p.id === 'dock-bg')!;
+  const panelZ = interactivePanel.z;
+
+  const projectAt = (rawDepth: number, comfortMode = false, u = 0.5, v = 0.45) => {
+    const b = comfortMode
+      ? applyVrComfortBounds({
+          depthScale: DEFAULT_SETTINGS.depthScale,
+          convergence: DEFAULT_SETTINGS.convergence,
+          curvature: DEFAULT_SETTINGS.curvature,
+          comfortMode: true,
+        })
+      : bounds;
+    const eff = comfortMode
+      ? computeXrEffectiveDepthScale(b.depthScale, dist, preset, true)
+      : effectiveDepth;
+    return projectSpatialVertex({
+      u,
+      v,
+      rawDepth,
+      screenWidth: screenSize.width,
+      screenHeight: screenSize.height,
+      screenDistance: dist,
+      depthScale: eff,
+      convergence: b.convergence,
+      curvature: b.curvature,
+      popOutScale: b.popOutScale,
+      edgeFeather: b.edgeFeather,
+      depthContrast: comfortMode ? Math.min(cfg.depthContrast, 1.1) : cfg.depthContrast,
+    });
+  };
+
+  const fg100 = projectAt(1.0, false);
+  const fg = projectAt(0.95, false);
+  const fg80 = projectAt(0.8, false);
+  const mid45 = projectAt(0.45, false);
+  const bg = projectAt(0.05, false);
+  const fgComfort = projectAt(0.95, true);
+  const bgComfort = projectAt(0.05, true);
+
+  // Stereo window violation probe along all 4 outer borders
+  const borderSamples = [
+    projectAt(0.95, false, 0.005, 0.5),
+    projectAt(0.95, false, 0.995, 0.5),
+    projectAt(0.95, false, 0.5, 0.005),
+    projectAt(0.95, false, 0.5, 0.995),
+  ];
+  const edgePopViolationMeters = Number(
+    Math.max(0, ...borderSamples.map((s) => s.z - s.screenZ)).toFixed(4),
+  );
+
+  const screenZ = -dist;
+  const popAheadOfScreenMeters = Number((fg.z - screenZ).toFixed(4));
+  const popAheadOfPanelMeters = Number((fg.z - panelZ).toFixed(4));
+  const backgroundBehindScreenMeters = Number((screenZ - bg.z).toFixed(4));
+  const faceRoundnessMeters = Number((fg.z - fg80.z).toFixed(4));
+  const noseReliefMeters = Number((fg100.z - fg.z).toFixed(4));
+  const totalDepthSpanMeters = Number((fg.z - bg.z).toFixed(4));
+  const nearVergenceDeg = Number(vergenceDegAtZ(fg.z).toFixed(3));
+  const farVergenceDeg = vergenceDegAtZ(bg.z);
+  const focalDiopterOffset = Number(
+    Math.abs(1 / Math.max(0.25, -fg.z) - VR_OPTICAL_FOCAL_DIOPTERS).toFixed(3),
+  );
+  const totalVergenceSpanDeg = Number((nearVergenceDeg - farVergenceDeg).toFixed(3));
+  const comfortSpan = vergenceDegAtZ(fgComfort.z) - vergenceDegAtZ(bgComfort.z);
+  const comfortDisparityRatio = Number(
+    (comfortSpan / Math.max(0.01, totalVergenceSpanDeg)).toFixed(3),
+  );
+
+  // Angular FOV sizing & narrow-HMD binocular overlap containment
+  const screen16x9FovHDeg = Number(
+    ((2 * Math.atan(screenSize.width / (2 * dist)) * 180) / Math.PI).toFixed(1),
+  );
+  const screen16x9FovVDeg = Number(
+    ((2 * Math.atan(screenSize.height / (2 * dist)) * 180) / Math.PI).toFixed(1),
+  );
+  const screenPortraitFovVDeg = Number(
+    ((2 * Math.atan(portraitSize.height / (2 * dist)) * 180) / Math.PI).toFixed(1),
+  );
+  // Simulate a narrow 68° binocular-overlap HMD projection matrix (tan(34°) ≈ 0.6745)
+  const narrowP = new Float32Array(16);
+  narrowP[0] = 1 / Math.tan((34 * Math.PI) / 180);
+  narrowP[5] = 1 / Math.tan((36 * Math.PI) / 180);
+  const narrowBounds = extractXrBinocularFovTangents([narrowP, narrowP]);
+  const narrowScreen = computeComfortableScreenSize(16 / 9, dist, narrowBounds);
+  const narrowHmdClampedFovHDeg = Number(
+    ((2 * Math.atan(narrowScreen.width / (2 * dist)) * 180) / Math.PI).toFixed(1),
+  );
+
+  // Verify HUD dock top edge stays cleanly below the 16:9 screen bottom angular elevation
+  const screenBottomTan = (screenSize.height * 0.5 + 0.04) / dist;
+  const dockTopTan = -(dockBg.y + dockBg.height * 0.5) / Math.max(0.5, -dockBg.z);
+  const hudClearsScreen = dockTopTan >= screenBottomTan - 0.005;
+
+  // Verify Two-Layer disocclusion keeps smooth curved faces 100% solid while discarding
+  // stretched foreground-to-background rubber-wall cliff triangles cleanly.
+  const twoLayerSmoothFaceAlpha = Number(
+    computeTwoLayerStretchAlpha(0.84, 0.85, 0.002, 0.02).toFixed(3),
+  );
+  const twoLayerCliffStretchAlpha = Number(
+    computeTwoLayerStretchAlpha(0.55, 0.85, 0.09, 0.45).toFixed(3),
+  );
+
+  const issues: string[] = [];
+  // 1. Clinical zero-dizziness binocular fusion protection (total vergence span <= 1.05°
+  //    and foreground centered right at the 2.0m / 0.50 D VR lens focal plane for ~0.03 D VAC!).
+  if (nearVergenceDeg > 2.3) {
+    issues.push(`Near vergence (${nearVergenceDeg} deg) exceeds 2.30 deg zero-dizziness ceiling`);
+  }
+  if (focalDiopterOffset > 0.12) {
+    issues.push(
+      `Foreground VAC offset (${focalDiopterOffset} D) exceeds 0.12 D focal comfort zone`,
+    );
+  }
+  if (totalVergenceSpanDeg < 0.65 || totalVergenceSpanDeg > 1.1) {
+    issues.push(`Total vergence span (${totalVergenceSpanDeg} deg) outside [0.65, 1.10] deg`);
+  }
+  // 2. Crisp foreground stand-out ahead of screen & HUD while midground/background stay behind
+  if (mid45.z > screenZ + 0.02) {
+    issues.push(
+      `Midground (d=0.45 -> ${mid45.z.toFixed(2)}m) bloats ahead of screen (${screenZ.toFixed(2)}m)`,
+    );
+  }
+  if (popAheadOfScreenMeters < 0.65) {
+    issues.push(
+      `Foreground people pop-out (${popAheadOfScreenMeters.toFixed(2)}m) is too weak (< 0.65m)`,
+    );
+  }
+  if (popAheadOfPanelMeters < 0.2) {
+    issues.push(
+      `Foreground (${fg.z.toFixed(2)}m) does not stand cleanly ahead of HUD panel (${panelZ.toFixed(2)}m)`,
+    );
+  }
+  if (backgroundBehindScreenMeters < 0.5) {
+    issues.push(`Background recession (${backgroundBehindScreenMeters.toFixed(2)}m) is too flat`);
+  }
+  // 3. Sculptural non-clipping 3D volume (catches flat cardboard ceiling!)
+  if (faceRoundnessMeters < 0.06) {
+    issues.push(
+      `Foreground faces are clipped flat (z(0.95)-z(0.80) = ${faceRoundnessMeters.toFixed(3)}m < 0.06m)`,
+    );
+  }
+  if (noseReliefMeters < 0.012) {
+    issues.push(
+      `Near peak is hard-clamped flat (z(1.0)-z(0.95) = ${noseReliefMeters.toFixed(3)}m < 0.012m)`,
+    );
+  }
+  // 4. Stereo window violation check (< 1% of 2.7m distance = imperceptible)
+  if (edgePopViolationMeters > 0.025) {
+    issues.push(
+      `Stereo window edge violation (${edgePopViolationMeters.toFixed(3)}m ahead of frame border)`,
+    );
+  }
+  // 5. Cinema FOV size & binocular fit (calm 68°x48° mid-theater scale inside lens sweet spot)
+  if (screen16x9FovHDeg < 64 || screen16x9FovHDeg > 72) {
+    issues.push(
+      `16:9 horizontal FOV (${screen16x9FovHDeg} deg) outside cinema target [64, 72] deg`,
+    );
+  }
+  if (screenPortraitFovVDeg > 52) {
+    issues.push(
+      `Portrait vertical FOV (${screenPortraitFovVDeg} deg) exceeds 52 deg comfort limit`,
+    );
+  }
+  if (narrowHmdClampedFovHDeg > 66) {
+    issues.push(`Narrow HMD FOV clamping failed (${narrowHmdClampedFovHDeg} deg > 66 deg)`);
+  }
+  if (!hudClearsScreen) {
+    issues.push('HUD dock overlaps the bottom edge of the enlarged 16:9 screen');
+  }
+  if (comfortDisparityRatio >= 0.6) {
+    issues.push(
+      `Comfort mode ratio (${comfortDisparityRatio}) does not sufficiently reduce stereo`,
+    );
+  }
+  if (twoLayerSmoothFaceAlpha < 0.99 || twoLayerCliffStretchAlpha > 0.01) {
+    issues.push(
+      `Two-layer disocclusion alpha failed (smooth=${twoLayerSmoothFaceAlpha}, cliff=${twoLayerCliffStretchAlpha})`,
+    );
+  }
+
+  let score = 100;
+  if (nearVergenceDeg > 2.3) score -= 25;
+  if (focalDiopterOffset > 0.12) score -= 20;
+  if (totalVergenceSpanDeg < 0.65 || totalVergenceSpanDeg > 1.1) score -= 15;
+  if (mid45.z > screenZ + 0.02) score -= 20;
+  if (popAheadOfScreenMeters < 0.65) score -= 20;
+  if (popAheadOfPanelMeters < 0.2) score -= 15;
+  if (backgroundBehindScreenMeters < 0.5) score -= 10;
+  if (faceRoundnessMeters < 0.06 || noseReliefMeters < 0.012) score -= 25;
+  if (edgePopViolationMeters > 0.025) score -= 20;
+  if (screen16x9FovHDeg < 64 || screen16x9FovHDeg > 72) score -= 20;
+  if (screenPortraitFovVDeg > 52 || narrowHmdClampedFovHDeg > 66 || !hudClearsScreen) score -= 15;
+  if (comfortDisparityRatio >= 0.6) score -= 15;
+  if (twoLayerSmoothFaceAlpha < 0.99 || twoLayerCliffStretchAlpha > 0.01) score -= 20;
+
+  return {
+    name: 'Stereo Pop, VAC Comfort & Cinema FOV',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      defaultDistanceMeters: dist,
+      screenZ,
+      panelZ: Number(panelZ.toFixed(4)),
+      foregroundZ: Number(fg.z.toFixed(4)),
+      midgroundZ: Number(mid45.z.toFixed(4)),
+      backgroundZ: Number(bg.z.toFixed(4)),
+      popAheadOfScreenMeters,
+      popAheadOfPanelMeters,
+      backgroundBehindScreenMeters,
+      faceRoundnessMeters,
+      noseReliefMeters,
+      edgePopViolationMeters,
+      nearVergenceDeg,
+      focalDiopterOffset,
+      totalDepthSpanMeters,
+      totalVergenceSpanDeg,
+      comfortDisparityRatio,
+      screen16x9FovHDeg,
+      screen16x9FovVDeg,
+      screenPortraitFovVDeg,
+      narrowHmdClampedFovHDeg,
+      hudClearsScreen,
+      twoLayerSmoothFaceAlpha,
+      twoLayerCliffStretchAlpha,
+    },
+    issues,
+  };
+}
+
+export function evaluateAntiWavingAndTemporalStability(): SpatializerEvaluationReport['categories']['antiWavingAndTemporalStability'] {
+  const dist = DEFAULT_SETTINGS.screenDistance;
+  const screenSize = computeComfortableScreenSize(16 / 9, dist);
+  const cfg = getDepthPresetConfig(DEFAULT_SETTINGS.depthPreset);
+
+  // 1. Center-eye & 6DoF off-center head-motion ray angular deviation across UV grid & depth range (0..1)
+  const headPositions = [
+    { x: 0, y: 0, z: 0 },
+    { x: 0.25, y: 0.12, z: -0.15 },
+    { x: -0.22, y: -0.08, z: 0.18 },
+  ];
+  let maxRayAngularErrorDeg = 0;
+  for (const headLocalPos of headPositions) {
+    for (const u of [0.15, 0.3, 0.5, 0.7, 0.85]) {
+      for (const v of [0.2, 0.5, 0.8]) {
+        const flat = projectSpatialVertex({
+          u,
+          v,
+          rawDepth: DEFAULT_SETTINGS.convergence,
+          screenWidth: screenSize.width,
+          screenHeight: screenSize.height,
+          screenDistance: dist,
+          depthScale: 1.2,
+          convergence: DEFAULT_SETTINGS.convergence,
+          curvature: cfg.curvature,
+          popOutScale: 1.0,
+          edgeFeather: 0.03,
+          depthContrast: cfg.depthContrast,
+          headLocalPos,
+        });
+        const flatAx = Math.atan2(flat.x - headLocalPos.x, -(flat.z - headLocalPos.z));
+        const flatAy = Math.atan2(flat.y - headLocalPos.y, -(flat.z - headLocalPos.z));
+        for (const d of [0.0, 0.25, 0.5, 0.75, 1.0]) {
+          const moved = projectSpatialVertex({
+            u,
+            v,
+            rawDepth: d,
+            screenWidth: screenSize.width,
+            screenHeight: screenSize.height,
+            screenDistance: dist,
+            depthScale: 1.2,
+            convergence: DEFAULT_SETTINGS.convergence,
+            curvature: cfg.curvature,
+            popOutScale: 1.0,
+            edgeFeather: 0.03,
+            depthContrast: cfg.depthContrast,
+            headLocalPos,
+          });
+          const errX =
+            (Math.abs(Math.atan2(moved.x - headLocalPos.x, -(moved.z - headLocalPos.z)) - flatAx) *
+              180) /
+            Math.PI;
+          const errY =
+            (Math.abs(Math.atan2(moved.y - headLocalPos.y, -(moved.z - headLocalPos.z)) - flatAy) *
+              180) /
+            Math.PI;
+          maxRayAngularErrorDeg = Math.max(maxRayAngularErrorDeg, errX, errY);
+        }
+      }
+    }
+  }
+
+  // 2. Multi-frame synthetic video stability under affine jitter + patch noise
+  const w = 28;
+  const h = 16;
+  const makePortraitFrame = (
+    scaleJitter: number,
+    offsetJitter: number,
+    noiseAmp: number,
+    phase: number,
+  ) => {
+    const raw = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const isPerson = x >= 10 && x <= 17 && y >= 3 && y <= 14;
+        const base = isPerson ? 95 : 15;
+        const ripple = Math.sin(x * 1.7 + y * 2.3 + phase) * noiseAmp;
+        raw[y * w + x] = (base + ripple) * (1 + scaleJitter) + offsetJitter;
+      }
+    }
+    return raw;
+  };
+
+  let state: TemporalDepthState | null = null;
+  let prevU8: Uint8Array | null = null;
+  let jitterSqSum = 0;
+  let jitterCount = 0;
+  let lastEdgeContrast = 0;
+  for (let f = 0; f < 10; f++) {
+    const scaleJitter = ((f % 3) - 1) * 0.05;
+    const offsetJitter = ((f % 2) * 2 - 1) * 3.0;
+    const raw = makePortraitFrame(scaleJitter, offsetJitter, 2.5, f * 1.1);
+    const res = normalizeDepthMap(raw, w, h, state, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+    });
+    if (prevU8 && f >= 2) {
+      for (let y = 1; y < h - 1; y++) {
+        for (let x = 1; x <= 7; x++) {
+          const d = res.depthU8[y * w + x] - prevU8[y * w + x];
+          jitterSqSum += d * d;
+          jitterCount++;
+        }
+      }
+    }
+    lastEdgeContrast = (res.depthU8[8 * w + 10] - res.depthU8[8 * w + 9]) / 255;
+    prevU8 = res.depthU8;
+    state = res.nextState;
+  }
+  const staticBackgroundJitterU8 = Number(
+    Math.sqrt(jitterSqSum / Math.max(1, jitterCount)).toFixed(3),
+  );
+  const silhouetteEdgeRetention = Number(Math.max(0, lastEdgeContrast).toFixed(3));
+
+  // 3. Hard scene-cut single-frame convergence (invert background <-> foreground)
+  const cutRaw = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const isPerson = x >= 10 && x <= 17 && y >= 3 && y <= 14;
+      cutRaw[y * w + x] = isPerson ? 10 : 100;
+    }
+  }
+  const cutRes = normalizeDepthMap(cutRaw, w, h, state, 0.24, {
+    enhanceSubjects: true,
+    motionAdaptive: true,
+    spatialSmooth: true,
+  });
+  // Pixel (2, 2) flipped from deep background (~15) to foreground (~100)
+  const sceneCutFirstFrameConvergence = Number((cutRes.depthU8[2 * w + 2] / 255).toFixed(3));
+
+  const issues: string[] = [];
+  if (maxRayAngularErrorDeg > 0.01) {
+    issues.push(`Monocular ray angular error (${maxRayAngularErrorDeg.toFixed(4)} deg) > 0.01 deg`);
+  }
+  if (staticBackgroundJitterU8 > 3.5) {
+    issues.push(`Background temporal RMS jitter (${staticBackgroundJitterU8} u8) > 3.5`);
+  }
+  if (silhouetteEdgeRetention < 0.72) {
+    issues.push(`Silhouette edge retention (${silhouetteEdgeRetention}) < 0.72`);
+  }
+  if (sceneCutFirstFrameConvergence < 0.8) {
+    issues.push(`Scene-cut convergence (${sceneCutFirstFrameConvergence}) < 0.80`);
+  }
+
+  let score = 100;
+  score -= Math.min(40, maxRayAngularErrorDeg * 40);
+  score -= Math.min(25, Math.max(0, staticBackgroundJitterU8 - 1.0) * 6);
+  if (silhouetteEdgeRetention < 0.72) score -= 20;
+  if (sceneCutFirstFrameConvergence < 0.8) score -= 20;
+
+  return {
+    name: 'Anti-Waving & Temporal Stability',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      maxRayAngularErrorDeg: Number(maxRayAngularErrorDeg.toFixed(6)),
+      staticBackgroundJitterU8,
+      silhouetteEdgeRetention,
+      sceneCutFirstFrameConvergence,
+    },
+    issues,
+  };
+}
+
+export function evaluateAntiFlickerSmoothness(): SpatializerEvaluationReport['categories']['antiFlickerSmoothness'] {
+  // 1. Test real C0-continuous overlapping GPU depth transitions via computeContinuousTransitionStart
+  //    when a new depth map arrives mid-crossfade (at 55ms of a 110ms transition).
+  const durationMs = 110;
+  const evalEase = (elapsedMs: number) => {
+    const t = Math.max(0, Math.min(1, elapsedMs / durationMs));
+    const inv = 1 - t;
+    return 1 - inv * inv * inv;
+  };
+  let prevBuf: Uint8Array = new Uint8Array([80]);
+  let targetBuf: Uint8Array = new Uint8Array([180]);
+  const samples: number[] = [];
+  for (let ms = 0; ms <= 55; ms += 11) {
+    const lerp = evalEase(ms);
+    samples.push((prevBuf[0] * (1 - lerp) + targetBuf[0] * lerp) / 255);
+  }
+  const displayedBeforeOverlap = samples[samples.length - 1];
+  // New depth update arrives mid-transition (target = 220)
+  prevBuf = computeContinuousTransitionStart(prevBuf, targetBuf, evalEase(55));
+  targetBuf = new Uint8Array([220]);
+  const displayedAtOverlapStart = prevBuf[0] / 255;
+  const maxOverlapSnap = Number(
+    Math.abs(displayedAtOverlapStart - displayedBeforeOverlap).toFixed(5),
+  );
+  for (let ms = 11; ms <= durationMs; ms += 11) {
+    const lerp = evalEase(ms);
+    samples.push((prevBuf[0] * (1 - lerp) + targetBuf[0] * lerp) / 255);
+  }
+
+  let maxDip = 0;
+  let maxStep = 0;
+  let monotonic = true;
+  for (let i = 1; i < samples.length; i++) {
+    const delta = samples[i] - samples[i - 1];
+    if (delta < -1e-3) {
+      monotonic = false;
+      maxDip = Math.max(maxDip, -delta);
+    }
+    maxStep = Math.max(maxStep, Math.abs(delta));
+  }
+
+  // 2. Test real AMD FSR 1.0 RCAS math on pure white, near-white highlights, black, and edges
+  const rcasCases: Array<[number, number, number, number, number]> = [
+    [1.0, 1.0, 1.0, 1.0, 1.0],
+    [0.999, 1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0, 1.0, 1.0],
+    [0.5, 0.4, 0.6, 0.5, 0.5],
+  ];
+  let rcasWhiteSafe = true;
+  for (const [c, n, s, w, e] of rcasCases) {
+    const wRcas = computeRcasLobe(c, n, s, w, e, 0.42, 0);
+    if (!Number.isFinite(wRcas) || wRcas > 0 || wRcas < -0.2201) {
+      rcasWhiteSafe = false;
+    }
+  }
+  // Highlight near 0.96 must smoothly roll off sharpening (hitMax = (1-0.96)/(-0.16) = -0.25 ->
+  // at 0.985 with 0.95 neighbors: hitMax = 0.015 / -0.20 = -0.075 * 0.609 = -0.0457)
+  const hiLobe = computeRcasLobe(0.985, 0.95, 0.95, 0.95, 0.95, 0.42, 0);
+  const rcasHighlightBounded = Number.isFinite(hiLobe) && Math.abs(hiLobe) < 0.08;
+
+  // 3. Test real normalizeDepthMap during smooth camera pan (must NOT trigger false scene-cut EMA resets)
+  const panW = 28;
+  const panH = 16;
+  let panState: TemporalDepthState | null = null;
+  let prevPanBg = -1;
+  let smoothPanFalseResets = 0;
+  for (let f = 0; f < 10; f++) {
+    const raw = new Float32Array(panW * panH);
+    const cx = 10 + f * 0.6;
+    for (let y = 0; y < panH; y++) {
+      for (let x = 0; x < panW; x++) {
+        const isPerson = Math.abs(x - cx) <= 3.5 && y >= 3 && y <= 14;
+        raw[y * panW + x] = isPerson ? 95 : 15 + ((f % 2) * 2 - 1) * 1.5;
+      }
+    }
+    const res = normalizeDepthMap(raw, panW, panH, panState, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+    });
+    const bgSample = res.depthU8[2 * panW + 2];
+    if (f >= 2 && Math.abs(bgSample - prevPanBg) > 8) {
+      smoothPanFalseResets++;
+    }
+    prevPanBg = bgSample;
+    panState = res.nextState;
+  }
+
+  const issues: string[] = [];
+  if (!monotonic || maxDip > 0) issues.push(`Non-monotonic depth transition (dip=${maxDip})`);
+  if (maxOverlapSnap > 0.01) {
+    issues.push(`Overlapping depth update snapped discontinuously (${maxOverlapSnap})`);
+  }
+  if (maxStep > 0.14) issues.push(`Abrupt per-frame depth jump (${maxStep.toFixed(3)})`);
+  if (!rcasWhiteSafe)
+    issues.push('RCAS shader emitted NaN or out-of-range lobe on bright/dark pixels');
+  if (!rcasHighlightBounded) {
+    issues.push(`RCAS highlight limiter broken (lobe=${hiLobe.toFixed(4)} on 0.985 highlight)`);
+  }
+  if (smoothPanFalseResets > 0) {
+    issues.push(`${smoothPanFalseResets} false EMA scene-cut resets during smooth pan`);
+  }
+
+  let score = 100;
+  if (!monotonic) score -= 35;
+  if (maxOverlapSnap > 0.01) score -= 25;
+  score -= Math.min(20, Math.max(0, maxStep - 0.1) * 200);
+  if (!rcasWhiteSafe) score -= 40;
+  if (!rcasHighlightBounded) score -= 20;
+  score -= smoothPanFalseResets * 15;
+
+  return {
+    name: 'Anti-Flicker, RCAS Safety & Temporal Continuity',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      maxTransitionDip: Number(maxDip.toFixed(5)),
+      maxOverlapSnap,
+      maxSingleFrameStep: Number(maxStep.toFixed(4)),
+      monotonicTransitions: monotonic,
+      rcasWhiteSafe,
+      rcasHighlightBounded,
+      smoothPanFalseResets,
+    },
+    issues,
+  };
+}
+
+export function evaluateHudLegibilityAndLayout(): SpatializerEvaluationReport['categories']['hudLegibilityAndLayout'] {
+  const variantsById: Record<string, Array<{ label: string; hasIcon: boolean }>> = {
+    recenter: [
+      { label: 'RECENTER', hasIcon: true },
+      { label: 'CENTER', hasIcon: true },
+    ],
+    exit: [
+      { label: 'EXIT SPATIALIZE', hasIcon: true },
+      { label: 'EXIT', hasIcon: true },
+    ],
+    'sr-mode': [
+      { label: 'SR: AI 2X', hasIcon: true },
+      { label: 'SR: GPU', hasIcon: true },
+      { label: 'SR: OFF', hasIcon: true },
+    ],
+    'env-mode': [
+      { label: 'ENV: AMBIENT', hasIcon: false },
+      { label: 'ENV: VOID', hasIcon: false },
+      { label: 'ENV: VENICE', hasIcon: false },
+    ],
+    'depth-preset': [
+      { label: 'EXTREME', hasIcon: true },
+      { label: 'POP-OUT', hasIcon: true },
+      { label: 'PEOPLE', hasIcon: true },
+      { label: 'CINEMA', hasIcon: true },
+      { label: 'SUBTLE', hasIcon: true },
+    ],
+    'depth-minus': [{ label: '3D -', hasIcon: false }],
+    'depth-plus': [{ label: '3D +', hasIcon: false }],
+    'depth-focus': [
+      { label: 'FOCUS: DEEP', hasIcon: true },
+      { label: 'FOCUS: MID', hasIcon: true },
+      { label: 'FOCUS: POP', hasIcon: true },
+    ],
+    'video-prev': [{ label: 'PREV', hasIcon: true }],
+    'video-back': [{ label: '-10s', hasIcon: true }],
+    'video-play-pause': [
+      { label: 'PAUSE', hasIcon: true },
+      { label: 'PLAY', hasIcon: true },
+    ],
+    'video-fwd': [{ label: '+10s', hasIcon: true }],
+    'video-next': [{ label: 'NEXT', hasIcon: true }],
+  };
+
+  let evaluatedVariants = 0;
+  let clippedButtons = 0;
+  let overlappingPanelPairs = 0;
+  let minFontPx = Infinity;
+  let maxAspectDistortion = 0;
+
+  for (const hasVideo of [false, true]) {
+    const panels = buildXrControlPanels(DEFAULT_SETTINGS.screenDistance, hasVideo);
+    const interactive = panels.filter((p) => p.id !== 'dock-bg');
+    for (let i = 0; i < interactive.length; i++) {
+      for (let j = i + 1; j < interactive.length; j++) {
+        const a = interactive[i];
+        const b = interactive[j];
+        const ox = Math.abs(a.x - b.x) < (a.width + b.width) / 2 - 0.005;
+        const oy = Math.abs(a.y - b.y) < (a.height + b.height) / 2 - 0.005;
+        if (ox && oy) overlappingPanelPairs++;
+      }
+    }
+    for (const panel of panels) {
+      const { w, h } = computePanelCanvasSize(panel.width, panel.height);
+      const worldAspect = panel.width / panel.height;
+      const canvasAspect = w / h;
+      const distortion = Math.abs(canvasAspect - worldAspect) / worldAspect;
+      maxAspectDistortion = Math.max(maxAspectDistortion, distortion);
+
+      const variants = variantsById[panel.id];
+      if (!variants) continue;
+      for (const variant of variants) {
+        evaluatedVariants++;
+        const layout = fitButtonLayout(
+          w,
+          h,
+          variant.label,
+          variant.hasIcon,
+          (fontPx) => variant.label.length * fontPx * 0.65,
+        );
+        minFontPx = Math.min(minFontPx, layout.fontPx);
+        const iconClipped =
+          variant.hasIcon &&
+          (layout.iconCenterX - layout.iconRadius < layout.pad ||
+            layout.textLeftX <= layout.iconCenterX + layout.iconRadius);
+        const textClipped = !layout.fits || layout.textLeftX + layout.textMaxW > w - layout.pad;
+        if (iconClipped || textClipped) {
+          clippedButtons++;
+        }
+      }
+    }
+  }
+
+  const issues: string[] = [];
+  if (clippedButtons > 0) issues.push(`${clippedButtons} button variants clipped`);
+  if (overlappingPanelPairs > 0) issues.push(`${overlappingPanelPairs} overlapping HUD panels`);
+  if (minFontPx < 14) issues.push(`Minimum button font (${minFontPx}px) < 14px`);
+  if (maxAspectDistortion > 0.03) {
+    issues.push(`Canvas aspect distortion (${(maxAspectDistortion * 100).toFixed(1)}%) > 3%`);
+  }
+
+  let score = 100;
+  score -= clippedButtons * 25;
+  score -= overlappingPanelPairs * 25;
+  if (minFontPx < 14) score -= 15;
+  if (maxAspectDistortion > 0.03) score -= 15;
+
+  return {
+    name: 'HUD Button Legibility & Layout',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      evaluatedVariants,
+      clippedButtons,
+      overlappingPanelPairs,
+      minFontPx: Number.isFinite(minFontPx) ? minFontPx : 0,
+      maxAspectDistortion: Number(maxAspectDistortion.toFixed(4)),
+    },
+    issues,
+  };
+}
+
+export function evaluateSpatialAudioFidelity(): SpatializerEvaluationReport['categories']['spatialAudioFidelity'] {
+  let maxOrthonormalityError = 0;
+  const anchor = { x: 0, y: 1.6, z: 0, yaw: 0 };
+  for (let deg = 0; deg < 360; deg += 30) {
+    const rad = (deg * Math.PI) / 180;
+    const pose = computeXrAudioPose(
+      { x: 0, y: 1.6, z: 0 },
+      { x: 0, y: Math.sin(rad / 2), z: 0, w: Math.cos(rad / 2) },
+      anchor,
+      DEFAULT_SETTINGS.screenDistance,
+    );
+    const f = pose.listenerForward;
+    const u = pose.listenerUp;
+    const dot = Math.abs(f.x * u.x + f.y * u.y + f.z * u.z);
+    const normF = Math.abs(Math.hypot(f.x, f.y, f.z) - 1);
+    const normU = Math.abs(Math.hypot(u.x, u.y, u.z) - 1);
+    maxOrthonormalityError = Math.max(maxOrthonormalityError, dot, normF, normU);
+  }
+
+  // Turn head +90 deg left: screen at (0, 1.56, -2.0) must align with listener's RIGHT ear (0, 0, -1)
+  const leftPose = computeXrAudioPose(
+    { x: 0, y: 1.6, z: 0 },
+    { x: 0, y: Math.sin(Math.PI / 4), z: 0, w: Math.cos(Math.PI / 4) },
+    anchor,
+    DEFAULT_SETTINGS.screenDistance,
+  );
+  const f = leftPose.listenerForward;
+  const u = leftPose.listenerUp;
+  // right = forward x up
+  const rx = f.y * u.z - f.z * u.y;
+  const ry = f.z * u.x - f.x * u.z;
+  const rz = f.x * u.y - f.y * u.x;
+  const sx = leftPose.screenWorldPos.x - leftPose.listenerPos.x;
+  const sy = leftPose.screenWorldPos.y - leftPose.listenerPos.y;
+  const sz = leftPose.screenWorldPos.z - leftPose.listenerPos.z;
+  const sLen = Math.hypot(sx, sy, sz) || 1;
+  const rightEarLateralizationDot = Number(((rx * sx + ry * sy + rz * sz) / sLen).toFixed(4));
+
+  // CORS gate matrix
+  const corsChecks: Array<[boolean, boolean]> = [
+    [
+      canSafelySpatializeVideoAudio(
+        {
+          srcObject: null,
+          crossOrigin: null,
+          currentSrc: 'blob:https://youtube.com/1',
+          src: '',
+        } as unknown as HTMLVideoElement,
+        'https://youtube.com',
+      ),
+      true,
+    ],
+    [
+      canSafelySpatializeVideoAudio(
+        {
+          srcObject: null,
+          crossOrigin: null,
+          currentSrc: 'https://site.com/a.mp4',
+          src: '',
+        } as unknown as HTMLVideoElement,
+        'https://site.com',
+      ),
+      true,
+    ],
+    [
+      canSafelySpatializeVideoAudio(
+        {
+          srcObject: null,
+          crossOrigin: 'anonymous',
+          currentSrc: 'https://cdn.other/a.mp4',
+          src: '',
+        } as unknown as HTMLVideoElement,
+        'https://site.com',
+      ),
+      true,
+    ],
+    [
+      canSafelySpatializeVideoAudio(
+        {
+          srcObject: null,
+          crossOrigin: null,
+          currentSrc: 'https://cdn.other/a.mp4',
+          src: '',
+        } as unknown as HTMLVideoElement,
+        'https://site.com',
+      ),
+      false,
+    ],
+  ];
+  const corsCorrect = corsChecks.filter(([got, exp]) => got === exp).length;
+  const corsGateAccuracy = corsCorrect / corsChecks.length;
+
+  const issues: string[] = [];
+  if (maxOrthonormalityError > 1e-3) {
+    issues.push(`Audio listener basis error (${maxOrthonormalityError}) > 1e-3`);
+  }
+  if (rightEarLateralizationDot < 0.98) {
+    issues.push(`HMD yaw lateralization dot (${rightEarLateralizationDot}) < 0.98`);
+  }
+  if (corsGateAccuracy < 1) {
+    issues.push(`Spatial audio CORS safety gate accuracy (${corsGateAccuracy}) < 1.0`);
+  }
+
+  let score = 100;
+  if (maxOrthonormalityError > 1e-3) score -= 30;
+  if (rightEarLateralizationDot < 0.98) score -= 35;
+  score -= (1 - corsGateAccuracy) * 40;
+
+  return {
+    name: 'Spatial Audio HMD Tracking',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      maxOrthonormalityError: Number(maxOrthonormalityError.toFixed(6)),
+      rightEarLateralizationDot,
+      corsGateAccuracy,
+    },
+    issues,
+  };
+}
+
+export function evaluateXrMaxResolutionUtilization(): SpatializerEvaluationReport['categories']['xrMaxResolutionUtilization'] {
+  const desktopTargets = [1.25, 1.8, 2.5, 4.0];
+  const desktopUtil =
+    desktopTargets.reduce((sum, s) => sum + computeSafeXrScaleFactor(s, 'linux', 8192) / s, 0) /
+    desktopTargets.length;
+  const androidTargets = [1.25, 1.5, 2.0];
+  const androidUtil =
+    androidTargets.reduce((sum, s) => sum + computeSafeXrScaleFactor(s, 'android', 8192) / s, 0) /
+    androidTargets.length;
+  const gpuCapRespected =
+    computeSafeXrScaleFactor(3.0, 'linux', 2048) <= 1.0 &&
+    computeSafeXrScaleFactor(6.0, 'linux', 8192) <= 4.0;
+
+  const issues: string[] = [];
+  if (desktopUtil < 0.99)
+    issues.push(`Desktop XR native resolution utilization (${desktopUtil}) < 0.99`);
+  if (androidUtil < 0.99)
+    issues.push(`Android XR native resolution utilization (${androidUtil}) < 0.99`);
+  if (!gpuCapRespected) issues.push('GPU MAX_RENDERBUFFER_SIZE safety cap failed');
+
+  let score = 100;
+  score -= (1 - desktopUtil) * 50;
+  score -= (1 - androidUtil) * 30;
+  if (!gpuCapRespected) score -= 25;
+
+  return {
+    name: 'WebXR Max Resolution Utilization',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      desktopNativeUtilRatio: Number(desktopUtil.toFixed(3)),
+      androidNativeUtilRatio: Number(androidUtil.toFixed(3)),
+      gpuCapRespected,
+    },
+    issues,
+  };
+}
+
+export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
+  const stereoPopAndDepth = evaluateStereoPopAndDepth();
+  const antiWavingAndTemporalStability = evaluateAntiWavingAndTemporalStability();
+  const antiFlickerSmoothness = evaluateAntiFlickerSmoothness();
+  const hudLegibilityAndLayout = evaluateHudLegibilityAndLayout();
+  const spatialAudioFidelity = evaluateSpatialAudioFidelity();
+  const xrMaxResolutionUtilization = evaluateXrMaxResolutionUtilization();
+
+  const weighted =
+    stereoPopAndDepth.score * 0.28 +
+    antiWavingAndTemporalStability.score * 0.24 +
+    antiFlickerSmoothness.score * 0.14 +
+    hudLegibilityAndLayout.score * 0.14 +
+    spatialAudioFidelity.score * 0.1 +
+    xrMaxResolutionUtilization.score * 0.1;
+  const overallScore = clampScore(weighted);
+  const allPassed =
+    stereoPopAndDepth.passed &&
+    antiWavingAndTemporalStability.passed &&
+    antiFlickerSmoothness.passed &&
+    hudLegibilityAndLayout.passed &&
+    spatialAudioFidelity.passed &&
+    xrMaxResolutionUtilization.passed;
+
+  const grade: SpatializerEvaluationReport['grade'] =
+    overallScore >= 97
+      ? 'A+'
+      : overallScore >= 90
+        ? 'A'
+        : overallScore >= 80
+          ? 'B'
+          : overallScore >= 70
+            ? 'C'
+            : 'F';
+
+  return {
+    overallScore,
+    grade,
+    passed: allPassed,
+    categories: {
+      stereoPopAndDepth,
+      antiWavingAndTemporalStability,
+      antiFlickerSmoothness,
+      hudLegibilityAndLayout,
+      spatialAudioFidelity,
+      xrMaxResolutionUtilization,
+    },
+  };
+}
+
+export function formatEvaluationSummary(report: SpatializerEvaluationReport): string {
+  const lines = [
+    `=== Objective Spatializer Evaluation: ${report.overallScore}/100 (Grade ${report.grade}, ${report.passed ? 'PASS' : 'FAIL'}) ===`,
+  ];
+  for (const cat of Object.values(report.categories)) {
+    lines.push(
+      `  [${cat.passed ? 'PASS' : 'FAIL'}] ${cat.name}: ${cat.score}/100 | ${JSON.stringify(cat.metrics)}`,
+    );
+    for (const issue of cat.issues) {
+      lines.push(`         ! ${issue}`);
+    }
+  }
+  return lines.join('\n');
+}

@@ -1,0 +1,196 @@
+<div align="center">
+  <img src="public/icons/icon128.png" width="88" alt="Auto Spatializer icon" />
+  <h1>Auto Spatializer</h1>
+  <p><strong>Local 2D-to-3D &amp; WebXR Chrome Extension powered by Depth Anything V3/V2, WebGL2 Two-Layer Rendering, and WebGPU/WASM</strong></p>
+  <p>Convert any web <code>&lt;video&gt;</code>, <code>&lt;img&gt;</code>, <code>&lt;canvas&gt;</code>, <code>&lt;svg&gt;</code>, or CSS background image into real-time stereoscopic 3D &mdash; 100% locally in your browser without altering host DOM trees or intercepting media streams.</p>
+
+  <p>
+    <img src="https://img.shields.io/badge/Manifest-V3%20(Split%20Incognito)-2563eb?style=flat-square" alt="Manifest V3 Split Incognito" />
+    <img src="https://img.shields.io/badge/WebXR-OpenXR%20VR%20%7C%20AR%20Fallback-0ea5e9?style=flat-square" alt="WebXR Support" />
+    <img src="https://img.shields.io/badge/Inference-Depth%20Anything%20V3%20%7C%20V2-8b5cf6?style=flat-square" alt="Depth Anything V3 and V2" />
+    <img src="https://img.shields.io/badge/Compute-WebGPU%20%2B%20WASM%20SIMD-10b981?style=flat-square" alt="WebGPU and WASM SIMD" />
+    <img src="https://img.shields.io/badge/Tracing-Perfetto%20(.pftrace)-f59e0b?style=flat-square" alt="Perfetto Traceable" />
+    <img src="https://img.shields.io/badge/TypeScript-5.8-3178c6?style=flat-square" alt="TypeScript 5.8" />
+    <img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="License: MIT" />
+  </p>
+
+  <p>
+    <a href="#features">Features</a> &middot;
+    <a href="#quick-start">Quick Start</a> &middot;
+    <a href="#how-it-works">How It Works</a> &middot;
+    <a href="#platform--webxr-support">Platforms</a> &middot;
+    <a href="#perfetto-tracing--profiling">Perfetto Tracing</a> &middot;
+    <a href="#verification--benchmarks">Verification</a> &middot;
+    <a href="#security--privacy">Security</a> &middot;
+    <a href="#license">License</a> &middot;
+    <a href="ARCHITECTURE.md">Architecture</a>
+  </p>
+</div>
+
+---
+
+## Features
+
+| Capability | Highlights |
+| --- | --- |
+| **Non-Breaking Media Detection** | Discovers `<video>`, `<img>`, `<picture>` / lazy `data-src` / `srcset`, `<canvas>`, `<svg><image>`, CSS `background-image`, open Shadow DOM elements, and `<iframe>` players without moving DOM nodes or rewriting streaming manifests. Resists player click-shield/danmaku false occlusions, monitors `loadedmetadata`/`playing`/`resize`, deduplicates overlapping video posters, and ignores hidden, overflow-clipped, or decorative strip banners. |
+| **100% Local AI Depth & Super-Resolution** | Downloads **Depth Anything V3 Small FP32** (`~101 MB`, default, with `1/z` disparity conversion) &mdash; or optional **V3 Base**, **V2 Large Q4F16**, **V2 Base FP16/Q4F16**, and **V2 Small FP16/Q4** (`~26 MB`) &mdash; plus optional AI super-resolution (**Swin2SR 4x RealWorld**, **APISR 2x FP16**, **Swin2SR 2x Classical/Light**) on demand into `CacheStorage` (with an automatic in-memory fallback for restricted Incognito sessions). Runs inside an MV3 offscreen document via **WebGPU** with automatic **WASM SIMD** fallback, adaptive WASM video sizing, scene-cut-aware temporal/spatial depth stabilization, and zero-blur **AMD FSR 1.0 RCAS** GPU sharpening. |
+| **Zero-Dizziness 6DoF WebXR Cinema** | Enters WebXR directly on click (`immersive-vr` / `immersive-ar`) at full device native resolution (`getNativeFramebufferScaleFactor` + `requestViewportScale(1.0)` + up to `90Hz`), deferring heavy ONNX warm-up until after OpenXR swapchain setup and auto-retrying cold 0-frame resets. Tuned to a clinical low-strain viewing envelope: **`2.7 m`** relaxed cinema distance (`68° × 48°` FOV), **`0.84°`** total vergence span, **`0.023 D`** foreground vergence-accommodation conflict (people centered near the `~2.0 m` VR lens focal plane), **two-layer RGB-guided JBU + directional background disocclusion inpainting**, **6DoF cyclopean ray alignment** (zero waving), and `170 ms` C0-continuous GPU depth crossfade. |
+| **3 Selectable VR Environments & Spatial Audio** | Switch in-headset or in the popup between **Adaptive Ambient Mood** (default, `2.2 s` ultra-calm GPU EMA halo), **Obsidian Cinema Void**, and **Venice Twilight** (packaged CC0 [`venice_sunrise_ibl.jpg`](public/assets/venice_sunrise_ibl.jpg)), all paired with a grounded **true 6DoF binocular stereo** world-locked theater floor (`uEyeRelPos`) and single-pass soft portal edges. Routes CORS-safe videos through **HMD-tracked Web Audio HRTF spatial audio** anchored to the 3D screen. |
+| **Auto-Hide XR HUD & Video Continuity** | High-DPI, zero-clip frosted-glass HUD (`Play/Pause`, seek bar with hover time preview, `-10s`/`+10s`, `Prev`/`Next`, `SR`, `ENV`, depth style/focus/relief, `Recenter`, `Exit`) auto-dismisses after **3s** of non-input and wakes on empty-space click. Continuously auto-spatializes next-video switches across SPAs and cross-page redirects without interrupting playback. |
+| **Protected-Stream Fallback & Audio Focus** | Automatically falls back to visible-tab crop (for tainted static `<img>`/`<canvas>`) or isolated [`viewer.html`](public/viewer.html) (`chrome.tabCapture`) when CORS or `Permissions-Policy` blocks direct capture. Mutes overlapping page audio, sibling iframes, and prior spatialized tabs cleanly and restores state on exit (`Esc` or **`Exit Spatialize`**). |
+| **Optional Local AI Scene Tuning** | Uses Chrome Built-in AI (`LanguageModel`), optional local Ollama (`gemma3:4b`), or deterministic depth-histogram tuning to adjust relief scale, screen curvature, and convergence plane within safe comfort bounds. |
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Node.js 20+** and **npm** (uses project-local `.npm-env` via `./scripts/build-venv.sh` to keep your lockfile and global environment clean)
+- **Chrome / Chromium 124+** (with WebGPU or WebGL2 enabled)
+
+### Build from Source
+
+```bash
+cd auto-spatializer-extension
+./scripts/build-venv.sh
+# Or build directly in a clean environment using the locked lockfile:
+# npm ci && npm run build
+```
+
+This bundles the extension cleanly into `dist/` with ONNX Runtime WebGPU/WASM assets in `dist/ort/` and **zero bundled weights**.
+
+### Load in Chrome / Chromium
+
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Click **Load unpacked** and select `auto-spatializer-extension/dist`.
+3. *(Optional for Incognito windows)* Open **Details** and enable **Allow in Incognito** (runs in isolated `"incognito": "split"` mode).
+4. Visit any site with images or video (or open [`tests/test_page.html`](tests/test_page.html)), hover over media, and click **`3D WebXR`**.
+5. On first run (or via **Download** in the popup), the extension fetches and caches the selected Depth Anything model once into browser storage.
+
+### Controls & Modes
+
+| Control | Behavior |
+| --- | --- |
+| **`3D Parallax`** | Head/pointer-orbit monoscopic 3D mesh on any desktop or mobile viewport. |
+| **`Side-by-Side` / `Anaglyph`** | Stereo SBS (for XREAL/Rokid/VR desktop displays) or red/cyan anaglyph output. |
+| **`Enter WebXR`** | Starts native `immersive-vr` (or `immersive-ar` passthrough when VR is unavailable). Clicking **`3D WebXR`** on media enters WebXR directly when a runtime is active. |
+| **`Open in XR Tab`** | Opens a muted `chrome.tabCapture` extension viewer when site CORS/`Permissions-Policy` blocks direct readback or in-page WebXR. |
+| **`3D Style` / `Focus` / `Dist`** | Choose `Subtle`, `Cinema 3D`, `People / Portrait` (default), `Pop-Out`, or `Extreme 3D`, adjust `FOCUS: POP / MID / DEEP`, and tune VR screen distance (`1.1m–4.5m`, default `2.7m`). |
+| **`ENV` (`Ambient` / `Void` / `Venice`)** | Switch between `Adaptive Ambient Mood` (default), `Obsidian Cinema Void`, and `Venice Twilight` sky dome with true 6DoF stereo theater floor. |
+| **`SR` (`Off` / `GPU` / `AI 2x`)** | Real-time WebGL2 AMD FSR 1.0 RCAS sharpening during live playback (`GPU`, default) and local ONNX upscaling (`Swin2SR 4x` / `APISR 2x` / `Swin2SR 2x`) on images and paused video frames (`AI`). |
+| **XR HUD Auto-Hide (3s)** | Panels dismiss automatically after 3 seconds without controller hover/click; click empty space or press grip/trigger anytime to bring them back. |
+| **`Esc` / `Exit Spatialize`** | Closes the 3D overlay or ends the active WebXR session and restores original page audio. |
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+  subgraph HostPage["Host Page (Top Frame and Iframes)"]
+    Media["Media Elements (video, img, canvas, svg, css-bg)"]
+    Detector["MediaDetector + DomVisibility"]
+    Stage["SpatialOverlay + FrameSource"]
+    RenderPage["SpatialRenderer (WebGL2 + WebXR)"]
+    Media --> Detector
+    Detector --> Stage
+    Stage --> RenderPage
+  end
+
+  subgraph Extension["Extension Contexts (Split Incognito Safe)"]
+    SW["service_worker.ts"]
+    Off["Offscreen ORT (WebGPU / WASM)"]
+    Cache["CacheStorage + LRU Cache"]
+    Viewer["viewer.html (tabCapture Fallback)"]
+    RenderViewer["SpatialRenderer (WebGL2 + WebXR)"]
+    Popup["popup.html Settings"]
+    SW <--> Off
+    Off <--> Cache
+    SW <--> Viewer
+    Viewer --> RenderViewer
+    Popup --> SW
+  end
+
+  Stage <-->|chrome.runtime| SW
+  Stage -.->|CORS Static Crop Fallback| SW
+```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for sequence diagrams, two-layer disocclusion shader details, clinical stereo math, module responsibilities, and security boundaries.
+
+---
+
+## Platform & WebXR Support
+
+| Platform | WebGL2 3D Preview | WebXR Runtime | Notes |
+| --- | --- | --- | --- |
+| **Linux / SteamOS (Steam Frame)** | Supported | OpenXR (`immersive-vr`) | Tested with Chromium + SteamVR / Monado / WiVRn OpenXR (including Adreno/Turnip Mesa Vulkan) and headless E2E suites. |
+| **Windows** | Supported | OpenXR (`immersive-vr`) | Standard Windows OpenXR runtimes + `192x108` mesh and full native WebXR scale up to `4.0x` (GPU-limit guarded). |
+| **Android / Android XR** | Supported | OpenXR (`immersive-vr`) / ARCore fallback (`immersive-ar`) | Automatically adapts to `128x72` mobile mesh and native WebXR scale up to `2.0x`. Note: stock `com.android.chrome` does not expose unpacked MV3 extension APIs, and the Android XR Preview emulator's bundled Chrome 138 APK lacks a compiled OpenXR WebXR backend, so live OpenXR `immersive-vr` on Android requires an OpenXR-enabled Android Chromium build. |
+
+---
+
+## Perfetto Tracing & Profiling
+
+Auto Spatializer includes opt-in cross-process Perfetto instrumentation (`blink.user_timing` + Chrome DevTools custom track metadata) guarded behind a module boolean so there is **zero Performance API overhead when disabled**:
+
+- **Interactive UI Recording:** Open the extension popup and toggle **`Perfetto Tracing (blink.user_timing)`**, then record a trace from [ui.perfetto.dev](https://ui.perfetto.dev) (enable the **`blink.user_timing`** category) or Chrome DevTools Performance panel. All extension contexts automatically subscribe to live toggles (and the service worker forwards the flag into offscreen ORT requests).
+- **Automated `.pftrace` Capture:** Run:
+  ```bash
+  node tests/e2e/perfetto_trace_e2e.mjs --out trace.pftrace
+  ```
+  Opens Chrome, enables tracing, exercises image and video 3D pipelines, verifies all `AS:*` spans across Content Renderer, Service Worker, and Offscreen ORT, and writes a native `.pftrace` binary ready for `ui.perfetto.dev`.
+
+---
+
+## Verification & Benchmarks
+
+| Check | Command | What It Verifies |
+| --- | --- | --- |
+| **Lint, Typecheck, Build & Unit Tests** | `npm run lint && npm run typecheck && npm test && npm run build` | Runs Biome lint/format check, `tsc --noEmit`, esbuild production bundle into `dist/`, and **15 Vitest suites (65 tests)**: depth & SR preprocessing, cache/Incognito fallback, scene tuning, VR comfort & depth presets, media patterns, platform compat, security, audio isolation, HRTF spatial audio, world-locked IBL ray math, video controller, WebXR stereo/max-res/3s auto-hide HUD & button fitting, Perfetto tracing, and the **6-category Objective Spatializer Evaluation (97.9/100 Grade A+)**. |
+| **Objective Live Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Runs Chrome WebGL2 + Depth Anything on a synthetic portrait + straight-grid reference scene to verify sub-pixel center-eye straight-line non-waving linearity, foreground SBS stereo disparity, edge feathering, and comfort reduction. |
+| **Local ONNX Model Check** | `npm run download-model && npm run verify-model` | Downloads a local Depth Anything ONNX model into `models/` and validates real ONNX tensor output. |
+| **Headless Chrome MV3 E2E** | `npm run test:e2e` | Runs [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (Suites 1–4: all media patterns, pixel SBS disparity, parallax orbit, anaglyph separation, stereo-window edge feathering, portal vignette, direct WebXR entry/exit & `RECENTER`/`EXIT` laser panels, mobile `390x844` layout) and [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (Suites A–G: nav/forms, modal/tabs/accordions, popup live toggle, audio isolation, split Incognito, and cross-page video Next/Prev auto-resume). |
+| **Perfetto Cross-Process Trace E2E** | `node tests/e2e/perfetto_trace_e2e.mjs` | Asserts real `blink.user_timing` `AS:*` spans across Renderer (`AS:dom.*`, `AS:gl.*`, `AS:depth.*`), Service Worker (`AS:sw.*`), and Offscreen ORT (`AS:ort.*`) via CDP. |
+| **Android XR AVD E2E** | `node tests/e2e/android_xr_e2e.mjs` | Checks local Android SDK (aborts cleanly if missing), configures `AutoSpatializer_XR_Headset` AVD, verifies OS OpenXR features, Android `platform_compat`, Vulkan WebGL2 `xrCompatible`, Depth Anything inference, and SBS stereo disparity (supports `--keep-emulator` / `KEEP_EMULATOR=1` and `ANDROID_XR_BROWSER_PKG`; keeps Cardboard/ARCore disabled). |
+| **CPU & Chrome Benchmarks** | `node tests/bench/spatializer_bench.mjs` | Measures CPU hot-path micro-benchmarks (NCHW LUTs, normalize/EMA, Base64) plus real Chrome MV3/WebGL2/ORT media latencies (`--out <json>`). |
+
+---
+
+## Security & Privacy
+
+- **Local execution only:** All video frames, media captures, and depth maps stay on-device; zero analytics or external telemetry.
+- **Strict IPC validation:** [`service_worker.ts`](src/background/service_worker.ts) validates `sender.id === chrome.runtime.id`, limits `GET_CAPTURE_SESSION` / `CLOSE_VIEWER_AND_RETURN` to `viewer.html` (expiring capture tokens after `60s`), and restricts cache management to extension pages.
+- **Network hardening:** Proxied image fetches block private/metadata hosts pre- and post-redirect, require `image/*` MIME headers, enforce a `15 MB` cap, and attach credentials only same-origin; custom `modelBaseUrl`/`srModelBaseUrl` and Ollama endpoints require `https://` or loopback `http://` (with streamed model size caps).
+- **Prompt sanitization:** Media titles are stripped of control characters and bounded via [`sanitizePromptTitle()`](src/shared/security.ts) before optional LLM scene tuning.
+
+---
+
+## Project Layout
+
+```text
+auto-spatializer-extension/
+├── public/                 # MV3 manifest (split incognito), packaged venice_sunrise_ibl.jpg, popup.html, offscreen.html, viewer.html, icons
+├── scripts/                # Isolated .npm-env build, IBL generator, asset bundling, model downloader, icon generator
+├── src/
+│   ├── background/         # Service worker: offscreen lifecycle, CORS proxy, static crop / tabCapture fallback, video resume, audio sync
+│   ├── content/            # MediaDetector, DomVisibility, FrameSource, VideoController, SpatialAudio, SpatialOverlay, AudioFocus
+│   ├── offscreen/          # ONNX Runtime Web (WebGPU + WASM SIMD) for Depth V3/V2 + Swin2SR/APISR, LRU caches, scene tuning
+│   ├── popup/              # Extension popup settings, depth/SR model selectors & cache controls, VR environment, Perfetto toggle
+│   ├── shared/             # WebGL2/WebXR SpatialRenderer (JBU + two-layer inpainting + RCAS + stereo floor), IBL, objective evaluator, depth & SR preprocessing, security, tracing
+│   └── viewer/             # Protected-stream chrome.tabCapture extension viewer
+├── tests/
+│   ├── bench/              # CPU micro-benchmark + Chrome MV3 E2E benchmark suite
+│   ├── e2e/                # Desktop MV3 E2E, UI/Incognito/Next-Prev E2E, Objective Pixel Eval, Perfetto trace E2E, Android XR AVD E2E
+│   └── *.test.ts           # 15 Vitest unit test suites (65 tests)
+├── ARCHITECTURE.md         # Context/sequence diagrams & subsystem deep-dive
+├── LICENSE                 # MIT License
+└── README.md
+```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

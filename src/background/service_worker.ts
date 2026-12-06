@@ -1,0 +1,562 @@
+import { uint8ToBase64 } from '../shared/depth_preprocess';
+import {
+  initPerfTracingFromStorage,
+  isPerfTracingEnabled,
+  traceEnd,
+  traceStart,
+} from '../shared/perf_trace';
+import {
+  isAllowedImageMime,
+  isSafeImageFetchUrl,
+  shouldIncludeCredentials,
+} from '../shared/security';
+import { getSettings } from '../shared/storage';
+import type { CaptureSessionInfo, DepthModelId, RuntimeRequest, SrModelId } from '../shared/types';
+
+initPerfTracingFromStorage();
+
+const OFFSCREEN_URL = 'offscreen.html';
+const MAX_FETCH_IMAGE_BYTES = 15 * 1024 * 1024;
+const CAPTURE_SESSION_TTL_MS = 60_000;
+const PENDING_VIDEO_RESUME_TTL_MS = 20_000;
+
+let offscreenCreating: Promise<void> | null = null;
+let offscreenKnownReady = false;
+let cachedModelBaseUrl: string | null = null;
+let cachedSrModelBaseUrl: string | null = null;
+let cachedDepthModel: DepthModelId | null = null;
+let cachedSrModel: SrModelId | null = null;
+
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+  if (areaName === 'local' && 'modelBaseUrl' in changes) {
+    cachedModelBaseUrl =
+      typeof changes.modelBaseUrl.newValue === 'string' ? changes.modelBaseUrl.newValue : null;
+  }
+  if (areaName === 'local' && 'srModelBaseUrl' in changes) {
+    cachedSrModelBaseUrl =
+      typeof changes.srModelBaseUrl.newValue === 'string' ? changes.srModelBaseUrl.newValue : null;
+  }
+  if (areaName === 'local' && 'depthModel' in changes) {
+    cachedDepthModel =
+      typeof changes.depthModel.newValue === 'string'
+        ? (changes.depthModel.newValue as DepthModelId)
+        : null;
+  }
+  if (areaName === 'local' && 'srModel' in changes) {
+    cachedSrModel =
+      typeof changes.srModel.newValue === 'string' ? (changes.srModel.newValue as SrModelId) : null;
+  }
+});
+const captureSessions = new Map<string, { info: CaptureSessionInfo; createdAt: number }>();
+let activeSpatialSession: {
+  tabId: number;
+  frameId: number;
+  sessionId: string;
+} | null = null;
+let activeViewerTabId: number | null = null;
+const extensionMutedTabs = new Set<number>();
+const pendingVideoResume = new Map<number, { wasInXr: boolean; expiresAt: number }>();
+
+async function restoreExtensionMutedTabs(excludeTabId?: number): Promise<void> {
+  for (const tabId of [...extensionMutedTabs]) {
+    if (tabId === excludeTabId) {
+      continue;
+    }
+    extensionMutedTabs.delete(tabId);
+    await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+  }
+}
+
+async function handleSpatialAudioFocus(
+  sender: chrome.runtime.MessageSender,
+  sessionId: string,
+  active: boolean,
+): Promise<void> {
+  const tabId = sender.tab?.id;
+  const frameId = sender.frameId ?? 0;
+  if (typeof tabId !== 'number') {
+    return;
+  }
+
+  if (active) {
+    if (activeViewerTabId !== null && activeViewerTabId !== tabId) {
+      const oldViewerId = activeViewerTabId;
+      activeViewerTabId = null;
+      await chrome.tabs.remove(oldViewerId).catch(() => {});
+    }
+
+    if (activeSpatialSession && activeSpatialSession.tabId !== tabId) {
+      const prevTabId = activeSpatialSession.tabId;
+      await chrome.tabs
+        .sendMessage(prevTabId, {
+          type: 'CLOSE_SPATIAL_OVERLAY',
+          reason: 'superseded',
+        })
+        .catch(() => {});
+      const prevTab = await chrome.tabs.get(prevTabId).catch(() => null);
+      if (prevTab && !prevTab.mutedInfo?.muted) {
+        await chrome.tabs.update(prevTabId, { muted: true }).catch(() => {});
+        extensionMutedTabs.add(prevTabId);
+      }
+    }
+
+    await restoreExtensionMutedTabs(
+      activeSpatialSession?.tabId !== tabId ? activeSpatialSession?.tabId : undefined,
+    );
+    if (extensionMutedTabs.has(tabId)) {
+      extensionMutedTabs.delete(tabId);
+      await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+    }
+
+    activeSpatialSession = { tabId, frameId, sessionId };
+    await chrome.tabs
+      .sendMessage(tabId, {
+        type: 'SYNC_FRAME_AUDIO_FOCUS',
+        activeSessionId: sessionId,
+        active: true,
+      })
+      .catch(() => {});
+    return;
+  }
+
+  if (activeSpatialSession?.sessionId === sessionId) {
+    activeSpatialSession = null;
+    await chrome.tabs
+      .sendMessage(tabId, {
+        type: 'SYNC_FRAME_AUDIO_FOCUS',
+        activeSessionId: sessionId,
+        active: false,
+      })
+      .catch(() => {});
+    await restoreExtensionMutedTabs();
+  }
+}
+
+function isExtensionPageSender(sender: chrome.runtime.MessageSender, pagePath = ''): boolean {
+  const expectedPrefix = chrome.runtime.getURL(pagePath);
+  return Boolean(sender.url?.startsWith(expectedPrefix));
+}
+
+function pruneExpiredCaptureSessions(now = Date.now()): void {
+  for (const [id, entry] of captureSessions) {
+    if (now - entry.createdAt > CAPTURE_SESSION_TTL_MS) {
+      captureSessions.delete(id);
+    }
+  }
+}
+
+async function hasOffscreenDocument(): Promise<boolean> {
+  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_URL);
+  const runtimeWithContexts = chrome.runtime as unknown as {
+    getContexts?: (filter: {
+      contextTypes?: string[];
+      documentUrls?: string[];
+    }) => Promise<Array<unknown>>;
+  };
+  if (runtimeWithContexts.getContexts) {
+    const contexts = await runtimeWithContexts.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [offscreenUrl],
+    });
+    return contexts.length > 0;
+  }
+  return false;
+}
+
+async function ensureOffscreenDocument(): Promise<void> {
+  if (await hasOffscreenDocument()) {
+    return;
+  }
+  if (offscreenCreating) {
+    await offscreenCreating;
+    return;
+  }
+  offscreenCreating = chrome.offscreen
+    .createDocument({
+      url: OFFSCREEN_URL,
+      reasons: [chrome.offscreen.Reason.WORKERS],
+      justification: 'Run local WebGPU/WASM ONNX depth estimation for 2D-to-3D WebXR rendering.',
+    })
+    .catch(async (err) => {
+      // Ignore duplicate creation races if another caller just opened it.
+      if (!(await hasOffscreenDocument())) {
+        throw err;
+      }
+    })
+    .finally(() => {
+      offscreenCreating = null;
+    });
+  await offscreenCreating;
+  offscreenKnownReady = true;
+}
+
+async function resolveCachedModelConfig(): Promise<{
+  modelBaseUrl: string;
+  srModelBaseUrl: string;
+  depthModel: DepthModelId;
+  srModel: SrModelId;
+}> {
+  if (
+    cachedModelBaseUrl !== null &&
+    cachedSrModelBaseUrl !== null &&
+    cachedDepthModel !== null &&
+    cachedSrModel !== null
+  ) {
+    return {
+      modelBaseUrl: cachedModelBaseUrl,
+      srModelBaseUrl: cachedSrModelBaseUrl,
+      depthModel: cachedDepthModel,
+      srModel: cachedSrModel,
+    };
+  }
+  const settings = await getSettings();
+  cachedModelBaseUrl = settings.modelBaseUrl;
+  cachedSrModelBaseUrl = settings.srModelBaseUrl;
+  cachedDepthModel = settings.depthModel;
+  cachedSrModel = settings.srModel;
+  return {
+    modelBaseUrl: cachedModelBaseUrl,
+    srModelBaseUrl: cachedSrModelBaseUrl,
+    depthModel: cachedDepthModel,
+    srModel: cachedSrModel,
+  };
+}
+
+async function forwardToOffscreen(message: Record<string, unknown>): Promise<unknown> {
+  const span = traceStart('AS:sw.forwardToOffscreen', 'AutoSpatializer: Worker');
+  try {
+    const [{ modelBaseUrl, srModelBaseUrl, depthModel, srModel }] = await Promise.all([
+      resolveCachedModelConfig(),
+      offscreenKnownReady ? Promise.resolve() : ensureOffscreenDocument(),
+    ]);
+    const envelope = {
+      ...message,
+      modelBaseUrl,
+      srModelBaseUrl,
+      depthModel,
+      srModel,
+      perfettoTracing: isPerfTracingEnabled(),
+      target: 'offscreen',
+    };
+    try {
+      return await chrome.runtime.sendMessage(envelope);
+    } catch {
+      // Re-create offscreen document once if MV3 suspended or closed it between frames.
+      offscreenKnownReady = false;
+      await ensureOffscreenDocument();
+      return await chrome.runtime.sendMessage(envelope);
+    }
+  } finally {
+    if (span) {
+      traceEnd(span, [['type', String(message.type ?? '')]]);
+    }
+  }
+}
+
+async function fetchImageAsDataUrl(url: string, senderUrl?: string): Promise<string> {
+  if (!isSafeImageFetchUrl(url)) {
+    throw new Error('Blocked unsafe or unsupported image URL');
+  }
+  const fetchSpan = traceStart('AS:sw.fetchImageDataUrl', 'AutoSpatializer: Worker');
+  try {
+    const useCredentials = shouldIncludeCredentials(url, senderUrl);
+    const credentials: RequestCredentials = useCredentials ? 'include' : 'omit';
+    let res: Response;
+    try {
+      res = await fetch(url, { credentials });
+    } catch (err) {
+      if (!useCredentials) {
+        throw err;
+      }
+      res = await fetch(url, { credentials: 'omit' });
+    }
+    if (!res.ok && useCredentials) {
+      const retry = await fetch(url, { credentials: 'omit' }).catch(() => null);
+      if (retry?.ok) {
+        res = retry;
+      }
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching image`);
+    }
+    if (res.url && !isSafeImageFetchUrl(res.url)) {
+      throw new Error('Blocked unsafe redirected image URL');
+    }
+    const mime = isAllowedImageMime(res.headers.get('content-type'));
+    if (!mime) {
+      throw new Error('Rejected non-image Content-Type from proxied URL');
+    }
+    const contentLength = Number(res.headers.get('content-length') ?? 0);
+    if (contentLength > MAX_FETCH_IMAGE_BYTES) {
+      throw new Error('Image exceeds 15 MB size limit');
+    }
+    const buffer = await res.arrayBuffer();
+    if (buffer.byteLength > MAX_FETCH_IMAGE_BYTES) {
+      throw new Error('Image exceeds 15 MB size limit');
+    }
+    const base64 = uint8ToBase64(new Uint8Array(buffer));
+    return `data:${mime};base64,${base64}`;
+  } finally {
+    traceEnd(fetchSpan);
+  }
+}
+
+async function openTabCaptureViewer(
+  sender: chrome.runtime.MessageSender,
+  request: Extract<RuntimeRequest, { type: 'OPEN_TAB_CAPTURE_VIEWER' }>,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!chrome.tabCapture?.getMediaStreamId) {
+    return {
+      ok: false,
+      error: 'Tab capture is unavailable on this platform/browser build',
+    };
+  }
+  const sourceTabId = request.sourceTabId ?? sender.tab?.id;
+  if (sourceTabId === undefined) {
+    return { ok: false, error: 'Missing source tab id for tab capture' };
+  }
+
+  const streamId = await new Promise<string>((resolve, reject) => {
+    chrome.tabCapture.getMediaStreamId({ targetTabId: sourceTabId }, (id) => {
+      const lastError = chrome.runtime.lastError;
+      if (lastError) {
+        reject(new Error(lastError.message));
+        return;
+      }
+      if (!id) {
+        reject(new Error('Empty tabCapture stream ID'));
+        return;
+      }
+      resolve(id);
+    });
+  });
+
+  pruneExpiredCaptureSessions();
+  const sessionId = crypto.randomUUID();
+  captureSessions.set(sessionId, {
+    createdAt: Date.now(),
+    info: {
+      sessionId,
+      streamId,
+      sourceTabId,
+      cropRect: request.cropRect,
+      mediaType: request.mediaType,
+      title: request.title,
+    },
+  });
+
+  if (activeViewerTabId !== null) {
+    const oldViewerId = activeViewerTabId;
+    activeViewerTabId = null;
+    await chrome.tabs.remove(oldViewerId).catch(() => {});
+  }
+
+  const viewerUrl = chrome.runtime.getURL(`viewer.html?session=${encodeURIComponent(sessionId)}`);
+  const windowId = request.windowId ?? sender.tab?.windowId;
+  const createdTab = await chrome.tabs
+    .create(
+      typeof windowId === 'number'
+        ? { url: viewerUrl, active: true, windowId }
+        : { url: viewerUrl, active: true },
+    )
+    .catch(() => chrome.tabs.create({ url: viewerUrl, active: true }));
+  activeViewerTabId = createdTab.id ?? null;
+  return { ok: true };
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.target === 'offscreen') {
+    return false;
+  }
+  if (sender.id !== chrome.runtime.id) {
+    return false;
+  }
+
+  const req = message as RuntimeRequest | { type: 'RELEASE_SESSION'; sessionId: string };
+
+  if (
+    (req.type === 'PRELOAD_MODEL' ||
+      req.type === 'PRELOAD_SR_MODEL' ||
+      req.type === 'CLEAR_MODEL_CACHE') &&
+    !isExtensionPageSender(sender)
+  ) {
+    sendResponse({ error: 'Unauthorized model cache action' });
+    return false;
+  }
+
+  if (
+    req.type === 'ESTIMATE_DEPTH' ||
+    req.type === 'TUNE_SCENE' ||
+    req.type === 'GET_MODEL_STATUS' ||
+    req.type === 'PRELOAD_MODEL' ||
+    req.type === 'CLEAR_MODEL_CACHE' ||
+    req.type === 'SUPER_RESOLVE_FRAME' ||
+    req.type === 'GET_SR_MODEL_STATUS' ||
+    req.type === 'PRELOAD_SR_MODEL' ||
+    req.type === 'RELEASE_SESSION'
+  ) {
+    void forwardToOffscreen(req as Record<string, unknown>)
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+
+  if (req.type === 'FETCH_IMAGE_DATA_URL') {
+    void fetchImageAsDataUrl(req.url, sender.url)
+      .then((dataUrl) => sendResponse({ dataUrl }))
+      .catch((err) => {
+        sendResponse({
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+
+  if (req.type === 'CAPTURE_VISIBLE_TAB') {
+    if (!chrome.tabs?.captureVisibleTab) {
+      sendResponse({ error: 'Visible tab capture unavailable on this platform' });
+      return false;
+    }
+    const tab = sender.tab;
+    const quality = Math.max(55, Math.min(92, Math.round(req.quality ?? 84)));
+    const capSpan = traceStart('AS:sw.captureVisibleTab', 'AutoSpatializer: Worker');
+    void (async () => {
+      try {
+        let targetWindowId = tab?.windowId;
+        if (tab?.active !== true || targetWindowId === undefined) {
+          // On Wayland/Gamescope window focus switches, sender.tab.active can briefly lag;
+          // re-check the live active tab before rejecting.
+          const [activeTab] = await chrome.tabs
+            .query(
+              targetWindowId !== undefined
+                ? { active: true, windowId: targetWindowId }
+                : { active: true, lastFocusedWindow: true },
+            )
+            .catch(() => []);
+          if (!activeTab || (tab?.id !== undefined && activeTab.id !== tab.id)) {
+            sendResponse({ error: 'Tab is not active' });
+            return;
+          }
+          targetWindowId = activeTab.windowId;
+        }
+        const dataUrl = await chrome.tabs.captureVisibleTab(targetWindowId, {
+          format: 'jpeg',
+          quality,
+        });
+        sendResponse({ dataUrl });
+      } catch (err) {
+        sendResponse({
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        traceEnd(capSpan);
+      }
+    })();
+    return true;
+  }
+
+  if (req.type === 'OPEN_TAB_CAPTURE_VIEWER') {
+    void openTabCaptureViewer(sender, req)
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+
+  if (req.type === 'GET_CAPTURE_SESSION') {
+    if (!isExtensionPageSender(sender, 'viewer.html')) {
+      sendResponse(null);
+      return false;
+    }
+    pruneExpiredCaptureSessions();
+    const entry = captureSessions.get(req.sessionId);
+    if (entry) {
+      captureSessions.delete(req.sessionId);
+    }
+    sendResponse(entry?.info ?? null);
+    return false;
+  }
+
+  if (req.type === 'CLOSE_VIEWER_AND_RETURN') {
+    if (!isExtensionPageSender(sender, 'viewer.html')) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    const viewerTabId = sender.tab?.id;
+    const sourceTabId = req.sourceTabId;
+    void (async () => {
+      if (typeof sourceTabId === 'number') {
+        await chrome.tabs.update(sourceTabId, { active: true }).catch(() => {});
+      }
+      if (typeof viewerTabId === 'number') {
+        await chrome.tabs.remove(viewerTabId).catch(() => {});
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (req.type === 'SPATIAL_AUDIO_FOCUS') {
+    void handleSpatialAudioFocus(sender, req.sessionId, req.active).then(() =>
+      sendResponse({ ok: true }),
+    );
+    return true;
+  }
+
+  if (req.type === 'SET_PENDING_VIDEO_RESUME') {
+    const tabId = sender.tab?.id;
+    if (typeof tabId === 'number') {
+      pendingVideoResume.set(tabId, {
+        wasInXr: Boolean(req.wasInXr),
+        expiresAt: Date.now() + PENDING_VIDEO_RESUME_TTL_MS,
+      });
+    }
+    sendResponse({ ok: typeof tabId === 'number' });
+    return false;
+  }
+
+  if (req.type === 'CLEAR_PENDING_VIDEO_RESUME') {
+    const tabId = sender.tab?.id;
+    if (typeof tabId === 'number') {
+      pendingVideoResume.delete(tabId);
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (req.type === 'CONSUME_PENDING_VIDEO_RESUME') {
+    const tabId = sender.tab?.id;
+    if (typeof tabId === 'number') {
+      const entry = pendingVideoResume.get(tabId);
+      pendingVideoResume.delete(tabId);
+      if (entry && entry.expiresAt > Date.now()) {
+        sendResponse({ resume: true, wasInXr: entry.wasInXr });
+        return false;
+      }
+    }
+    sendResponse({ resume: false, wasInXr: false });
+    return false;
+  }
+
+  return false;
+});
+
+chrome.tabs?.onRemoved?.addListener((removedTabId) => {
+  pendingVideoResume.delete(removedTabId);
+  extensionMutedTabs.delete(removedTabId);
+  if (activeViewerTabId === removedTabId) {
+    activeViewerTabId = null;
+  }
+  if (activeSpatialSession?.tabId === removedTabId) {
+    activeSpatialSession = null;
+    void restoreExtensionMutedTabs();
+  }
+});

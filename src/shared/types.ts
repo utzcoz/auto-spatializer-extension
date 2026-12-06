@@ -1,0 +1,159 @@
+export type VideoResolutionPreset = 'fast' | 'balanced' | 'quality';
+export type PreviewMode = 'parallax' | 'sbs' | 'anaglyph';
+export type DepthPreset = 'subtle' | 'cinema' | 'portrait' | 'popout' | 'extreme';
+export type DepthModelId =
+  | 'v3-small'
+  | 'v3-base'
+  | 'v2-small-q4'
+  | 'v2-small-fp16'
+  | 'v2-base-q4f16'
+  | 'v2-base-fp16'
+  | 'v2-large-q4f16';
+export type SrModelId =
+  | 'apisr-2x'
+  | 'swin2sr-realworld-4x'
+  | 'swin2sr-classical-2x'
+  | 'swin2sr-light-2x';
+export type SuperResolutionMode = 'off' | 'gpu' | 'ai';
+export type VrEnvironmentMode = 'ambient' | 'void' | 'venice';
+
+export interface ExtensionSettings {
+  settingsVersion?: number;
+  enabled: boolean;
+  comfortMode: boolean;
+  depthPreset: DepthPreset;
+  depthModel: DepthModelId;
+  srModel: SrModelId;
+  superResolution: SuperResolutionMode;
+  vrEnvironment: VrEnvironmentMode;
+  screenDistance: number;
+  depthScale: number;
+  curvature: number;
+  convergence: number;
+  videoResolution: VideoResolutionPreset;
+  previewMode: PreviewMode;
+  gemmaAutoTune: boolean;
+  ollamaEndpoint: string;
+  ollamaModel: string;
+  modelBaseUrl: string;
+  srModelBaseUrl: string;
+  perfettoTracing: boolean;
+}
+
+export interface SceneTuning {
+  source: 'chrome-ai' | 'ollama-gemma' | 'heuristic';
+  sceneType: string;
+  depthScale: number;
+  convergence: number;
+  curvature: number;
+  reason?: string;
+}
+
+export interface ModelStatus {
+  state: 'idle' | 'downloading' | 'loading' | 'ready' | 'error';
+  cached?: boolean;
+  downloadPercent?: number;
+  downloadedMB?: number;
+  totalMB?: number;
+  backend?: 'webgpu' | 'wasm';
+  lastInferenceMs?: number;
+  error?: string;
+}
+
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DepthEstimatePayload {
+  requestId: string;
+  sessionId: string;
+  imageDataUrl: string;
+  maxDim: number;
+  isVideo: boolean;
+  comfortMode?: boolean;
+}
+
+export interface DepthEstimateResult {
+  requestId: string;
+  sessionId: string;
+  width: number;
+  height: number;
+  depthBase64: string;
+  inferenceMs: number;
+  backend: 'webgpu' | 'wasm';
+  dropped?: boolean;
+  error?: string;
+}
+
+export interface SuperResolvePayload {
+  requestId: string;
+  imageDataUrl: string;
+  maxDim?: number;
+}
+
+export interface SuperResolveResult {
+  requestId: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+  scale?: number;
+  modelLabel?: string;
+  inferenceMs: number;
+  backend: 'webgpu' | 'wasm';
+  error?: string;
+}
+
+export interface TuneScenePayload {
+  imageDataUrl: string;
+  depthBase64: string;
+  width: number;
+  height: number;
+  title: string;
+  settings: ExtensionSettings;
+}
+
+export interface CaptureSessionInfo {
+  sessionId: string;
+  streamId: string;
+  sourceTabId: number;
+  cropRect: NormalizedRect | null;
+  mediaType: 'video' | 'image';
+  title: string;
+}
+
+export type RuntimeRequest =
+  | { type: 'ESTIMATE_DEPTH'; payload: DepthEstimatePayload }
+  | { type: 'TUNE_SCENE'; payload: TuneScenePayload }
+  | { type: 'GET_MODEL_STATUS' }
+  | { type: 'PRELOAD_MODEL' }
+  | { type: 'CLEAR_MODEL_CACHE' }
+  | { type: 'SUPER_RESOLVE_FRAME'; payload: SuperResolvePayload }
+  | { type: 'GET_SR_MODEL_STATUS' }
+  | { type: 'PRELOAD_SR_MODEL' }
+  | { type: 'FETCH_IMAGE_DATA_URL'; url: string }
+  | { type: 'CAPTURE_VISIBLE_TAB'; quality?: number }
+  | {
+      type: 'OPEN_TAB_CAPTURE_VIEWER';
+      cropRect: NormalizedRect | null;
+      mediaType: 'video' | 'image';
+      title: string;
+      sourceTabId?: number;
+      windowId?: number;
+    }
+  | { type: 'GET_CAPTURE_SESSION'; sessionId: string }
+  | { type: 'CLOSE_VIEWER_AND_RETURN'; sourceTabId?: number }
+  | { type: 'SPATIAL_AUDIO_FOCUS'; sessionId: string; active: boolean }
+  | { type: 'SET_PENDING_VIDEO_RESUME'; wasInXr: boolean }
+  | { type: 'CLEAR_PENDING_VIDEO_RESUME' }
+  | { type: 'CONSUME_PENDING_VIDEO_RESUME' };
+
+export const VIDEO_RESOLUTION_MAX_DIM: Record<VideoResolutionPreset, number> = {
+  fast: 196,
+  balanced: 252,
+  quality: 336,
+};
+
+export const IMAGE_DEPTH_MAX_DIM = 392;

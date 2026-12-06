@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Auto Spatializer Settings</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        width: 350px;
+        background: #0b1120;
+        color: #f8fafc;
+        font: 13px/1.45 system-ui, -apple-system, sans-serif;
+        padding: 14px;
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-size: 15px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .badge {
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #1e293b;
+        color: #38bdf8;
+        border: 1px solid #334155;
+        white-space: nowrap;
+      }
+      .card {
+        background: #111827;
+        border: 1px solid #1e293b;
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 10px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin: 6px 0;
+      }
+      label { color: #cbd5e1; }
+      input[type="range"] { width: 140px; accent-color: #38bdf8; }
+      select, input[type="text"] {
+        background: #0f172a;
+        color: #f8fafc;
+        border: 1px solid #334155;
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 12px;
+      }
+      input[type="text"] { width: 100%; margin-top: 4px; }
+      button {
+        padding: 6px 10px;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #f8fafc;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary {
+        background: #2563eb;
+        border-color: #60a5fa;
+      }
+      .hint {
+        color: #94a3b8;
+        font-size: 11px;
+        margin-top: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>
+      <span>Auto Spatializer 3D</span>
+      <span class="badge" id="model-badge">Checking cache...</span>
+    </h1>
+
+    <div class="card">
+      <div class="row">
+        <label for="enabled"><strong>Enable on-page 3D controls</strong></label>
+        <input type="checkbox" id="enabled" />
+      </div>
+      <div class="hint">
+        Shows per-media "3D WebXR" buttons on detected videos, images, and canvases without altering page streams.
+      </div>
+      <div class="hint" id="incognito-status"></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <label for="preview-mode">Preview Mode</label>
+        <select id="preview-mode">
+          <option value="parallax">3D Parallax</option>
+          <option value="sbs">Side-by-Side</option>
+          <option value="anaglyph">Anaglyph</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="video-res">Video Depth Quality</label>
+        <select id="video-res">
+          <option value="quality" selected>Quality (336px · Best VR)</option>
+          <option value="balanced">Balanced (252px)</option>
+          <option value="fast">Fast (196px)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="depth-preset">3D Depth Style</label>
+        <select id="depth-preset">
+          <option value="subtle">Subtle</option>
+          <option value="cinema">Cinema 3D</option>
+          <option value="portrait" selected>People / Portrait</option>
+          <option value="popout">Pop-Out</option>
+          <option value="extreme">Extreme 3D</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="sr-mode">Super-Resolution</label>
+        <select id="sr-mode">
+          <option value="off">Off</option>
+          <option value="gpu">GPU FSR/RCAS (Live)</option>
+          <option value="ai">AI Neural SR (Tiled)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="vr-env">VR Environment</label>
+        <select id="vr-env">
+          <option value="ambient" selected>Adaptive Ambient Mood (Soft Portal)</option>
+          <option value="void">Obsidian Cinema Void (Pure Pop-Out)</option>
+          <option value="venice">Venice Twilight (Dimmed &amp; Soft)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="depth">Depth Relief</label>
+        <input type="range" id="depth" min="0.05" max="0.55" step="0.01" />
+      </div>
+      <div class="row">
+        <label for="curve">Screen Curvature</label>
+        <input type="range" id="curve" min="0.00" max="0.45" step="0.01" />
+      </div>
+      <div class="row">
+        <label for="conv">Convergence Plane</label>
+        <input type="range" id="conv" min="0.22" max="0.85" step="0.01" />
+      </div>
+      <div class="row">
+        <label for="distance">VR Screen Distance</label>
+        <input type="range" id="distance" min="1.1" max="4.5" step="0.1" />
+      </div>
+      <div class="row">
+        <label for="comfort"><strong>VR Comfort Mode</strong></label>
+        <input type="checkbox" id="comfort" />
+      </div>
+      <div class="hint">
+        Keeps screen eye-level &amp; curved behind the stereo window with soft portal edges and smoothed video depth.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <strong id="depth-model-heading">Depth Model Cache (~101 MB)</strong>
+        <div style="display:flex; gap:6px;">
+          <button type="button" class="primary" id="preload-model">Download</button>
+          <button type="button" id="clear-cache">Clear</button>
+        </div>
+      </div>
+      <div class="row">
+        <label for="depth-model">Spatializer Model</label>
+        <select id="depth-model">
+          <option value="v3-small" selected>V3 Small FP32 (~101 MB · Best Live VR)</option>
+          <option value="v3-base">V3 Base FP32 (~394 MB · Ultra 3D)</option>
+          <option value="v2-base-fp16">V2 Base FP16 (~187 MB · High VR)</option>
+          <option value="v2-large-q4f16">V2 Large Q4F16 (~231 MB · Max 335M)</option>
+          <option value="v2-base-q4f16">V2 Base Q4F16 (~72 MB · High)</option>
+          <option value="v2-small-fp16">V2 Small FP16 (~48 MB · Crisp)</option>
+          <option value="v2-small-q4">V2 Small Q4 (~26 MB · Fast)</option>
+        </select>
+      </div>
+      <div class="hint">
+        Downloaded on first use and cached locally in browser storage.
+      </div>
+      <label for="model-base-url" style="display:block; margin-top:6px;">Custom Model Mirror URL (optional)</label>
+      <input type="text" id="model-base-url" placeholder="Default: Hugging Face ONNX" />
+      <div class="row" style="margin-top:8px;">
+        <strong id="sr-model-heading">AI SR Model (~27 MB)</strong>
+        <button type="button" id="preload-sr-model">Download SR</button>
+      </div>
+      <div class="row">
+        <label for="sr-model">Super-Res Model</label>
+        <select id="sr-model">
+          <option value="swin2sr-realworld-4x" selected>Swin2SR 4x RealWorld (~27 MB · Best)</option>
+          <option value="apisr-2x">APISR 2x FP16 (~8.6 MB · Fast Video)</option>
+          <option value="swin2sr-classical-2x">Swin2SR 2x Classical (~31 MB)</option>
+          <option value="swin2sr-light-2x">Swin2SR 2x Light FP16 (~7.2 MB)</option>
+        </select>
+      </div>
+      <div class="hint" id="sr-model-status">Swin2SR 4x ONNX (Not Downloaded)</div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <label for="gemma-tune"><strong>Gemma / Chrome AI Auto-Tune</strong></label>
+        <input type="checkbox" id="gemma-tune" />
+      </div>
+      <label for="ollama-endpoint">Optional local Ollama URL (e.g. http://localhost:11434)</label>
+      <input type="text" id="ollama-endpoint" placeholder="Leave blank for Chrome AI / heuristic" />
+      <label for="ollama-model" style="display:block; margin-top:6px;">Local Gemma model tag</label>
+      <input type="text" id="ollama-model" placeholder="gemma3:4b" />
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <label for="perfetto-tracing"><strong>Perfetto Tracing (blink.user_timing)</strong></label>
+        <input type="checkbox" id="perfetto-tracing" />
+      </div>
+      <div class="hint">
+        Emits AS:* spans for Perfetto / Chrome DevTools; zero overhead when off.
+      </div>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

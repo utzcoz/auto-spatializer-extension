@@ -1,0 +1,31 @@
+{
+  "name": "auto-spatializer-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Chrome extension to spatialize 2D web videos and images into 3D WebXR views using local ONNX depth estimation and optional Gemma tuning.",
+  "scripts": {
+    "download-model": "node scripts/download-model.mjs",
+    "generate-icons": "node scripts/generate-icons.mjs",
+    "build": "node scripts/build.mjs",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:e2e": "node tests/e2e/spatial_e2e.mjs && node tests/e2e/common_ui_e2e.mjs",
+    "test:e2e:ui": "node tests/e2e/common_ui_e2e.mjs",
+    "verify-model": "node tests/verify_onnx_model.mjs"
+  },
+  "dependencies": {
+    "onnxruntime-web": "^1.21.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@types/chrome": "^0.0.312",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.8.2",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,1821 @@
+import { base64ToUint8 } from '../shared/depth_preprocess';
+import { formatModelStatusLabel, getDepthModelSpec } from '../shared/model_cache';
+import { traceEnd, traceStart } from '../shared/perf_trace';
+import type { XrSessionMode } from '../shared/platform_compat';
+import {
+  type PreRequestedXrSession,
+  SpatialRenderer,
+  type XrDepthChangePatch,
+  type XrVideoAction,
+} from '../shared/spatial_renderer';
+import { saveSettings } from '../shared/storage';
+import {
+  type DepthEstimateResult,
+  type DepthPreset,
+  type ExtensionSettings,
+  IMAGE_DEPTH_MAX_DIM,
+  type ModelStatus,
+  type NormalizedRect,
+  type PreviewMode,
+  type SceneTuning,
+  type SuperResolutionMode,
+  type SuperResolveResult,
+  VIDEO_RESOLUTION_MAX_DIM,
+  type VrEnvironmentMode,
+} from '../shared/types';
+import { getDepthPresetConfig } from '../shared/vr_comfort';
+import { AudioFocusManager } from './audio_focus';
+import { FrameSource, type FrameSourceInput } from './frame_source';
+import { SpatialAudioManager } from './spatial_audio';
+import {
+  findEligiblePageVideos,
+  formatMediaTime,
+  VideoPlaybackController,
+  type VideoPlaybackState,
+} from './video_controller';
+
+export interface SpatialOverlayCallbacks {
+  onClose: () => void;
+  onCaptureHide?: (hidden: boolean) => void;
+}
+
+export interface SpatialOverlayOptions {
+  autoEnterXr?: boolean;
+  preferredXrMode?: XrSessionMode | null;
+  preRequestedXrSession?: PreRequestedXrSession | null;
+  initialHint?: string;
+}
+
+export class SpatialOverlay {
+  private readonly frameSource: FrameSource;
+  private readonly callbacks: SpatialOverlayCallbacks;
+
+  private readonly host: HTMLDivElement;
+  private readonly shadow: ShadowRoot;
+  private readonly canvas: HTMLCanvasElement;
+  private readonly renderer: SpatialRenderer;
+  private readonly statusPill: HTMLSpanElement;
+  private readonly xrBtn: HTMLButtonElement;
+  private readonly tabCaptureBtn: HTMLButtonElement;
+  private readonly playPauseBtn: HTMLButtonElement;
+  private readonly videoBar: HTMLDivElement;
+  private readonly videoPrevBtn: HTMLButtonElement;
+  private readonly videoBackBtn: HTMLButtonElement;
+  private readonly videoFwdBtn: HTMLButtonElement;
+  private readonly videoNextBtn: HTMLButtonElement;
+  private readonly videoCurrentEl: HTMLSpanElement;
+  private readonly videoDurationEl: HTMLSpanElement;
+  private readonly videoSeekInput: HTMLInputElement;
+
+  private readonly depthPresetSelect: HTMLSelectElement;
+  private readonly srModeSelect: HTMLSelectElement;
+  private readonly depthInput: HTMLInputElement;
+  private readonly depthValEl: HTMLSpanElement;
+  private readonly curveInput: HTMLInputElement;
+  private readonly convInput: HTMLInputElement;
+  private readonly convValEl: HTMLSpanElement;
+  private readonly distanceInput: HTMLInputElement;
+  private readonly comfortInput: HTMLInputElement;
+  private readonly previewSelect: HTMLSelectElement;
+
+  private settings: ExtensionSettings;
+  private readonly sessionId = crypto.randomUUID();
+  private readonly audioFocus = new AudioFocusManager();
+  private readonly spatialAudio = new SpatialAudioManager();
+  private readonly videoController: VideoPlaybackController;
+  private readonly unsubscribeVideoController: () => void;
+  private isScrubbingSeek = false;
+  private srColorImage: HTMLImageElement | null = null;
+  private srUploadedKey = '';
+  private srLastSourceKey = '';
+  private srInFlight = false;
+  private disposed = false;
+  private inFlight = false;
+  private hasDepthResult = false;
+  private hasTuned = false;
+  private videoFrameHandle: number | null = null;
+  private canvasFrameHandle: number | null = null;
+  private statusPollTimer: number | null = null;
+  private lastDepthSentAt = 0;
+  private lastDepthInferenceMs = 0;
+  private triedCroppedFallback = false;
+  private directXrSession = false;
+  private pendingDirectXr = false;
+  private directXrRetried = false;
+  private directXrModeUsed: XrSessionMode | null = null;
+  private deferredDepthStarted = false;
+  private deferredDepthTimer: number | null = null;
+  private oneClickResumeXr = false;
+  private pendingResumeClearTimer: number | null = null;
+  private videoReplacementWatcher: number | null = null;
+  private continuousVideoWatchTimer: number | null = null;
+  private watchedVideoEl: HTMLVideoElement | null = null;
+  private trackedVideoSrc = '';
+  private userRequestedExit = false;
+  private userPausedVideo = false;
+  private wasVideoPlayingBeforeXr = false;
+  private xrAutoResumeGuardUntilMs = 0;
+  private xrResumeRecheckTimer: number | null = null;
+
+  constructor(
+    target: FrameSourceInput,
+    settings: ExtensionSettings,
+    callbacks: SpatialOverlayCallbacks,
+    options?: SpatialOverlayOptions,
+  ) {
+    this.settings = { ...settings };
+    this.callbacks = callbacks;
+    this.frameSource = new FrameSource(target);
+
+    this.host = document.createElement('div');
+    this.host.setAttribute('data-auto-spatializer-overlay', '1');
+    Object.assign(this.host.style, {
+      position: 'fixed',
+      inset: '0',
+      width: '100vw',
+      height: '100vh',
+      margin: '0',
+      padding: '0',
+      border: '0',
+      background: 'transparent',
+      zIndex: '2147483646',
+    });
+    this.host.style.height = '100dvh';
+
+    this.shadow = this.host.attachShadow({ mode: 'closed' });
+    if (options?.autoEnterXr) {
+      this.pendingDirectXr = true;
+      this.setHostHiddenForDirectXr(true);
+    }
+    this.shadow.innerHTML = `
+      <style>
+        * { box-sizing: border-box; }
+        .as-root {
+          position: fixed;
+          inset: 0;
+          height: 100vh;
+          height: 100dvh;
+          display: flex;
+          flex-direction: column;
+          background: radial-gradient(circle at 50% 35%, #0f172a, #020617 80%);
+          color: #f8fafc;
+          font: 13px/1.4 system-ui, -apple-system, sans-serif;
+          user-select: none;
+        }
+        .as-topbar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: max(10px, env(safe-area-inset-top)) 16px 10px;
+          background: linear-gradient(180deg, rgba(8, 13, 28, 0.90), rgba(2, 6, 23, 0.80));
+          border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+          backdrop-filter: blur(14px);
+          z-index: 2;
+        }
+        .as-left, .as-right {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .as-brand {
+          font-weight: 700;
+          letter-spacing: 0.02em;
+          color: #f1f5f9;
+        }
+        .as-pill {
+          padding: 4px 11px;
+          border-radius: 999px;
+          background: rgba(30, 41, 59, 0.88);
+          border: 1px solid rgba(56, 189, 248, 0.28);
+          color: #e2e8f0;
+          font-size: 12px;
+        }
+        .as-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 5px;
+          padding: 7px 13px;
+          border-radius: 9px;
+          border: 1px solid rgba(148, 163, 184, 0.34);
+          background: linear-gradient(180deg, rgba(51, 65, 85, 0.88), rgba(30, 41, 59, 0.94));
+          color: #f8fafc;
+          font-weight: 600;
+          font-size: 12px;
+          white-space: nowrap;
+          flex-shrink: 0;
+          cursor: pointer;
+          transition: border-color 120ms ease, background 120ms ease, transform 80ms ease;
+        }
+        .as-btn:hover {
+          border-color: rgba(191, 219, 254, 0.72);
+          background: linear-gradient(180deg, rgba(71, 85, 105, 0.95), rgba(30, 41, 59, 0.98));
+        }
+        .as-btn:active { transform: translateY(1px); }
+        .as-btn-primary {
+          background: linear-gradient(180deg, #3b82f6, #1d4ed8);
+          border-color: #93c5fd;
+        }
+        .as-btn-primary:hover {
+          background: linear-gradient(180deg, #60a5fa, #2563eb);
+        }
+        .as-btn-exit {
+          background: linear-gradient(180deg, #ef4444, #b91c1c);
+          border-color: #fecaca;
+          padding: 8px 16px;
+          font-size: 13px;
+        }
+        .as-btn-exit:hover {
+          background: linear-gradient(180deg, #dc2626, #991b1b);
+        }
+        .as-stage {
+          position: relative;
+          flex: 1;
+          min-height: 0;
+        }
+        canvas {
+          width: 100%;
+          height: 100%;
+          display: block;
+          cursor: grab;
+          touch-action: none;
+        }
+        canvas:active { cursor: grabbing; }
+        .as-controls {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          flex-wrap: wrap;
+          gap: 12px;
+          padding: 10px 16px max(10px, env(safe-area-inset-bottom));
+          background: rgba(6, 10, 24, 0.88);
+          border-top: 1px solid rgba(148, 163, 184, 0.2);
+          backdrop-filter: blur(14px);
+        }
+        .as-video-bar {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          flex-wrap: wrap;
+          gap: 8px;
+          padding: 7px 16px;
+          background: rgba(15, 23, 42, 0.86);
+          border-top: 1px solid rgba(148, 163, 184, 0.16);
+          backdrop-filter: blur(14px);
+        }
+        .as-video-bar .as-btn {
+          padding: 5px 10px;
+          font-size: 11px;
+        }
+        .as-time {
+          font: 600 11px/1 ui-monospace, SFMono-Regular, monospace;
+          color: #cbd5e1;
+          min-width: 38px;
+          text-align: center;
+        }
+        .as-seek {
+          flex: 1;
+          min-width: 140px;
+          max-width: 380px;
+          accent-color: #38bdf8;
+        }
+        .as-val {
+          font: 600 11px/1 ui-monospace, SFMono-Regular, monospace;
+          color: #7dd3fc;
+          min-width: 32px;
+        }
+        label {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          color: #cbd5e1;
+          font-size: 12px;
+        }
+        input[type="range"]:not(.as-seek) { width: 92px; accent-color: #38bdf8; }
+        select {
+          background: #0f172a;
+          color: #f8fafc;
+          border: 1px solid rgba(148, 163, 184, 0.35);
+          border-radius: 7px;
+          padding: 4px 8px;
+          font-size: 12px;
+        }
+        @media (max-width: 600px) {
+          .as-topbar { padding: max(6px, env(safe-area-inset-top)) 10px 6px; gap: 6px; }
+          .as-brand { display: none; }
+          .as-pill { font-size: 11px; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+          .as-btn { padding: 5px 9px; font-size: 11px; }
+          .as-btn-exit { padding: 6px 11px; font-size: 11px; }
+          .as-video-bar { padding: 5px 10px; gap: 5px; }
+          .as-seek { min-width: 90px; }
+          .as-controls { padding: 6px 10px max(8px, env(safe-area-inset-bottom)); gap: 6px; }
+          .as-val { display: none; }
+          input[type="range"]:not(.as-seek) { width: 68px; }
+        }
+        @media (pointer: coarse) {
+          .as-btn { min-height: 36px; }
+        }
+      </style>
+      <div class="as-root">
+        <div class="as-topbar">
+          <div class="as-left">
+            <span class="as-brand">Auto Spatializer 3D</span>
+            <span class="as-pill" data-role="status">Initializing local Depth Anything...</span>
+          </div>
+          <div class="as-right">
+            <button type="button" class="as-btn as-btn-primary" data-role="enter-xr">Enter WebXR</button>
+            <button type="button" class="as-btn" data-role="tab-capture" style="display:none">Open in XR Tab</button>
+            <button type="button" class="as-btn as-btn-exit" data-role="exit">Exit Spatialize</button>
+          </div>
+        </div>
+        <div class="as-stage">
+          <canvas data-role="canvas"></canvas>
+        </div>
+        <div class="as-video-bar" data-role="video-bar" style="display:none">
+          <button type="button" class="as-btn" data-role="video-prev" title="Previous video or restart">|&lt; Prev</button>
+          <button type="button" class="as-btn" data-role="video-back" title="Back 10 seconds">-10s</button>
+          <button type="button" class="as-btn as-btn-primary" data-role="play-pause">Pause</button>
+          <button type="button" class="as-btn" data-role="video-fwd" title="Forward 10 seconds">+10s</button>
+          <button type="button" class="as-btn" data-role="video-next" title="Next video or skip ahead">Next &gt;|</button>
+          <span class="as-time" data-role="video-current">0:00</span>
+          <input type="range" class="as-seek" min="0" max="1000" value="0" data-role="video-seek" aria-label="Seek video" />
+          <span class="as-time" data-role="video-duration">0:00</span>
+        </div>
+        <div class="as-controls">
+          <label>View
+            <select data-role="preview-mode">
+              <option value="parallax">3D Parallax</option>
+              <option value="sbs">Side-by-Side</option>
+              <option value="anaglyph">Anaglyph</option>
+            </select>
+          </label>
+          <label>3D Style
+            <select data-role="depth-preset">
+              <option value="subtle">Subtle</option>
+              <option value="cinema">Cinema 3D</option>
+              <option value="portrait">People / Portrait</option>
+              <option value="popout">Pop-Out</option>
+              <option value="extreme">Extreme 3D</option>
+            </select>
+          </label>
+          <label>SR
+            <select data-role="sr-mode">
+              <option value="off">Off</option>
+              <option value="gpu">GPU FSR</option>
+              <option value="ai">AI Neural SR</option>
+            </select>
+          </label>
+          <label>Depth <input type="range" min="0.05" max="0.55" step="0.01" data-role="depth" /><span class="as-val" data-role="depth-val">0.36</span></label>
+          <label>Curve <input type="range" min="0.00" max="0.45" step="0.01" data-role="curve" /></label>
+          <label>Focus <input type="range" min="0.22" max="0.85" step="0.01" data-role="conv" /><span class="as-val" data-role="conv-val">0.50</span></label>
+          <label>Dist <input type="range" min="1.1" max="4.5" step="0.1" data-role="distance" /></label>
+          <label><input type="checkbox" data-role="comfort" /> VR Comfort</label>
+        </div>
+      </div>
+    `;
+
+    this.canvas = this.shadow.querySelector('[data-role="canvas"]')!;
+    this.statusPill = this.shadow.querySelector('[data-role="status"]')!;
+    this.xrBtn = this.shadow.querySelector('[data-role="enter-xr"]')!;
+    this.tabCaptureBtn = this.shadow.querySelector('[data-role="tab-capture"]')!;
+    this.videoBar = this.shadow.querySelector('[data-role="video-bar"]')!;
+    this.videoPrevBtn = this.shadow.querySelector('[data-role="video-prev"]')!;
+    this.videoBackBtn = this.shadow.querySelector('[data-role="video-back"]')!;
+    this.playPauseBtn = this.shadow.querySelector('[data-role="play-pause"]')!;
+    this.videoFwdBtn = this.shadow.querySelector('[data-role="video-fwd"]')!;
+    this.videoNextBtn = this.shadow.querySelector('[data-role="video-next"]')!;
+    this.videoCurrentEl = this.shadow.querySelector('[data-role="video-current"]')!;
+    this.videoDurationEl = this.shadow.querySelector('[data-role="video-duration"]')!;
+    this.videoSeekInput = this.shadow.querySelector('[data-role="video-seek"]')!;
+    const exitBtn = this.shadow.querySelector('[data-role="exit"]') as HTMLButtonElement;
+
+    this.depthPresetSelect = this.shadow.querySelector('[data-role="depth-preset"]')!;
+    this.srModeSelect = this.shadow.querySelector('[data-role="sr-mode"]')!;
+    this.depthInput = this.shadow.querySelector('[data-role="depth"]')!;
+    this.depthValEl = this.shadow.querySelector('[data-role="depth-val"]')!;
+    this.curveInput = this.shadow.querySelector('[data-role="curve"]')!;
+    this.convInput = this.shadow.querySelector('[data-role="conv"]')!;
+    this.convValEl = this.shadow.querySelector('[data-role="conv-val"]')!;
+    this.distanceInput = this.shadow.querySelector('[data-role="distance"]')!;
+    this.comfortInput = this.shadow.querySelector('[data-role="comfort"]')!;
+    this.previewSelect = this.shadow.querySelector('[data-role="preview-mode"]')!;
+
+    this.syncInputsFromSettings();
+
+    const initialVideoEl =
+      this.frameSource.element instanceof HTMLVideoElement ? this.frameSource.element : null;
+    this.videoController = new VideoPlaybackController(initialVideoEl, {
+      onSwitchVideo: (nextVideo) => this.switchToVideoElement(nextVideo),
+      onBeforePageNavigation: () => this.prepareCrossPageNavigation(),
+      onAfterNavTrigger: (direction) => this.watchForReplacementVideo(direction),
+    });
+
+    this.renderer = new SpatialRenderer({
+      canvas: this.canvas,
+      previewMode: this.settings.previewMode,
+      depthScale: this.settings.depthScale,
+      curvature: this.settings.curvature,
+      convergence: this.settings.convergence,
+      comfortMode: this.settings.comfortMode,
+      depthPreset: this.settings.depthPreset,
+      superResolution: this.settings.superResolution,
+      vrEnvironment: this.settings.vrEnvironment,
+      screenDistance: this.settings.screenDistance,
+      onBeforeFrame: () => this.pushTextureToRenderer(),
+      onVideoAction: (action) => this.handleXrVideoAction(action),
+      onDepthChange: (patch) => this.handleXrDepthChange(patch),
+      onSrModeChange: (mode) => this.handleXrSrModeChange(mode),
+      onVrEnvironmentChange: (mode) => this.handleXrVrEnvironmentChange(mode),
+      onXrPoseUpdate: (pose) => this.spatialAudio.updatePose(pose),
+      onXrVisibilityChange: (state) => {
+        const activeVid = this.videoController.getVideo();
+        if (state === 'visible-blurred' || state === 'hidden') {
+          if (activeVid && !activeVid.paused && !activeVid.ended) {
+            this.wasVideoPlayingBeforeXr = true;
+          }
+        } else if (state === 'visible') {
+          this.armVideoPlaybackGuard(1800);
+        }
+      },
+      onXrStateChange: (inXr, msg) => {
+        if (inXr) {
+          this.oneClickResumeXr = false;
+          this.xrBtn.textContent = 'Exit WebXR';
+          this.setHostHiddenForDirectXr(true);
+          this.armVideoPlaybackGuard(1800);
+          // Start heavy WebGPU neural depth only AFTER OpenXR session setup succeeds so
+          // cold first-click Adreno/Turnip Vulkan swapchain init never contends with 100MB ONNX.
+          this.scheduleDeferredDepthPipeline(320);
+        } else {
+          if (this.directXrSession && !this.disposed) {
+            // If OpenXR/SteamVR aborted a cold first session BEFORE presenting even 1 VR
+            // frame, automatically retry once instead of silently bouncing back to off!
+            if (this.renderer.xrFramesRendered === 0 && !this.directXrRetried) {
+              this.directXrRetried = true;
+              const retryMode = this.directXrModeUsed;
+              window.setTimeout(() => {
+                if (this.disposed || this.renderer.isInXr) {
+                  return;
+                }
+                void this.renderer.enterXr(retryMode ?? undefined).catch((retryErr) => {
+                  if (this.disposed) {
+                    return;
+                  }
+                  console.warn(
+                    '[AutoSpatializer] Cold-start XR auto-retry needed click:',
+                    retryErr,
+                  );
+                  this.directXrSession = false;
+                  this.oneClickResumeXr = true;
+                  this.setHostHiddenForDirectXr(false);
+                  this.statusPill.textContent = 'VR runtime ready — click anywhere or Enter WebXR';
+                  this.scheduleDeferredDepthPipeline(0);
+                  void this.checkXrCapability();
+                });
+              }, 150);
+              return;
+            }
+            this.directXrSession = false;
+            this.userRequestedExit = true;
+            this.dispose();
+            return;
+          }
+          this.setHostHiddenForDirectXr(false);
+          this.scheduleDeferredDepthPipeline(0);
+          void this.checkXrCapability();
+        }
+        if (msg) {
+          this.statusPill.textContent = msg;
+        }
+      },
+      onExitRequested: () => {
+        this.userRequestedExit = true;
+        this.dispose();
+      },
+    });
+
+    this.unsubscribeVideoController = this.videoController.subscribe((state) => {
+      this.syncVideoPlaybackUi(state);
+    });
+
+    exitBtn.addEventListener('click', () => {
+      this.userRequestedExit = true;
+      this.dispose();
+    });
+    this.xrBtn.addEventListener('click', () => void this.toggleXr());
+    this.tabCaptureBtn.addEventListener('click', () => void this.openTabCaptureFallback());
+
+    this.playPauseBtn.addEventListener('click', () => this.toggleUserPlayPause());
+    this.videoPrevBtn.addEventListener('click', () => this.videoController.previousTrack());
+    this.videoBackBtn.addEventListener('click', () => this.videoController.seekBySeconds(-10));
+    this.videoFwdBtn.addEventListener('click', () => this.videoController.seekBySeconds(10));
+    this.videoNextBtn.addEventListener('click', () => this.videoController.nextTrack());
+    this.videoSeekInput.addEventListener('pointerdown', () => {
+      this.isScrubbingSeek = true;
+    });
+    this.videoSeekInput.addEventListener('pointerup', () => {
+      this.isScrubbingSeek = false;
+    });
+    this.videoSeekInput.addEventListener('pointercancel', () => {
+      this.isScrubbingSeek = false;
+    });
+    this.videoSeekInput.addEventListener('input', () => {
+      const frac = Number(this.videoSeekInput.value) / 1000;
+      this.videoController.seekToFraction(frac);
+    });
+    this.videoSeekInput.addEventListener('change', () => {
+      this.isScrubbingSeek = false;
+    });
+
+    this.depthPresetSelect.addEventListener('change', () => {
+      const preset = this.depthPresetSelect.value as DepthPreset;
+      const cfg = getDepthPresetConfig(preset);
+      this.settings = {
+        ...this.settings,
+        depthPreset: cfg.id,
+        depthScale: cfg.depthScale,
+        curvature: cfg.curvature,
+        convergence: cfg.convergence,
+        comfortMode: cfg.comfortMode,
+      };
+      this.syncInputsFromSettings();
+      this.renderer.setParams({
+        depthPreset: cfg.id,
+        depthScale: cfg.depthScale,
+        curvature: cfg.curvature,
+        convergence: cfg.convergence,
+        comfortMode: cfg.comfortMode,
+      });
+      void saveSettings({
+        depthPreset: cfg.id,
+        depthScale: cfg.depthScale,
+        curvature: cfg.curvature,
+        convergence: cfg.convergence,
+        comfortMode: cfg.comfortMode,
+      });
+    });
+
+    this.srModeSelect.addEventListener('change', () => {
+      const mode = this.srModeSelect.value as SuperResolutionMode;
+      this.settings = { ...this.settings, superResolution: mode };
+      this.renderer.setParams({ superResolution: mode });
+      void saveSettings({ superResolution: mode });
+      if (mode !== 'ai') {
+        this.clearAiSuperResTexture();
+      } else {
+        void this.maybeRunAiSuperResolution();
+      }
+    });
+
+    const onControlChange = () => {
+      const previewMode = this.previewSelect.value as PreviewMode;
+      const depthPreset = this.depthPresetSelect.value as DepthPreset;
+      const superResolution = this.srModeSelect.value as SuperResolutionMode;
+      const depthScale = Number(this.depthInput.value);
+      const curvature = Number(this.curveInput.value);
+      const convergence = Number(this.convInput.value);
+      const screenDistance = Number(this.distanceInput.value);
+      const comfortMode = this.comfortInput.checked;
+      this.settings = {
+        ...this.settings,
+        previewMode,
+        depthPreset,
+        superResolution,
+        depthScale,
+        curvature,
+        convergence,
+        screenDistance,
+        comfortMode,
+      };
+      this.depthValEl.textContent = depthScale.toFixed(2);
+      this.convValEl.textContent = convergence.toFixed(2);
+      this.renderer.setParams({
+        previewMode,
+        depthPreset,
+        superResolution,
+        depthScale,
+        curvature,
+        convergence,
+        screenDistance,
+        comfortMode,
+      });
+      void saveSettings({
+        previewMode,
+        depthPreset,
+        superResolution,
+        depthScale,
+        curvature,
+        convergence,
+        screenDistance,
+        comfortMode,
+      });
+    };
+    this.depthInput.addEventListener('input', onControlChange);
+    this.curveInput.addEventListener('input', onControlChange);
+    this.convInput.addEventListener('input', onControlChange);
+    this.distanceInput.addEventListener('input', onControlChange);
+    this.comfortInput.addEventListener('change', onControlChange);
+    this.previewSelect.addEventListener('change', onControlChange);
+
+    window.addEventListener('keydown', this.onKeyDown, { capture: true });
+    document.documentElement.appendChild(this.host);
+    const activeMediaEl = this.frameSource.element;
+    this.audioFocus.acquire(activeMediaEl);
+    if (activeMediaEl instanceof HTMLVideoElement) {
+      this.wasVideoPlayingBeforeXr = !activeMediaEl.paused && !activeMediaEl.ended;
+      if (
+        options?.autoEnterXr &&
+        activeMediaEl.paused &&
+        !activeMediaEl.ended &&
+        activeMediaEl.currentTime === 0
+      ) {
+        this.wasVideoPlayingBeforeXr = true;
+        void activeMediaEl.play()?.catch?.(() => {});
+      }
+      this.spatialAudio.attach(activeMediaEl);
+    }
+    if (this.frameSource.isVideo) {
+      this.startContinuousVideoWatch();
+    }
+    void chrome.runtime
+      .sendMessage({
+        type: 'SPATIAL_AUDIO_FOCUS',
+        sessionId: this.sessionId,
+        active: true,
+      })
+      .catch(() => {});
+    if (document.querySelector('dialog:modal')) {
+      try {
+        this.host.setAttribute('popover', 'manual');
+        (this.host as HTMLElement & { showPopover?: () => void }).showPopover?.();
+      } catch {
+        // Fallback gracefully when Popover API is unavailable or blocked.
+      }
+    }
+
+    if (options?.initialHint) {
+      this.statusPill.textContent = options.initialHint;
+    }
+
+    // One-click-anywhere WebXR resume after a cold OpenXR startup reset requiring fresh gesture.
+    this.canvas.addEventListener('click', () => {
+      if (!this.oneClickResumeXr || this.disposed || this.renderer.isInXr) {
+        return;
+      }
+      this.oneClickResumeXr = false;
+      void this.tryDirectXrEntry(this.directXrModeUsed, null);
+    });
+
+    if (options?.autoEnterXr) {
+      void this.tryDirectXrEntry(
+        options.preferredXrMode ?? null,
+        options.preRequestedXrSession ?? null,
+      );
+      // Safety net in case enterXr takes unusually long: kick off depth after 1.5s anyway.
+      this.scheduleDeferredDepthPipeline(1500);
+    } else {
+      if (options?.preRequestedXrSession) {
+        void options.preRequestedXrSession.promise.then((r) => r.session?.end().catch(() => {}));
+      }
+      void this.checkXrCapability();
+      this.scheduleDeferredDepthPipeline(0);
+    }
+  }
+
+  private scheduleDeferredDepthPipeline(delayMs: number): void {
+    if (this.disposed || this.deferredDepthStarted) {
+      return;
+    }
+    if (this.deferredDepthTimer !== null) {
+      clearTimeout(this.deferredDepthTimer);
+      this.deferredDepthTimer = null;
+    }
+    if (delayMs <= 0) {
+      this.deferredDepthStarted = true;
+      void this.startDepthPipeline();
+      return;
+    }
+    this.deferredDepthTimer = window.setTimeout(() => {
+      this.deferredDepthTimer = null;
+      if (!this.disposed && !this.deferredDepthStarted) {
+        this.deferredDepthStarted = true;
+        void this.startDepthPipeline();
+      }
+    }, delayMs);
+  }
+
+  public get id(): string {
+    return this.sessionId;
+  }
+
+  private syncInputsFromSettings(): void {
+    this.depthPresetSelect.value = this.settings.depthPreset;
+    this.srModeSelect.value = this.settings.superResolution;
+    this.depthInput.value = String(this.settings.depthScale);
+    this.depthValEl.textContent = this.settings.depthScale.toFixed(2);
+    this.curveInput.value = String(this.settings.curvature);
+    this.convInput.value = String(this.settings.convergence);
+    this.convValEl.textContent = this.settings.convergence.toFixed(2);
+    this.distanceInput.value = String(this.settings.screenDistance);
+    this.comfortInput.checked = this.settings.comfortMode;
+    this.previewSelect.value = this.settings.previewMode;
+  }
+
+  private syncVideoPlaybackUi(state: VideoPlaybackState): void {
+    this.videoBar.style.display = state.hasVideo ? 'flex' : 'none';
+    this.playPauseBtn.textContent = state.paused ? 'Play' : 'Pause';
+    this.videoPrevBtn.title = state.hasPrevButton ? 'Previous track' : 'Restart or back 15s';
+    this.videoNextBtn.title = state.hasNextButton ? 'Next track' : 'Forward 15s';
+    this.videoCurrentEl.textContent = formatMediaTime(state.currentTime);
+    this.videoDurationEl.textContent =
+      state.duration > 0 ? formatMediaTime(state.duration) : '--:--';
+    this.videoSeekInput.disabled = !state.canSeek;
+    if (!this.isScrubbingSeek) {
+      const ratio =
+        state.canSeek && state.duration > 0
+          ? Math.max(0, Math.min(1, state.currentTime / state.duration))
+          : 0;
+      this.videoSeekInput.value = String(Math.round(ratio * 1000));
+    }
+    this.renderer.updateVideoHudState({
+      hasVideo: state.hasVideo,
+      paused: state.paused,
+      currentTime: state.currentTime,
+      duration: state.duration,
+      canSeek: state.canSeek,
+    });
+    if (this.frameSource.isVideo) {
+      if (!state.paused) {
+        this.clearAiSuperResTexture();
+      } else if (this.settings.superResolution === 'ai') {
+        void this.maybeRunAiSuperResolution();
+      }
+    }
+  }
+
+  private toggleUserPlayPause(): void {
+    const v = this.videoController.getVideo();
+    if (!v) {
+      return;
+    }
+    const willPause = !v.paused && !v.ended;
+    this.userPausedVideo = willPause;
+    this.wasVideoPlayingBeforeXr = !willPause;
+    this.videoController.togglePlayPause();
+  }
+
+  private armVideoPlaybackGuard(durationMs: number): void {
+    if (this.disposed) {
+      return;
+    }
+    this.xrAutoResumeGuardUntilMs = performance.now() + durationMs;
+    const tryResume = () => {
+      if (this.disposed || this.userPausedVideo || !this.wasVideoPlayingBeforeXr) {
+        return;
+      }
+      const v = this.videoController.getVideo();
+      if (v?.paused && !v.ended) {
+        void v.play()?.catch?.(() => {});
+      }
+    };
+    tryResume();
+    if (this.xrResumeRecheckTimer !== null) {
+      clearTimeout(this.xrResumeRecheckTimer);
+    }
+    this.xrResumeRecheckTimer = window.setTimeout(() => {
+      this.xrResumeRecheckTimer = null;
+      tryResume();
+    }, 350);
+  }
+
+  private handleXrVideoAction(action: XrVideoAction): void {
+    switch (action.type) {
+      case 'play-pause':
+        this.toggleUserPlayPause();
+        break;
+      case 'prev':
+        this.videoController.previousTrack();
+        break;
+      case 'next':
+        this.videoController.nextTrack();
+        break;
+      case 'seek-delta':
+        this.videoController.seekBySeconds(action.deltaSeconds);
+        break;
+      case 'seek-fraction':
+        this.videoController.seekToFraction(action.fraction);
+        break;
+    }
+  }
+
+  private handleXrDepthChange(patch: XrDepthChangePatch): void {
+    this.settings = {
+      ...this.settings,
+      ...patch,
+    };
+    this.syncInputsFromSettings();
+    void saveSettings(patch);
+  }
+
+  private handleXrSrModeChange(mode: SuperResolutionMode): void {
+    this.settings = {
+      ...this.settings,
+      superResolution: mode,
+    };
+    this.syncInputsFromSettings();
+    void saveSettings({ superResolution: mode });
+    if (mode !== 'ai') {
+      this.clearAiSuperResTexture();
+    } else {
+      void this.maybeRunAiSuperResolution();
+    }
+  }
+
+  private handleXrVrEnvironmentChange(mode: VrEnvironmentMode): void {
+    this.settings = {
+      ...this.settings,
+      vrEnvironment: mode,
+    };
+    void saveSettings({ vrEnvironment: mode });
+  }
+
+  private clearAiSuperResTexture(): void {
+    if (this.srColorImage) {
+      this.srColorImage = null;
+      this.srUploadedKey = '';
+      this.srLastSourceKey = '';
+      this.frameSource.invalidateColorTexture();
+    }
+  }
+
+  private async maybeRunAiSuperResolution(): Promise<void> {
+    if (this.disposed || this.srInFlight || this.settings.superResolution !== 'ai') {
+      return;
+    }
+    if (this.frameSource.isVideo && !this.videoController.getState().paused) {
+      return;
+    }
+    const frameKey = this.frameSource.isVideo
+      ? `v:${this.videoController.getState().currentTime.toFixed(2)}`
+      : `s:${this.frameSource.kind}`;
+    if (this.srLastSourceKey === frameKey && this.srColorImage) {
+      return;
+    }
+    this.srInFlight = true;
+    try {
+      const srScale = this.settings.srModel === 'swin2sr-realworld-4x' ? 4 : 2;
+      const srCaptureMaxDim = srScale === 4 ? 448 : 768;
+      // Never downscale already high-resolution native video/images (e.g. 1080p/4K) to a
+      // small SR input and overwrite crisp native pixels with a blurry hallucinated upscale.
+      const nativeTex = this.frameSource.getColorTextureSource();
+      const nativeLongest = nativeTex ? Math.max(nativeTex.width, nativeTex.height) : 0;
+      if (nativeLongest >= srCaptureMaxDim * srScale) {
+        return;
+      }
+      const captured = (await this.frameSource.captureForDepth(srCaptureMaxDim)).frame;
+      if (!captured || this.disposed || this.settings.superResolution !== 'ai') {
+        return;
+      }
+      const res = (await chrome.runtime.sendMessage({
+        type: 'SUPER_RESOLVE_FRAME',
+        payload: {
+          requestId: crypto.randomUUID(),
+          imageDataUrl: captured.dataUrl,
+          maxDim: srCaptureMaxDim,
+        },
+      })) as SuperResolveResult | undefined;
+      if (
+        !res ||
+        res.error ||
+        !res.dataUrl ||
+        this.disposed ||
+        this.settings.superResolution !== 'ai'
+      ) {
+        return;
+      }
+      if (nativeTex && res.width * res.height <= nativeTex.width * nativeTex.height) {
+        return;
+      }
+      if (this.frameSource.isVideo && !this.videoController.getState().paused) {
+        return;
+      }
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Failed to decode SR output image'));
+        el.src = res.dataUrl;
+      });
+      if (this.disposed || this.settings.superResolution !== 'ai') {
+        return;
+      }
+      this.srLastSourceKey = frameKey;
+      this.srUploadedKey = '';
+      this.srColorImage = img;
+      const backendLabel = res.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+      const label = res.modelLabel ?? `AI ${res.scale ?? 2}x SR`;
+      this.statusPill.textContent = `${label} (${res.width}x${res.height} · ${backendLabel} · ${res.inferenceMs}ms)`;
+    } catch {
+      // Keep original resolution texture gracefully if SR model download/run fails.
+    } finally {
+      this.srInFlight = false;
+    }
+  }
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.userRequestedExit = true;
+      this.dispose();
+      return;
+    }
+    if (!this.videoController.hasVideo) {
+      return;
+    }
+    if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.toggleUserPlayPause();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.videoController.seekBySeconds(-5);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.videoController.seekBySeconds(5);
+    } else if (e.key.toLowerCase() === 'j') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.videoController.seekBySeconds(-10);
+    } else if (e.key.toLowerCase() === 'l') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.videoController.seekBySeconds(10);
+    } else if (e.shiftKey && e.key.toUpperCase() === 'P') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.videoController.previousTrack();
+    } else if (e.shiftKey && e.key.toUpperCase() === 'N') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.videoController.nextTrack();
+    }
+  };
+
+  private setHostHiddenForDirectXr(hidden: boolean): void {
+    this.host.style.opacity = hidden ? '0' : '1';
+    this.host.style.visibility = hidden ? 'hidden' : 'visible';
+    this.host.style.pointerEvents = hidden ? 'none' : 'auto';
+  }
+
+  private async tryDirectXrEntry(
+    preferredMode: XrSessionMode | null,
+    preRequested?: PreRequestedXrSession | null,
+  ): Promise<void> {
+    try {
+      if (this.disposed) {
+        if (preRequested) {
+          void preRequested.promise.then((r) => r.session?.end().catch(() => {}));
+        }
+        return;
+      }
+      const targetMode: XrSessionMode = preferredMode ?? preRequested?.mode ?? 'immersive-vr';
+      this.directXrModeUsed = targetMode;
+      // Invoke enterXr synchronously with zero prior awaits so navigator.xr.requestSession
+      // always runs inside the originating user click activation!
+      await this.renderer.enterXr(preferredMode ?? undefined, preRequested);
+      if (!this.disposed) {
+        this.directXrSession = true;
+        this.pendingDirectXr = false;
+      }
+    } catch (err) {
+      if (this.disposed) {
+        return;
+      }
+      this.pendingDirectXr = false;
+      const name = err instanceof Error ? err.name : '';
+      const message = err instanceof Error ? err.message : String(err);
+      const isPermissionsPolicyBlock =
+        name === 'SecurityError' &&
+        /permissions?\s*policy|feature\s*policy|xr-spatial-tracking|disallowed/i.test(message);
+      if (isPermissionsPolicyBlock) {
+        await this.openTabCaptureFallback();
+        return;
+      }
+      this.setHostHiddenForDirectXr(false);
+      this.scheduleDeferredDepthPipeline(0);
+      if (name !== 'NotSupportedError') {
+        console.warn('[AutoSpatializer] Direct WebXR entry fell back to 3D overlay:', err);
+        this.oneClickResumeXr = true;
+        this.statusPill.textContent = `Click anywhere or Enter WebXR (${message || name || 'retry'})`;
+        this.tabCaptureBtn.style.display = 'inline-flex';
+      }
+      await this.checkXrCapability();
+    }
+  }
+
+  private async checkXrCapability(): Promise<void> {
+    if (!('xr' in navigator) || !navigator.xr) {
+      this.xrBtn.style.display = 'none';
+      this.tabCaptureBtn.style.display = 'inline-flex';
+      return;
+    }
+    try {
+      const mode = await SpatialRenderer.detectBestXrMode();
+      if (mode === 'immersive-vr') {
+        this.xrBtn.style.display = 'inline-flex';
+        this.xrBtn.textContent = 'Enter WebXR';
+      } else if (mode === 'immersive-ar') {
+        this.xrBtn.style.display = 'inline-flex';
+        this.xrBtn.textContent = 'Enter WebXR (AR)';
+      } else {
+        this.xrBtn.textContent = 'Enter WebXR';
+        this.tabCaptureBtn.style.display = 'inline-flex';
+      }
+    } catch {
+      // Permissions-Policy blocked navigator.xr on this site: surface fallback cleanly.
+      this.xrBtn.textContent = 'XR Blocked -> Open XR Tab';
+      this.tabCaptureBtn.style.display = 'inline-flex';
+    }
+  }
+
+  private async toggleXr(): Promise<void> {
+    if (this.renderer.isInXr) {
+      await this.renderer.exitXr();
+      return;
+    }
+    try {
+      // Call enterXr synchronously inside click gesture (zero prior await).
+      await this.renderer.enterXr(this.directXrModeUsed ?? undefined);
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      const message = err instanceof Error ? err.message : String(err);
+      const isPermissionsPolicyBlock =
+        name === 'SecurityError' &&
+        /permissions?\s*policy|feature\s*policy|xr-spatial-tracking|disallowed/i.test(message);
+      if (isPermissionsPolicyBlock) {
+        await this.openTabCaptureFallback();
+        return;
+      }
+      this.statusPill.textContent = `WebXR unavailable (${message || 'use XR Tab'})`;
+      this.tabCaptureBtn.style.display = 'inline-flex';
+    }
+  }
+
+  private async openTabCaptureFallback(): Promise<void> {
+    const cropRect = this.frameSource.element
+      ? computeTopViewportNormalizedRect(this.frameSource.element)
+      : null;
+
+    // Temporarily hide overlay before initiating capture so the underlying page media shows cleanly.
+    this.callbacks.onCaptureHide?.(true);
+    this.host.style.display = 'none';
+    const response = (await chrome.runtime.sendMessage({
+      type: 'OPEN_TAB_CAPTURE_VIEWER',
+      cropRect,
+      mediaType: this.frameSource.isLive ? 'video' : 'image',
+      title: this.frameSource.getTitle(),
+    })) as { ok?: boolean; error?: string };
+
+    if (response?.ok) {
+      this.dispose();
+    } else {
+      this.host.style.display = 'block';
+      this.setHostHiddenForDirectXr(false);
+      this.callbacks.onCaptureHide?.(false);
+      this.statusPill.textContent = `XR Tab capture error: ${response?.error ?? 'unknown'}`;
+    }
+  }
+
+  private async prepareCrossPageNavigation(): Promise<void> {
+    if (this.pendingResumeClearTimer !== null) {
+      clearTimeout(this.pendingResumeClearTimer);
+      this.pendingResumeClearTimer = null;
+    }
+    const wasInXr = this.renderer.isInXr;
+    this.pendingResumeClearTimer = window.setTimeout(() => {
+      this.pendingResumeClearTimer = null;
+      void chrome.runtime.sendMessage({ type: 'CLEAR_PENDING_VIDEO_RESUME' }).catch(() => {});
+    }, 2500);
+    await chrome.runtime.sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr }).catch(() => {});
+  }
+
+  private watchForReplacementVideo(direction: 'prev' | 'next'): void {
+    if (this.videoReplacementWatcher !== null) {
+      clearInterval(this.videoReplacementWatcher);
+      this.videoReplacementWatcher = null;
+    }
+    const prevVideo = this.videoController.getVideo();
+    const prevSrc = prevVideo ? prevVideo.currentSrc || prevVideo.src || '' : '';
+    let ticks = 0;
+
+    this.videoReplacementWatcher = window.setInterval(() => {
+      if (this.disposed) {
+        if (this.videoReplacementWatcher !== null) {
+          clearInterval(this.videoReplacementWatcher);
+          this.videoReplacementWatcher = null;
+        }
+        return;
+      }
+      ticks++;
+      const candidates = findEligiblePageVideos();
+      if (prevVideo && !prevVideo.isConnected) {
+        const replacement = candidates[0] ?? null;
+        if (replacement) {
+          this.switchToVideoElement(replacement);
+          return;
+        }
+      } else {
+        const playingOther = candidates.find((c) => c !== prevVideo && !c.paused && !c.ended);
+        if (playingOther) {
+          this.switchToVideoElement(playingOther);
+          return;
+        }
+        if (prevVideo) {
+          const curSrc = prevVideo.currentSrc || prevVideo.src || '';
+          if (curSrc && curSrc !== prevSrc) {
+            if (this.videoReplacementWatcher !== null) {
+              clearInterval(this.videoReplacementWatcher);
+              this.videoReplacementWatcher = null;
+            }
+            this.lastDepthSentAt = 0;
+            this.inFlight = false;
+            this.syncVideoPlaybackUi(this.videoController.getState());
+            return;
+          }
+        }
+      }
+      if (ticks >= 12 && this.videoReplacementWatcher !== null) {
+        clearInterval(this.videoReplacementWatcher);
+        this.videoReplacementWatcher = null;
+      }
+    }, 250);
+    void direction;
+  }
+
+  private cancelVideoFrameLoop(): void {
+    if (this.videoFrameHandle !== null && this.frameSource.element instanceof HTMLVideoElement) {
+      const video = this.frameSource.element as HTMLVideoElement & {
+        cancelVideoFrameCallback?: (id: number) => void;
+      };
+      if (video.cancelVideoFrameCallback) {
+        video.cancelVideoFrameCallback(this.videoFrameHandle);
+      } else {
+        cancelAnimationFrame(this.videoFrameHandle);
+      }
+      this.videoFrameHandle = null;
+    }
+  }
+
+  private startVideoDepthLoop(video: HTMLVideoElement): void {
+    this.cancelVideoFrameLoop();
+    const vid = video as HTMLVideoElement & {
+      requestVideoFrameCallback?: (
+        cb: (now: number, meta?: { presentedFrames?: number }) => void,
+      ) => number;
+    };
+    const pump = (_ts?: number, meta?: { presentedFrames?: number }) => {
+      if (this.disposed || this.frameSource.element !== video) {
+        return;
+      }
+      if (meta) {
+        this.frameSource.notifyVideoFramePresented(meta.presentedFrames);
+      }
+      const now = performance.now();
+      // Leave ~40% GPU headroom between live depth dispatches so heavy WebGPU inference
+      // never starves the 90Hz WebXR render pass or triggers Motion Smoothing blur/flicker.
+      const minGapMs = Math.max(55, Math.min(140, Math.round(this.lastDepthInferenceMs * 0.65)));
+      if (!this.inFlight && now - this.lastDepthSentAt >= minGapMs) {
+        this.lastDepthSentAt = now;
+        const maxDim = VIDEO_RESOLUTION_MAX_DIM[this.settings.videoResolution];
+        void this.runSingleDepthStep(maxDim, true);
+      }
+      if (vid.requestVideoFrameCallback) {
+        this.videoFrameHandle = vid.requestVideoFrameCallback(pump);
+      } else {
+        this.videoFrameHandle = requestAnimationFrame(() => pump());
+      }
+    };
+    pump();
+  }
+
+  private onWatchedVideoMetaChange = (): void => {
+    if (this.disposed || !this.frameSource.isVideo) {
+      return;
+    }
+    const video = this.watchedVideoEl;
+    if (!video) {
+      return;
+    }
+    const curSrc = video.currentSrc || video.src || '';
+    if (curSrc && this.trackedVideoSrc && curSrc !== this.trackedVideoSrc) {
+      this.handleInPlaceVideoSrcChange(video, curSrc);
+    } else if (curSrc && !this.trackedVideoSrc) {
+      this.trackedVideoSrc = curSrc;
+    }
+  };
+
+  private onWatchedVideoEnded = (): void => {
+    if (this.disposed || this.userRequestedExit || !this.frameSource.isVideo) {
+      return;
+    }
+    // Arm cross-page resume in case the site's autoplay countdown redirects to the next video page.
+    void chrome.runtime
+      .sendMessage({
+        type: 'SET_PENDING_VIDEO_RESUME',
+        wasInXr: this.renderer.isInXr,
+      })
+      .catch(() => {});
+  };
+
+  private onWindowPageHide = (): void => {
+    if (this.disposed || this.userRequestedExit || !this.frameSource.isVideo) {
+      return;
+    }
+    void chrome.runtime
+      .sendMessage({
+        type: 'SET_PENDING_VIDEO_RESUME',
+        wasInXr: this.renderer.isInXr,
+      })
+      .catch(() => {});
+  };
+
+  private onWatchedVideoPlay = (): void => {
+    this.userPausedVideo = false;
+    this.wasVideoPlayingBeforeXr = true;
+  };
+
+  private onWatchedVideoPause = (): void => {
+    const video = this.watchedVideoEl;
+    if (
+      !video ||
+      this.disposed ||
+      this.userPausedVideo ||
+      video.ended ||
+      !this.wasVideoPlayingBeforeXr
+    ) {
+      return;
+    }
+    if (performance.now() <= this.xrAutoResumeGuardUntilMs) {
+      void video.play()?.catch?.(() => {});
+    }
+  };
+
+  private detachWatchedVideoListeners(): void {
+    if (!this.watchedVideoEl) {
+      return;
+    }
+    this.watchedVideoEl.removeEventListener('emptied', this.onWatchedVideoMetaChange);
+    this.watchedVideoEl.removeEventListener('loadedmetadata', this.onWatchedVideoMetaChange);
+    this.watchedVideoEl.removeEventListener('loadstart', this.onWatchedVideoMetaChange);
+    this.watchedVideoEl.removeEventListener('ended', this.onWatchedVideoEnded);
+    this.watchedVideoEl.removeEventListener('play', this.onWatchedVideoPlay);
+    this.watchedVideoEl.removeEventListener('pause', this.onWatchedVideoPause);
+    this.watchedVideoEl = null;
+  }
+
+  private bindWatchedVideoListeners(video: HTMLVideoElement): void {
+    this.detachWatchedVideoListeners();
+    this.watchedVideoEl = video;
+    this.trackedVideoSrc = video.currentSrc || video.src || '';
+    video.addEventListener('emptied', this.onWatchedVideoMetaChange);
+    video.addEventListener('loadedmetadata', this.onWatchedVideoMetaChange);
+    video.addEventListener('loadstart', this.onWatchedVideoMetaChange);
+    video.addEventListener('ended', this.onWatchedVideoEnded);
+    video.addEventListener('play', this.onWatchedVideoPlay);
+    video.addEventListener('pause', this.onWatchedVideoPause);
+  }
+
+  private handleInPlaceVideoSrcChange(video: HTMLVideoElement, nextSrc: string): void {
+    this.trackedVideoSrc = nextSrc;
+    this.clearAiSuperResTexture();
+    this.frameSource.rebindVideo(video);
+    this.spatialAudio.attach(video);
+    void chrome.runtime
+      .sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId })
+      .catch(() => {});
+    this.lastDepthSentAt = 0;
+    this.inFlight = false;
+    this.hasTuned = false;
+    this.syncVideoPlaybackUi(this.videoController.getState());
+  }
+
+  private startContinuousVideoWatch(): void {
+    const initial =
+      this.frameSource.element instanceof HTMLVideoElement ? this.frameSource.element : null;
+    if (initial) {
+      this.bindWatchedVideoListeners(initial);
+    }
+    window.addEventListener('pagehide', this.onWindowPageHide);
+    if (this.continuousVideoWatchTimer !== null) {
+      clearInterval(this.continuousVideoWatchTimer);
+    }
+    this.continuousVideoWatchTimer = window.setInterval(() => {
+      if (this.disposed || !this.frameSource.isVideo) {
+        return;
+      }
+      const cur =
+        this.frameSource.element instanceof HTMLVideoElement ? this.frameSource.element : null;
+      const candidates = findEligiblePageVideos();
+      if (cur && !cur.isConnected) {
+        const replacement = candidates[0] ?? null;
+        if (replacement) {
+          this.switchToVideoElement(replacement);
+        }
+        return;
+      }
+      if (cur) {
+        const curSrc = cur.currentSrc || cur.src || '';
+        if (curSrc && this.trackedVideoSrc && curSrc !== this.trackedVideoSrc) {
+          this.handleInPlaceVideoSrcChange(cur, curSrc);
+          return;
+        }
+        if (curSrc && !this.trackedVideoSrc) {
+          this.trackedVideoSrc = curSrc;
+        }
+        if (cur.ended || cur.paused) {
+          const playingOther = candidates.find(
+            (c) => c !== cur && !c.paused && !c.ended && c.readyState >= 2,
+          );
+          if (playingOther) {
+            this.switchToVideoElement(playingOther);
+          }
+        }
+      }
+    }, 500);
+  }
+
+  private switchToVideoElement(nextVideo: HTMLVideoElement): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.videoReplacementWatcher !== null) {
+      clearInterval(this.videoReplacementWatcher);
+      this.videoReplacementWatcher = null;
+    }
+    const prevVideo = this.videoController.getVideo();
+    if (prevVideo && prevVideo !== nextVideo && prevVideo.isConnected) {
+      prevVideo.pause();
+    }
+    this.cancelVideoFrameLoop();
+
+    this.clearAiSuperResTexture();
+    this.frameSource.rebindVideo(nextVideo);
+    this.bindWatchedVideoListeners(nextVideo);
+    this.videoController.setVideo(nextVideo);
+    this.audioFocus.acquire(nextVideo);
+    this.spatialAudio.attach(nextVideo);
+    void chrome.runtime
+      .sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId })
+      .catch(() => {});
+
+    try {
+      nextVideo.scrollIntoView({
+        block: 'center',
+        behavior: 'instant' as ScrollBehavior,
+      });
+    } catch {
+      // Ignore scroll failures in restricted/headless environments.
+    }
+    void nextVideo.play()?.catch?.(() => {});
+
+    this.lastDepthSentAt = 0;
+    this.inFlight = false;
+    this.hasTuned = false;
+    if (this.frameSource.isVideo) {
+      this.startVideoDepthLoop(nextVideo);
+    }
+  }
+
+  private pushTextureToRenderer(): void {
+    if (
+      this.frameSource.isVideo &&
+      this.frameSource.element instanceof HTMLVideoElement &&
+      !this.frameSource.element.isConnected
+    ) {
+      const candidates = findEligiblePageVideos();
+      if (candidates[0]) {
+        this.switchToVideoElement(candidates[0]);
+      }
+    }
+    if (
+      this.srColorImage?.complete &&
+      this.srColorImage.naturalWidth > 0 &&
+      !(this.frameSource.isVideo && !this.videoController.getState().paused)
+    ) {
+      if (this.srUploadedKey !== this.srLastSourceKey) {
+        this.renderer.updateColorTexture(
+          this.srColorImage,
+          this.srColorImage.naturalWidth,
+          this.srColorImage.naturalHeight,
+        );
+        this.srUploadedKey = this.srLastSourceKey;
+      }
+      return;
+    }
+    const tex = this.frameSource.getColorTextureSourceIfChanged();
+    if (!tex) {
+      return;
+    }
+    try {
+      this.renderer.updateColorTexture(tex.source, tex.width, tex.height);
+      this.frameSource.confirmColorTextureUploaded(tex.source, tex.width, tex.height);
+    } catch {
+      this.frameSource.invalidateColorTexture();
+      // Cross-origin video texture upload blocked by WebGL: offer tab capture fallback.
+      this.tabCaptureBtn.style.display = 'inline-flex';
+      this.statusPill.textContent = 'Site restricts canvas readback — click Open in XR Tab';
+    }
+  }
+
+  private async startDepthPipeline(): Promise<void> {
+    this.startStatusPolling();
+
+    if (this.frameSource.isVideo && this.frameSource.element instanceof HTMLVideoElement) {
+      this.startVideoDepthLoop(this.frameSource.element);
+      return;
+    }
+
+    if (this.frameSource.isCanvas) {
+      const maxDim = VIDEO_RESOLUTION_MAX_DIM[this.settings.videoResolution];
+      await this.runSingleDepthStep(maxDim, true);
+      const tick = () => {
+        if (this.disposed) {
+          return;
+        }
+        const now = performance.now();
+        if (!this.inFlight && now - this.lastDepthSentAt >= 220) {
+          this.lastDepthSentAt = now;
+          void this.runSingleDepthStep(maxDim, true);
+        }
+        this.canvasFrameHandle = requestAnimationFrame(tick);
+      };
+      if (!this.disposed) {
+        this.canvasFrameHandle = requestAnimationFrame(tick);
+      }
+      return;
+    }
+
+    // For low-res static images with AI Super-Resolution enabled, run SR FIRST so Depth
+    // Anything V2 estimates sharper silhouettes directly from the super-resolved frame.
+    if (this.settings.superResolution === 'ai') {
+      await this.maybeRunAiSuperResolution();
+    }
+    await this.runSingleDepthStep(IMAGE_DEPTH_MAX_DIM, false);
+  }
+
+  private async tryCroppedTabFallbackSnapshot(): Promise<boolean> {
+    if (!this.frameSource.element || this.disposed) {
+      return false;
+    }
+    const crop = computeTopViewportNormalizedRect(this.frameSource.element);
+    if (!crop) {
+      return false;
+    }
+    this.callbacks.onCaptureHide?.(true);
+    this.host.style.display = 'none';
+    try {
+      await waitTwoAnimationFrames();
+      const res = (await chrome.runtime.sendMessage({
+        type: 'CAPTURE_VISIBLE_TAB',
+      })) as { dataUrl?: string; error?: string };
+      if (!res?.dataUrl || this.disposed) {
+        return false;
+      }
+      const ok = await this.frameSource.setCroppedSnapshotDataUrl(res.dataUrl, crop);
+      if (ok && this.frameSource.isCanvas) {
+        this.tabCaptureBtn.style.display = 'inline-flex';
+        this.tabCaptureBtn.textContent = 'Live XR Tab';
+      }
+      return ok;
+    } catch {
+      return false;
+    } finally {
+      if (!this.disposed) {
+        this.host.style.display = 'block';
+        this.callbacks.onCaptureHide?.(false);
+      }
+    }
+  }
+
+  private async runSingleDepthStep(maxDim: number, isVideo: boolean): Promise<void> {
+    if (this.disposed || this.inFlight) {
+      return;
+    }
+    this.inFlight = true;
+    try {
+      let capture =
+        !isVideo &&
+        this.srColorImage?.complete &&
+        this.srColorImage.naturalWidth > 0 &&
+        this.settings.superResolution === 'ai'
+          ? await this.frameSource.captureImageElementForDepth(this.srColorImage, maxDim)
+          : await this.frameSource.captureForDepth(maxDim);
+      if (
+        capture.tainted &&
+        !this.triedCroppedFallback &&
+        !this.renderer.isInXr &&
+        !this.pendingDirectXr &&
+        !this.frameSource.isVideo &&
+        this.frameSource.element
+      ) {
+        this.triedCroppedFallback = true;
+        const recovered = await this.tryCroppedTabFallbackSnapshot();
+        if (recovered && !this.disposed) {
+          capture = await this.frameSource.captureForDepth(maxDim);
+        }
+      }
+
+      if (capture.tainted) {
+        this.tabCaptureBtn.style.display = 'inline-flex';
+        this.statusPill.textContent = capture.blank
+          ? 'Protected/WebGL buffer cannot be read directly — click Open in XR Tab'
+          : 'Media protected by site CORS — click Open in XR Tab';
+        return;
+      }
+      if (capture.unchanged || !capture.frame || this.disposed) {
+        return;
+      }
+      const { frame } = capture;
+
+      const rtSpan = traceStart('AS:depth.requestRoundTrip', 'AutoSpatializer: Pipeline');
+      const result = (await chrome.runtime.sendMessage({
+        type: 'ESTIMATE_DEPTH',
+        payload: {
+          requestId: crypto.randomUUID(),
+          sessionId: this.sessionId,
+          imageDataUrl: frame.dataUrl,
+          maxDim,
+          isVideo,
+          comfortMode: this.settings.comfortMode,
+        },
+      })) as DepthEstimateResult;
+      traceEnd(
+        rtSpan,
+        rtSpan
+          ? [
+              ['isVideo', isVideo],
+              ['maxDim', maxDim],
+            ]
+          : undefined,
+      );
+
+      if (!result || result.dropped || this.disposed) {
+        return;
+      }
+      if (result.error) {
+        this.statusPill.textContent = `Depth error: ${result.error}`;
+        return;
+      }
+
+      const depthU8 = base64ToUint8(result.depthBase64);
+      this.hasDepthResult = true;
+      this.lastDepthInferenceMs = result.inferenceMs;
+      this.stopStatusPolling();
+      this.renderer.updateDepthMap(depthU8, result.width, result.height, isVideo ? 170 : 0);
+      const backendLabel = result.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+      const modelFamily = getDepthModelSpec(this.settings.depthModel).familyLabel;
+      this.statusPill.textContent = `${modelFamily} (${backendLabel} · ${result.inferenceMs}ms)`;
+      if (
+        this.settings.superResolution === 'ai' &&
+        (!isVideo || this.videoController.getState().paused)
+      ) {
+        void this.maybeRunAiSuperResolution();
+      }
+
+      if (!this.hasTuned && this.settings.gemmaAutoTune) {
+        this.hasTuned = true;
+        void this.requestAutoTuning(frame.dataUrl, result.depthBase64, result.width, result.height);
+      }
+    } finally {
+      this.inFlight = false;
+    }
+  }
+
+  private startStatusPolling(): void {
+    this.stopStatusPolling();
+    this.statusPollTimer = window.setInterval(async () => {
+      if (this.disposed || this.hasDepthResult) {
+        this.stopStatusPolling();
+        return;
+      }
+      try {
+        const status = (await chrome.runtime.sendMessage({
+          type: 'GET_MODEL_STATUS',
+        })) as ModelStatus;
+        if (!this.disposed && !this.hasDepthResult && status) {
+          this.statusPill.textContent = formatModelStatusLabel(status);
+        }
+      } catch {
+        // Ignore transient status poll errors.
+      }
+    }, 450);
+  }
+
+  private stopStatusPolling(): void {
+    if (this.statusPollTimer !== null) {
+      clearInterval(this.statusPollTimer);
+      this.statusPollTimer = null;
+    }
+  }
+
+  private async requestAutoTuning(
+    imageDataUrl: string,
+    depthBase64: string,
+    width: number,
+    height: number,
+  ): Promise<void> {
+    try {
+      const tuning = (await chrome.runtime.sendMessage({
+        type: 'TUNE_SCENE',
+        payload: {
+          imageDataUrl,
+          depthBase64,
+          width,
+          height,
+          title: this.frameSource.getTitle(),
+          settings: this.settings,
+        },
+      })) as SceneTuning | null;
+      if (!tuning || this.disposed) {
+        return;
+      }
+      let nextDepthScale = tuning.depthScale;
+      let nextCurvature = tuning.curvature;
+      let nextConvergence = tuning.convergence;
+      if (!this.settings.comfortMode) {
+        const presetCfg = getDepthPresetConfig(this.settings.depthPreset);
+        // Keep active preset's VAC-safe relief & people-stand-out convergence centered around
+        // the foreground/background boundary instead of flattening or pushing too close.
+        nextDepthScale = Number(
+          Math.max(
+            Math.max(0.24, presetCfg.depthScale * 0.85),
+            Math.min(
+              presetCfg.depthScale * 1.08,
+              this.settings.depthScale * 0.75 + tuning.depthScale * 0.25,
+            ),
+          ).toFixed(3),
+        );
+        if (this.settings.convergence <= 0.56) {
+          nextConvergence = Number(
+            Math.max(
+              0.4,
+              Math.min(0.56, this.settings.convergence + (tuning.convergence - 0.65) * 0.06),
+            ).toFixed(3),
+          );
+        } else {
+          nextConvergence = Number(
+            (this.settings.convergence * 0.75 + tuning.convergence * 0.25).toFixed(3),
+          );
+        }
+        nextCurvature = Number(
+          (this.settings.curvature * 0.75 + tuning.curvature * 0.25).toFixed(3),
+        );
+      }
+      this.settings = {
+        ...this.settings,
+        depthScale: nextDepthScale,
+        curvature: nextCurvature,
+        convergence: nextConvergence,
+      };
+      this.syncInputsFromSettings();
+      this.renderer.setParams({
+        depthScale: nextDepthScale,
+        curvature: nextCurvature,
+        convergence: nextConvergence,
+      });
+      const tunerTag =
+        tuning.source === 'ollama-gemma'
+          ? 'Gemma'
+          : tuning.source === 'chrome-ai'
+            ? 'Chrome AI'
+            : 'Auto';
+      this.statusPill.textContent = `${this.statusPill.textContent} · ${tunerTag}: ${tuning.sceneType}`;
+    } catch {
+      // Auto-tuning is optional; ignore errors.
+    }
+  }
+
+  public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    if (this.pendingResumeClearTimer !== null) {
+      clearTimeout(this.pendingResumeClearTimer);
+      this.pendingResumeClearTimer = null;
+    }
+    if (this.videoReplacementWatcher !== null) {
+      clearInterval(this.videoReplacementWatcher);
+      this.videoReplacementWatcher = null;
+    }
+    if (this.xrResumeRecheckTimer !== null) {
+      clearTimeout(this.xrResumeRecheckTimer);
+      this.xrResumeRecheckTimer = null;
+    }
+    if (this.continuousVideoWatchTimer !== null) {
+      clearInterval(this.continuousVideoWatchTimer);
+      this.continuousVideoWatchTimer = null;
+    }
+    this.detachWatchedVideoListeners();
+    window.removeEventListener('pagehide', this.onWindowPageHide);
+    if (this.deferredDepthTimer !== null) {
+      clearTimeout(this.deferredDepthTimer);
+      this.deferredDepthTimer = null;
+    }
+    if (this.userRequestedExit) {
+      void chrome.runtime.sendMessage({ type: 'CLEAR_PENDING_VIDEO_RESUME' }).catch(() => {});
+    }
+    this.spatialAudio.dispose();
+    this.unsubscribeVideoController();
+    this.videoController.dispose();
+    this.stopStatusPolling();
+    window.removeEventListener('keydown', this.onKeyDown, true);
+    this.cancelVideoFrameLoop();
+    if (this.canvasFrameHandle !== null) {
+      cancelAnimationFrame(this.canvasFrameHandle);
+      this.canvasFrameHandle = null;
+    }
+    this.audioFocus.release();
+    void chrome.runtime
+      .sendMessage({
+        type: 'SPATIAL_AUDIO_FOCUS',
+        sessionId: this.sessionId,
+        active: false,
+      })
+      .catch(() => {});
+    void chrome.runtime
+      .sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId })
+      .catch(() => {});
+    this.renderer.dispose();
+    this.frameSource.dispose();
+    if (this.host.hasAttribute('popover')) {
+      try {
+        (this.host as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
+      } catch {
+        // Ignore if popover was not open.
+      }
+    }
+    this.host.remove();
+    this.callbacks.onClose();
+  }
+}
+
+// WebXR-safe animation frame wait: in active `immersive-vr` sessions Chromium pauses
+// `window.requestAnimationFrame`, so a 34ms timer fallback guarantees page click/scroll
+// snapshot refreshes never stall while inside VR.
+function waitOneAnimationFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, 34);
+    requestAnimationFrame(finish);
+  });
+}
+
+function waitTwoAnimationFrames(): Promise<void> {
+  return waitOneAnimationFrame().then(() => waitOneAnimationFrame());
+}
+
+function computeTopViewportNormalizedRect(el: Element): NormalizedRect | null {
+  try {
+    const rect = el.getBoundingClientRect();
+    let offsetLeft = rect.left;
+    let offsetTop = rect.top;
+    let win: Window = window;
+
+    while (win !== win.top) {
+      const frameEl = win.frameElement;
+      if (!frameEl) {
+        return null;
+      }
+      const frameRect = frameEl.getBoundingClientRect();
+      offsetLeft += frameRect.left;
+      offsetTop += frameRect.top;
+      win = win.parent;
+    }
+
+    const topW = Math.max(1, win.innerWidth);
+    const topH = Math.max(1, win.innerHeight);
+    const left = Math.max(0, Math.min(1, offsetLeft / topW));
+    const top = Math.max(0, Math.min(1, offsetTop / topH));
+    const right = Math.max(0, Math.min(1, (offsetLeft + rect.width) / topW));
+    const bottom = Math.max(0, Math.min(1, (offsetTop + rect.height) / topH));
+    const width = right - left;
+    const height = bottom - top;
+    if (width < 0.03 || height < 0.03) {
+      return null;
+    }
+    return { x: left, y: top, width, height };
+  } catch {
+    return null;
+  }
+}

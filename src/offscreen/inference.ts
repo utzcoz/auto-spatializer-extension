@@ -1,0 +1,1008 @@
+import * as ort from 'onnxruntime-web';
+import {
+  base64ToUint8,
+  computeModelDimensions,
+  convertLinearDepthToDisparity,
+  normalizeDepthMap,
+  preSharpenRgbaInPlace,
+  rgbaToNchwFloat32,
+  type TemporalDepthState,
+  uint8ToBase64,
+} from '../shared/depth_preprocess';
+import {
+  clearModelCache,
+  DEFAULT_DEPTH_MODEL_ID,
+  DEFAULT_MODEL_BASE_URL,
+  DEFAULT_SR_MODEL_BASE_URL,
+  DEFAULT_SR_MODEL_ID,
+  getDepthModelSpec,
+  getSrModelSpec,
+  isModelCached,
+  isSrModelCached,
+  loadDepthModelFiles,
+  loadSrModelFile,
+  type SrModelSpec,
+} from '../shared/model_cache';
+import {
+  initPerfTracingFromStorage,
+  setPerfTracingEnabled,
+  traceEnd,
+  traceStart,
+} from '../shared/perf_trace';
+import { tuneWithGemmaOrFallback } from '../shared/scene_tuner';
+import {
+  blendSrTileIntoAccumulator,
+  computeSrInputDimensions,
+  extractSrTileRgba,
+  finalizeSrAccumulatorToRgba,
+  padDimensionsToMultiple,
+  planSrTiles,
+  rgbaToSwin2SrNchw,
+  swin2SrNchwToRgba,
+} from '../shared/sr_preprocess';
+import type {
+  DepthEstimatePayload,
+  DepthEstimateResult,
+  DepthModelId,
+  ModelStatus,
+  SrModelId,
+  SuperResolvePayload,
+  SuperResolveResult,
+  TuneScenePayload,
+} from '../shared/types';
+
+ort.env.wasm.wasmPaths = chrome.runtime.getURL('ort/');
+ort.env.wasm.simd = true;
+ort.env.wasm.numThreads =
+  typeof self !== 'undefined' && 'crossOriginIsolated' in self && self.crossOriginIsolated
+    ? Math.min(4, navigator.hardwareConcurrency || 2)
+    : 1;
+
+initPerfTracingFromStorage();
+
+let decodeCanvas: OffscreenCanvas | null = null;
+let decodeCtx: OffscreenCanvasRenderingContext2D | null = null;
+let srOutCanvas: OffscreenCanvas | null = null;
+let srOutCtx: OffscreenCanvasRenderingContext2D | null = null;
+let reusableInputBuf: Float32Array | null = null;
+let reusableSrInputBuf: Float32Array | null = null;
+
+let loadedDepthKey: string | null = null;
+let sessionPromise: Promise<{
+  session: ort.InferenceSession;
+  backend: 'webgpu' | 'wasm';
+}> | null = null;
+const webgpuFailedModels = new Set<string>();
+let modelStatus: ModelStatus = { state: 'idle' };
+
+let loadedSrKey: string | null = null;
+let srSessionPromise: Promise<{
+  session: ort.InferenceSession;
+  backend: 'webgpu' | 'wasm';
+  spec: SrModelSpec;
+}> | null = null;
+let srModelStatus: ModelStatus = { state: 'idle' };
+
+const temporalStates = new Map<string, TemporalDepthState>();
+const inFlightSessions = new Set<string>();
+const MAX_STATIC_DEPTH_CACHE_ENTRIES = 32;
+const staticDepthCache = new Map<string, { width: number; height: number; depthBase64: string }>();
+const MAX_STATIC_SR_CACHE_ENTRIES = 8;
+const staticSrCache = new Map<string, { width: number; height: number; dataUrl: string }>();
+let inferQueue: Promise<void> = Promise.resolve();
+let adaptiveWasmVideoMaxDim = 196;
+let adaptiveWebgpuVideoMaxDim = 336;
+const wasmVideoMsWindow: number[] = [];
+const webgpuVideoMsWindow: number[] = [];
+let lastAdaptiveResizeAt = 0;
+
+function resolveEffectiveMaxDim(
+  requestedMaxDim: number,
+  backend: 'webgpu' | 'wasm',
+  isVideo: boolean,
+): number {
+  if (backend === 'webgpu') {
+    if (isVideo) {
+      const capped = Math.min(requestedMaxDim, adaptiveWebgpuVideoMaxDim);
+      const rounded = Math.round(capped / 14) * 14;
+      return Math.max(210, Math.min(336, rounded));
+    }
+    return requestedMaxDim;
+  }
+  if (isVideo) {
+    const capped = Math.min(requestedMaxDim, adaptiveWasmVideoMaxDim);
+    const rounded = Math.round(capped / 14) * 14;
+    return Math.max(154, Math.min(224, rounded));
+  }
+  return Math.min(requestedMaxDim, 266);
+}
+
+function hashDataUrl(s: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(36)}-${h2.toString(36)}`;
+}
+
+async function getSession(
+  requestedBaseUrl?: string,
+  requestedDepthModel?: DepthModelId,
+): Promise<{
+  session: ort.InferenceSession;
+  backend: 'webgpu' | 'wasm';
+}> {
+  const depthModel = requestedDepthModel ?? DEFAULT_DEPTH_MODEL_ID;
+  const spec = getDepthModelSpec(depthModel);
+  const baseUrl = requestedBaseUrl?.trim() || DEFAULT_MODEL_BASE_URL;
+  const sessionKey = `${spec.id}|${baseUrl}`;
+
+  if (sessionPromise && loadedDepthKey === sessionKey) {
+    return sessionPromise;
+  }
+
+  loadedDepthKey = sessionKey;
+  staticDepthCache.clear();
+  temporalStates.clear();
+  modelStatus = {
+    state: 'downloading',
+    downloadPercent: 0,
+    downloadedMB: 0,
+    totalMB: spec.approxMB,
+  };
+
+  sessionPromise = (async () => {
+    const sessSpan = traceStart('AS:ort.getSession', 'AutoSpatializer: Inference');
+    const loadSpan = traceStart('AS:ort.loadModelFiles', 'AutoSpatializer: Inference');
+    const { modelBytes, externalDataBytes, externalDataName } = await loadDepthModelFiles(
+      baseUrl,
+      (progress) => {
+        modelStatus = {
+          state: 'downloading',
+          cached: false,
+          downloadPercent: progress.percent,
+          downloadedMB: Number((progress.downloadedBytes / (1024 * 1024)).toFixed(1)),
+          totalMB: Number((progress.totalBytes / (1024 * 1024)).toFixed(1)),
+        };
+      },
+      spec.id,
+    );
+    traceEnd(loadSpan);
+
+    modelStatus = { state: 'loading', cached: true };
+
+    const baseOptions: ort.InferenceSession.SessionOptions = {
+      externalData: [{ path: externalDataName, data: externalDataBytes }],
+      graphOptimizationLevel: 'all',
+    };
+
+    try {
+      if (!webgpuFailedModels.has(spec.id) && 'gpu' in navigator) {
+        try {
+          const adapter = await (
+            navigator as unknown as {
+              gpu?: {
+                requestAdapter: (opts?: {
+                  powerPreference?: 'high-performance' | 'low-power';
+                }) => Promise<{ features?: { has?: (feat: string) => boolean } } | null>;
+              };
+            }
+          ).gpu?.requestAdapter({ powerPreference: 'high-performance' });
+          const supportsF16 = Boolean(adapter?.features?.has?.('shader-f16'));
+          if (adapter && (!spec.requiresWebGpuF16 || supportsF16)) {
+            const session = await ort.InferenceSession.create(modelBytes, {
+              ...baseOptions,
+              executionProviders: ['webgpu'],
+            });
+            modelStatus = { state: 'ready', cached: true, backend: 'webgpu' };
+            return { session, backend: 'webgpu' as const };
+          }
+        } catch (err) {
+          webgpuFailedModels.add(spec.id);
+          console.warn(
+            `[AutoSpatializer] WebGPU ORT init failed for ${spec.id}, falling back to WASM:`,
+            err,
+          );
+        }
+      }
+
+      const session = await ort.InferenceSession.create(modelBytes, {
+        ...baseOptions,
+        executionProviders: ['wasm'],
+      });
+      modelStatus = { state: 'ready', cached: true, backend: 'wasm' };
+      return { session, backend: 'wasm' as const };
+    } finally {
+      traceEnd(sessSpan);
+    }
+  })().catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    modelStatus = { state: 'error', error: message };
+    sessionPromise = null;
+    loadedDepthKey = null;
+    throw err;
+  });
+
+  return sessionPromise;
+}
+
+async function dataUrlToBlob(imageDataUrl: string): Promise<Blob> {
+  if (imageDataUrl.startsWith('data:')) {
+    const marker = ';base64,';
+    const idx = imageDataUrl.indexOf(marker);
+    if (idx > 5) {
+      const mime = imageDataUrl.slice(5, idx) || 'image/jpeg';
+      const bytes = base64ToUint8(imageDataUrl.slice(idx + marker.length));
+      return new Blob([bytes as BlobPart], { type: mime });
+    }
+  }
+  const response = await fetch(imageDataUrl);
+  return response.blob();
+}
+
+async function decodeImageDataUrl(
+  imageDataUrl: string,
+  maxDim: number,
+): Promise<{ rgba: Uint8ClampedArray; width: number; height: number }> {
+  const blob = await dataUrlToBlob(imageDataUrl);
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const dims = computeModelDimensions(bitmap.width, bitmap.height, maxDim);
+    if (!decodeCanvas || !decodeCtx) {
+      decodeCanvas = new OffscreenCanvas(dims.width, dims.height);
+      decodeCtx = decodeCanvas.getContext('2d', { willReadFrequently: true });
+    } else {
+      if (decodeCanvas.width !== dims.width) decodeCanvas.width = dims.width;
+      if (decodeCanvas.height !== dims.height) decodeCanvas.height = dims.height;
+    }
+    if (!decodeCtx) {
+      throw new Error('Failed to obtain OffscreenCanvas 2D context');
+    }
+    decodeCtx.drawImage(bitmap, 0, 0, dims.width, dims.height);
+    const imageData = decodeCtx.getImageData(0, 0, dims.width, dims.height);
+    return {
+      rgba: imageData.data,
+      width: dims.width,
+      height: dims.height,
+    };
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function runDepthInference(
+  payload: DepthEstimatePayload,
+  modelBaseUrl?: string,
+  depthModel?: DepthModelId,
+): Promise<DepthEstimateResult> {
+  const { requestId, sessionId, imageDataUrl, maxDim, isVideo } = payload;
+
+  // Drop overlapping video frames so live playback never builds up latency.
+  if (isVideo && inFlightSessions.has(sessionId)) {
+    return {
+      requestId,
+      sessionId,
+      width: 0,
+      height: 0,
+      depthBase64: '',
+      inferenceMs: 0,
+      backend: modelStatus.backend ?? 'wasm',
+      dropped: true,
+    };
+  }
+
+  inFlightSessions.add(sessionId);
+  const executeInfer = async (): Promise<DepthEstimateResult> => {
+    const t0 = performance.now();
+    const inferSpan = traceStart('AS:ort.estimateDepth', 'AutoSpatializer: Inference');
+    let cacheHit = false;
+    let activeBackend: 'webgpu' | 'wasm' = 'wasm';
+    let effectiveMaxDim = maxDim;
+    const modelId = depthModel ?? DEFAULT_DEPTH_MODEL_ID;
+    try {
+      const { session, backend } = await getSession(modelBaseUrl, modelId);
+      activeBackend = backend;
+      effectiveMaxDim = resolveEffectiveMaxDim(maxDim, backend, isVideo);
+      const cacheKey = isVideo
+        ? null
+        : `${modelId}:${backend}:${effectiveMaxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
+      if (cacheKey) {
+        const hit = staticDepthCache.get(cacheKey);
+        if (hit) {
+          cacheHit = true;
+          staticDepthCache.delete(cacheKey);
+          staticDepthCache.set(cacheKey, hit);
+          modelStatus = {
+            state: 'ready',
+            cached: true,
+            backend,
+            lastInferenceMs: 0,
+          };
+          return {
+            requestId,
+            sessionId,
+            width: hit.width,
+            height: hit.height,
+            depthBase64: hit.depthBase64,
+            inferenceMs: 0,
+            backend,
+          };
+        }
+      }
+
+      const decodeSpan = traceStart('AS:ort.decodeImage', 'AutoSpatializer: Inference');
+      const { rgba, width, height } = await decodeImageDataUrl(imageDataUrl, effectiveMaxDim);
+      // Fast edge-clamped pre-sharpen restores compressed video edges before ViT depth
+      // inference ("SR-sharpen before depth") for steadier, crisper 3D silhouettes.
+      preSharpenRgbaInPlace(rgba, width, height, 0.28);
+      traceEnd(decodeSpan);
+
+      const needed = 3 * width * height;
+      if (!reusableInputBuf || reusableInputBuf.length < needed) {
+        reusableInputBuf = new Float32Array(needed);
+      }
+      const nchwSpan = traceStart('AS:ort.rgbaToNchw', 'AutoSpatializer: Inference');
+      const inputData = rgbaToNchwFloat32(rgba, width, height, reusableInputBuf);
+      traceEnd(nchwSpan);
+
+      const spec = getDepthModelSpec(modelId);
+      const inputDims = spec.inputRank === 5 ? [1, 1, 3, height, width] : [1, 3, height, width];
+      const inputTensor = new ort.Tensor('float32', inputData, inputDims);
+      const inputName = session.inputNames[0] ?? 'pixel_values';
+      const outputName = session.outputNames.includes('predicted_depth')
+        ? 'predicted_depth'
+        : (session.outputNames[0] ?? 'predicted_depth');
+
+      let outputs: Record<string, ort.Tensor>;
+      let outTensor: ort.Tensor | undefined;
+      let depthU8: Uint8Array;
+      try {
+        const runSpan = traceStart('AS:ort.sessionRun', 'AutoSpatializer: Inference');
+        try {
+          try {
+            outputs = await session.run({ [inputName]: inputTensor }, [outputName]);
+          } catch (err) {
+            if (backend === 'webgpu' && !webgpuFailedModels.has(spec.id)) {
+              console.warn(
+                `[AutoSpatializer] WebGPU inference failed for ${spec.id}; retrying on WASM:`,
+                err,
+              );
+              webgpuFailedModels.add(spec.id);
+              sessionPromise = null;
+              loadedDepthKey = null;
+              const fallback = await getSession(modelBaseUrl, modelId);
+              activeBackend = fallback.backend;
+              const fbIn = fallback.session.inputNames[0] ?? inputName;
+              const fbOut = fallback.session.outputNames.includes('predicted_depth')
+                ? 'predicted_depth'
+                : (fallback.session.outputNames[0] ?? outputName);
+              outputs = await fallback.session.run({ [fbIn]: inputTensor }, [fbOut]);
+            } else {
+              throw err;
+            }
+          }
+        } finally {
+          if (runSpan) {
+            traceEnd(runSpan, [
+              ['backend', activeBackend],
+              ['width', width],
+              ['height', height],
+            ]);
+          }
+        }
+
+        const outName =
+          activeBackend === backend
+            ? outputName
+            : (await getSession(modelBaseUrl, modelId)).session.outputNames.includes(
+                  'predicted_depth',
+                )
+              ? 'predicted_depth'
+              : ((await getSession(modelBaseUrl, modelId)).session.outputNames[0] ?? outputName);
+        outTensor = outputs[outName] ?? outputs[outputName];
+        if (!outTensor) {
+          throw new Error(`Missing output tensor "${outName}"`);
+        }
+
+        const rawModelOutput = outTensor.data as Float32Array;
+        // Depth Anything V3 predicts positive ray depth z (smaller = closer); convert to
+        // physically proportional optical disparity (1/z) so closer subjects have higher values.
+        const rawDisparity =
+          spec.outputKind === 'depth'
+            ? convertLinearDepthToDisparity(rawModelOutput, width * height)
+            : rawModelOutput;
+        const prevState = isVideo ? temporalStates.get(sessionId) : null;
+        const emaAlpha = isVideo ? (payload.comfortMode === false ? 0.24 : 0.18) : 0;
+        const normSpan = traceStart('AS:ort.normalizeDepth', 'AutoSpatializer: Inference');
+        const norm = normalizeDepthMap(rawDisparity, width, height, prevState, emaAlpha, {
+          enhanceSubjects: true,
+          motionAdaptive: isVideo,
+          spatialSmooth: isVideo,
+        });
+        traceEnd(normSpan);
+        depthU8 = norm.depthU8;
+        if (isVideo) {
+          temporalStates.set(sessionId, norm.nextState);
+        }
+      } finally {
+        (inputTensor as { dispose?: () => void }).dispose?.();
+        (outTensor as { dispose?: () => void } | undefined)?.dispose?.();
+      }
+
+      const encSpan = traceStart('AS:ort.encodeDepthBase64', 'AutoSpatializer: Inference');
+      const depthBase64 = uint8ToBase64(depthU8);
+      traceEnd(encSpan);
+
+      if (!isVideo) {
+        const activeKey = `${modelId}:${activeBackend}:${effectiveMaxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
+        staticDepthCache.delete(activeKey);
+        staticDepthCache.set(activeKey, { width, height, depthBase64 });
+        if (staticDepthCache.size > MAX_STATIC_DEPTH_CACHE_ENTRIES) {
+          const oldestKey = staticDepthCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            staticDepthCache.delete(oldestKey);
+          }
+        }
+      }
+
+      const inferenceMs = Math.round(performance.now() - t0);
+      if (isVideo && activeBackend === 'webgpu') {
+        // Keep WebGPU depth inference under ~70ms on standalone VR GPUs (e.g. Steam Frame)
+        // so compute dispatches never starve the 90Hz WebXR render pass or trigger
+        // SteamVR Motion Smoothing random blur/flicker.
+        webgpuVideoMsWindow.push(inferenceMs);
+        if (webgpuVideoMsWindow.length > 4) {
+          webgpuVideoMsWindow.shift();
+        }
+        const nowMs = performance.now();
+        if (webgpuVideoMsWindow.length >= 4 && nowMs - lastAdaptiveResizeAt >= 6_000) {
+          const avgMs =
+            webgpuVideoMsWindow.reduce((sum, v) => sum + v, 0) / webgpuVideoMsWindow.length;
+          if (avgMs > 75 && adaptiveWebgpuVideoMaxDim > 210) {
+            adaptiveWebgpuVideoMaxDim = Math.max(210, adaptiveWebgpuVideoMaxDim - 28);
+            webgpuVideoMsWindow.length = 0;
+            lastAdaptiveResizeAt = nowMs;
+          } else if (avgMs < 35 && adaptiveWebgpuVideoMaxDim < 336) {
+            adaptiveWebgpuVideoMaxDim = Math.min(336, adaptiveWebgpuVideoMaxDim + 14);
+            webgpuVideoMsWindow.length = 0;
+            lastAdaptiveResizeAt = nowMs;
+          }
+        }
+      } else if (isVideo && activeBackend === 'wasm') {
+        wasmVideoMsWindow.push(inferenceMs);
+        if (wasmVideoMsWindow.length > 4) {
+          wasmVideoMsWindow.shift();
+        }
+        const nowMs = performance.now();
+        if (wasmVideoMsWindow.length >= 4 && nowMs - lastAdaptiveResizeAt >= 10_000) {
+          const avgMs = wasmVideoMsWindow.reduce((sum, v) => sum + v, 0) / wasmVideoMsWindow.length;
+          if (avgMs > 260 && adaptiveWasmVideoMaxDim > 154) {
+            adaptiveWasmVideoMaxDim = Math.max(154, adaptiveWasmVideoMaxDim - 14);
+            wasmVideoMsWindow.length = 0;
+            lastAdaptiveResizeAt = nowMs;
+          } else if (avgMs < 90 && adaptiveWasmVideoMaxDim < 224) {
+            adaptiveWasmVideoMaxDim = Math.min(224, adaptiveWasmVideoMaxDim + 14);
+            wasmVideoMsWindow.length = 0;
+            lastAdaptiveResizeAt = nowMs;
+          }
+        }
+      }
+      modelStatus = {
+        state: 'ready',
+        cached: true,
+        backend: activeBackend,
+        lastInferenceMs: inferenceMs,
+      };
+
+      return {
+        requestId,
+        sessionId,
+        width,
+        height,
+        depthBase64,
+        inferenceMs,
+        backend: activeBackend,
+      };
+    } finally {
+      if (inferSpan) {
+        traceEnd(inferSpan, [
+          ['isVideo', isVideo],
+          ['backend', activeBackend],
+          ['cacheHit', cacheHit],
+          ['effectiveMaxDim', effectiveMaxDim],
+        ]);
+      }
+    }
+  };
+
+  try {
+    // Serialize ORT runs so WebGPU/WASM buffers never contend across tabs.
+    const runPromise = inferQueue.then(executeInfer, executeInfer);
+    inferQueue = runPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await runPromise;
+  } catch (err) {
+    return {
+      requestId,
+      sessionId,
+      width: 0,
+      height: 0,
+      depthBase64: '',
+      inferenceMs: 0,
+      backend: modelStatus.backend ?? 'wasm',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    inFlightSessions.delete(sessionId);
+  }
+}
+
+async function runSceneTuning(payload: TuneScenePayload) {
+  const tuneSpan = traceStart('AS:ort.tuneScene', 'AutoSpatializer: Inference');
+  try {
+    const depthU8 = base64ToUint8(payload.depthBase64);
+    return await tuneWithGemmaOrFallback({
+      imageDataUrl: payload.imageDataUrl,
+      depthU8,
+      width: payload.width,
+      height: payload.height,
+      title: payload.title,
+      settings: payload.settings,
+    });
+  } finally {
+    traceEnd(tuneSpan);
+  }
+}
+
+async function getSrSession(
+  requestedBaseUrl?: string,
+  requestedSrModel?: SrModelId,
+): Promise<{
+  session: ort.InferenceSession;
+  backend: 'webgpu' | 'wasm';
+  spec: SrModelSpec;
+}> {
+  const srModel = requestedSrModel ?? DEFAULT_SR_MODEL_ID;
+  const spec = getSrModelSpec(srModel);
+  const baseUrl = requestedBaseUrl?.trim() || DEFAULT_SR_MODEL_BASE_URL;
+  const srKey = `${spec.id}|${baseUrl}`;
+  if (srSessionPromise && loadedSrKey === srKey) {
+    return srSessionPromise;
+  }
+
+  loadedSrKey = srKey;
+  staticSrCache.clear();
+  srModelStatus = {
+    state: 'downloading',
+    downloadPercent: 0,
+    downloadedMB: 0,
+    totalMB: spec.approxMB,
+  };
+
+  srSessionPromise = (async () => {
+    const sessSpan = traceStart('AS:ort.getSrSession', 'AutoSpatializer: Inference');
+    const { modelBytes } = await loadSrModelFile(
+      baseUrl,
+      (progress) => {
+        srModelStatus = {
+          state: 'downloading',
+          cached: false,
+          downloadPercent: progress.percent,
+          downloadedMB: Number((progress.downloadedBytes / (1024 * 1024)).toFixed(1)),
+          totalMB: Number((progress.totalBytes / (1024 * 1024)).toFixed(1)),
+        };
+      },
+      spec.id,
+    );
+    srModelStatus = { state: 'loading', cached: true };
+    const srWebgpuKey = `sr:${spec.id}`;
+    try {
+      if (!webgpuFailedModels.has(srWebgpuKey) && 'gpu' in navigator) {
+        try {
+          const adapter = await (
+            navigator as unknown as {
+              gpu?: {
+                requestAdapter: (opts?: {
+                  powerPreference?: 'high-performance' | 'low-power';
+                }) => Promise<{ features?: { has?: (feat: string) => boolean } } | null>;
+              };
+            }
+          ).gpu?.requestAdapter({ powerPreference: 'high-performance' });
+          const supportsF16 = Boolean(adapter?.features?.has?.('shader-f16'));
+          if (adapter && supportsF16) {
+            const session = await ort.InferenceSession.create(modelBytes, {
+              graphOptimizationLevel: 'all',
+              executionProviders: ['webgpu'],
+            });
+            srModelStatus = { state: 'ready', cached: true, backend: 'webgpu' };
+            return { session, backend: 'webgpu' as const, spec };
+          }
+        } catch (err) {
+          webgpuFailedModels.add(srWebgpuKey);
+          console.warn(
+            `[AutoSpatializer] WebGPU ${spec.shortLabel} init failed, falling back to WASM:`,
+            err,
+          );
+        }
+      }
+
+      const session = await ort.InferenceSession.create(modelBytes, {
+        graphOptimizationLevel: 'all',
+        executionProviders: ['wasm'],
+      });
+      srModelStatus = { state: 'ready', cached: true, backend: 'wasm' };
+      return { session, backend: 'wasm' as const, spec };
+    } finally {
+      traceEnd(sessSpan);
+    }
+  })().catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    srModelStatus = { state: 'error', error: message };
+    srSessionPromise = null;
+    loadedSrKey = null;
+    throw err;
+  });
+
+  return srSessionPromise;
+}
+
+async function rgbaToJpegDataUrl(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): Promise<string> {
+  if (!srOutCanvas || !srOutCtx) {
+    srOutCanvas = new OffscreenCanvas(width, height);
+    srOutCtx = srOutCanvas.getContext('2d');
+  } else {
+    if (srOutCanvas.width !== width) srOutCanvas.width = width;
+    if (srOutCanvas.height !== height) srOutCanvas.height = height;
+  }
+  if (!srOutCtx) {
+    throw new Error('Failed to create OffscreenCanvas 2D context for SR output');
+  }
+  const imgData = new ImageData(new Uint8ClampedArray(rgba), width, height);
+  srOutCtx.putImageData(imgData, 0, 0);
+  const blob = await srOutCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.95 });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return `data:image/jpeg;base64,${uint8ToBase64(bytes)}`;
+}
+
+async function runSuperResolution(
+  payload: SuperResolvePayload,
+  srModelBaseUrl?: string,
+  srModel?: SrModelId,
+): Promise<SuperResolveResult> {
+  const { requestId, imageDataUrl } = payload;
+  const srModelId = srModel ?? DEFAULT_SR_MODEL_ID;
+  const executeSr = async (): Promise<SuperResolveResult> => {
+    const t0 = performance.now();
+    const srSpan = traceStart('AS:ort.superResolve', 'AutoSpatializer: Inference');
+    let activeBackend: 'webgpu' | 'wasm' = 'wasm';
+    try {
+      let { session, backend, spec } = await getSrSession(srModelBaseUrl, srModelId);
+      activeBackend = backend;
+      const defaultMax =
+        backend === 'webgpu' ? (spec.scale === 4 ? 448 : 768) : spec.scale === 4 ? 256 : 384;
+      const maxDim = Math.min(defaultMax, payload.maxDim ?? defaultMax);
+      const cacheKey = `${spec.id}:${backend}:${maxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
+      const cached = staticSrCache.get(cacheKey);
+      if (cached) {
+        staticSrCache.delete(cacheKey);
+        staticSrCache.set(cacheKey, cached);
+        return {
+          requestId,
+          dataUrl: cached.dataUrl,
+          width: cached.width,
+          height: cached.height,
+          scale: spec.scale,
+          modelLabel: spec.shortLabel,
+          inferenceMs: 0,
+          backend,
+        };
+      }
+
+      const blob = await dataUrlToBlob(imageDataUrl);
+      const bitmap = await createImageBitmap(blob);
+      let srcW: number;
+      let srcH: number;
+      let rgba: Uint8ClampedArray;
+      try {
+        const dims = computeSrInputDimensions(bitmap.width, bitmap.height, maxDim);
+        srcW = dims.width;
+        srcH = dims.height;
+        if (!decodeCanvas || !decodeCtx) {
+          decodeCanvas = new OffscreenCanvas(srcW, srcH);
+          decodeCtx = decodeCanvas.getContext('2d', { willReadFrequently: true });
+        } else {
+          if (decodeCanvas.width !== srcW) decodeCanvas.width = srcW;
+          if (decodeCanvas.height !== srcH) decodeCanvas.height = srcH;
+        }
+        if (!decodeCtx) {
+          throw new Error('Failed to create decode context for SR');
+        }
+        decodeCtx.drawImage(bitmap, 0, 0, srcW, srcH);
+        rgba = decodeCtx.getImageData(0, 0, srcW, srcH).data;
+      } finally {
+        bitmap.close();
+      }
+
+      const tileSize = backend === 'webgpu' ? (spec.scale === 4 ? 192 : 256) : 160;
+      const overlap = 16;
+      const tiles = planSrTiles(srcW, srcH, tileSize, overlap);
+
+      let detectedScale: number = spec.scale;
+      let accRgb: Float32Array | null = null;
+      let accWeight: Float32Array | null = null;
+      let singleOutRgba: Uint8ClampedArray | null = null;
+
+      for (let ti = 0; ti < tiles.length; ti++) {
+        const tile = tiles[ti];
+        const tileRgba = tiles.length === 1 ? rgba : extractSrTileRgba(rgba, srcW, srcH, tile);
+        const { paddedWidth, paddedHeight } = padDimensionsToMultiple(
+          tile.width,
+          tile.height,
+          spec.padMultiple,
+        );
+        const needed = 3 * paddedWidth * paddedHeight;
+        if (!reusableSrInputBuf || reusableSrInputBuf.length < needed) {
+          reusableSrInputBuf = new Float32Array(needed);
+        }
+        const inputData = rgbaToSwin2SrNchw(
+          tileRgba,
+          tile.width,
+          tile.height,
+          paddedWidth,
+          paddedHeight,
+          reusableSrInputBuf,
+        );
+        const inputTensor = new ort.Tensor('float32', inputData, [1, 3, paddedHeight, paddedWidth]);
+        const inputName = session.inputNames[0] ?? 'pixel_values';
+        const outputName = session.outputNames[0] ?? 'reconstruction';
+
+        let outputs: Record<string, ort.Tensor>;
+        let outTensor: ort.Tensor | undefined;
+        try {
+          try {
+            outputs = await session.run({ [inputName]: inputTensor });
+          } catch (err) {
+            if (activeBackend === 'webgpu') {
+              srSessionPromise = null;
+              loadedSrKey = null;
+              webgpuFailedModels.add(`sr:${spec.id}`);
+              const fb = await getSrSession(srModelBaseUrl, srModelId);
+              session = fb.session;
+              activeBackend = fb.backend;
+              spec = fb.spec;
+              outputs = await session.run({
+                [session.inputNames[0] ?? inputName]: inputTensor,
+              });
+            } else {
+              throw err;
+            }
+          }
+          outTensor = outputs[outputName] ?? outputs[Object.keys(outputs)[0]];
+          if (!outTensor) {
+            throw new Error(`Missing output tensor from ${spec.shortLabel}`);
+          }
+          const outDims = outTensor.dims;
+          const outPadH =
+            outDims && outDims.length >= 4 && Number(outDims[2]) > 0
+              ? Number(outDims[2])
+              : paddedHeight * spec.scale;
+          const outPadW =
+            outDims && outDims.length >= 4 && Number(outDims[3]) > 0
+              ? Number(outDims[3])
+              : paddedWidth * spec.scale;
+          detectedScale = Math.max(1, Math.round(outPadW / Math.max(1, paddedWidth)));
+          const tileOutW = tile.width * detectedScale;
+          const tileOutH = tile.height * detectedScale;
+          const tileOutRgba = swin2SrNchwToRgba(
+            outTensor.data as Float32Array,
+            outPadW,
+            outPadH,
+            tileOutW,
+            tileOutH,
+          );
+          if (tiles.length === 1) {
+            singleOutRgba = tileOutRgba;
+          } else {
+            const fullOutW = srcW * detectedScale;
+            const fullOutH = srcH * detectedScale;
+            if (!accRgb || !accWeight) {
+              accRgb = new Float32Array(fullOutW * fullOutH * 3);
+              accWeight = new Float32Array(fullOutW * fullOutH);
+            }
+            blendSrTileIntoAccumulator(
+              accRgb,
+              accWeight,
+              fullOutW,
+              fullOutH,
+              tileOutRgba,
+              tileOutW,
+              tileOutH,
+              tile.x * detectedScale,
+              tile.y * detectedScale,
+              overlap * detectedScale,
+            );
+          }
+        } finally {
+          (inputTensor as { dispose?: () => void }).dispose?.();
+          (outTensor as { dispose?: () => void } | undefined)?.dispose?.();
+        }
+      }
+
+      const outW = srcW * detectedScale;
+      const outH = srcH * detectedScale;
+      const outRgba = singleOutRgba ?? finalizeSrAccumulatorToRgba(accRgb!, accWeight!, outW, outH);
+      const outDataUrl = await rgbaToJpegDataUrl(outRgba, outW, outH);
+      staticSrCache.delete(cacheKey);
+      staticSrCache.set(cacheKey, { width: outW, height: outH, dataUrl: outDataUrl });
+      if (staticSrCache.size > MAX_STATIC_SR_CACHE_ENTRIES) {
+        const oldest = staticSrCache.keys().next().value;
+        if (oldest !== undefined) staticSrCache.delete(oldest);
+      }
+      const inferenceMs = Math.round(performance.now() - t0);
+      srModelStatus = {
+        state: 'ready',
+        cached: true,
+        backend: activeBackend,
+        lastInferenceMs: inferenceMs,
+      };
+      return {
+        requestId,
+        dataUrl: outDataUrl,
+        width: outW,
+        height: outH,
+        scale: detectedScale,
+        modelLabel: spec.shortLabel,
+        inferenceMs,
+        backend: activeBackend,
+      };
+    } finally {
+      traceEnd(srSpan, srSpan ? [['backend', activeBackend]] : undefined);
+    }
+  };
+
+  try {
+    const runPromise = inferQueue.then(executeSr, executeSr);
+    inferQueue = runPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await runPromise;
+  } catch (err) {
+    return {
+      requestId,
+      dataUrl: '',
+      width: 0,
+      height: 0,
+      inferenceMs: 0,
+      backend: srModelStatus.backend ?? 'wasm',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function handleGetSrModelStatus(
+  srModelBaseUrl?: string,
+  srModel?: SrModelId,
+): Promise<ModelStatus> {
+  const spec = getSrModelSpec(srModel);
+  const key = `${spec.id}|${srModelBaseUrl?.trim() || DEFAULT_SR_MODEL_BASE_URL}`;
+  if (loadedSrKey !== key || srModelStatus.state === 'idle' || srModelStatus.state === 'error') {
+    const cached = await isSrModelCached(srModelBaseUrl, spec.id);
+    if (loadedSrKey !== key && srModelStatus.state === 'ready') {
+      return { state: 'idle', cached };
+    }
+    return { ...srModelStatus, cached };
+  }
+  return srModelStatus;
+}
+
+async function handleGetModelStatus(
+  modelBaseUrl?: string,
+  depthModel?: DepthModelId,
+): Promise<ModelStatus> {
+  const spec = getDepthModelSpec(depthModel);
+  const key = `${spec.id}|${modelBaseUrl?.trim() || DEFAULT_MODEL_BASE_URL}`;
+  if (loadedDepthKey !== key || modelStatus.state === 'idle' || modelStatus.state === 'error') {
+    const cached = await isModelCached(modelBaseUrl, spec.id);
+    if (loadedDepthKey !== key && modelStatus.state === 'ready') {
+      return { state: 'idle', cached };
+    }
+    return { ...modelStatus, cached };
+  }
+  return modelStatus;
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.target !== 'offscreen') {
+    return false;
+  }
+
+  if (typeof message.perfettoTracing === 'boolean') {
+    setPerfTracingEnabled(message.perfettoTracing);
+  }
+
+  const modelBaseUrl = typeof message.modelBaseUrl === 'string' ? message.modelBaseUrl : undefined;
+  const srModelBaseUrl =
+    typeof message.srModelBaseUrl === 'string' ? message.srModelBaseUrl : undefined;
+  const depthModel =
+    typeof message.depthModel === 'string' ? (message.depthModel as DepthModelId) : undefined;
+  const srModel = typeof message.srModel === 'string' ? (message.srModel as SrModelId) : undefined;
+
+  if (message.type === 'ESTIMATE_DEPTH') {
+    void runDepthInference(message.payload as DepthEstimatePayload, modelBaseUrl, depthModel).then(
+      sendResponse,
+    );
+    return true;
+  }
+
+  if (message.type === 'TUNE_SCENE') {
+    void runSceneTuning(message.payload as TuneScenePayload).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === 'SUPER_RESOLVE_FRAME') {
+    void runSuperResolution(message.payload as SuperResolvePayload, srModelBaseUrl, srModel).then(
+      sendResponse,
+    );
+    return true;
+  }
+
+  if (message.type === 'PRELOAD_SR_MODEL') {
+    void getSrSession(srModelBaseUrl, srModel)
+      .then(() => handleGetSrModelStatus(srModelBaseUrl, srModel))
+      .then(sendResponse)
+      .catch(() => handleGetSrModelStatus(srModelBaseUrl, srModel).then(sendResponse));
+    return true;
+  }
+
+  if (message.type === 'GET_SR_MODEL_STATUS') {
+    void handleGetSrModelStatus(srModelBaseUrl, srModel).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === 'PRELOAD_MODEL') {
+    void getSession(modelBaseUrl, depthModel)
+      .then(() => handleGetModelStatus(modelBaseUrl, depthModel))
+      .then(sendResponse)
+      .catch(() => handleGetModelStatus(modelBaseUrl, depthModel).then(sendResponse));
+    return true;
+  }
+
+  if (message.type === 'CLEAR_MODEL_CACHE') {
+    sessionPromise = null;
+    loadedDepthKey = null;
+    srSessionPromise = null;
+    loadedSrKey = null;
+    temporalStates.clear();
+    staticDepthCache.clear();
+    staticSrCache.clear();
+    void clearModelCache().then(() => {
+      modelStatus = { state: 'idle', cached: false };
+      srModelStatus = { state: 'idle', cached: false };
+      sendResponse(modelStatus);
+    });
+    return true;
+  }
+
+  if (message.type === 'RELEASE_SESSION') {
+    temporalStates.delete(String(message.sessionId ?? ''));
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (message.type === 'GET_MODEL_STATUS') {
+    void handleGetModelStatus(modelBaseUrl, depthModel).then(sendResponse);
+    return true;
+  }
+
+  return false;
+});

@@ -1,0 +1,70 @@
+import { describe, expect, it } from 'vitest';
+import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/shared/spatial_eval';
+
+describe('Objective Spatializer Evaluation System', () => {
+  it('passes all 6 quantitative quality gates with overall score >= 90', () => {
+    const report = evaluateSpatializerObjective();
+    console.log(formatEvaluationSummary(report));
+
+    expect(report.passed).toBe(true);
+    expect(report.overallScore).toBeGreaterThanOrEqual(90);
+
+    // 1. Clinical zero-dizziness two-layer pop-out, <=1.1° fusion span, near-zero VAC & 68°x48° FOV
+    const stereo = report.categories.stereoPopAndDepth;
+    expect(stereo.passed).toBe(true);
+    expect(stereo.metrics.defaultDistanceMeters).toBe(2.7);
+    expect(stereo.metrics.nearVergenceDeg).toBeLessThanOrEqual(2.3);
+    expect(stereo.metrics.focalDiopterOffset).toBeLessThanOrEqual(0.12);
+    expect(stereo.metrics.totalVergenceSpanDeg).toBeGreaterThanOrEqual(0.65);
+    expect(stereo.metrics.totalVergenceSpanDeg).toBeLessThanOrEqual(1.1);
+    expect(stereo.metrics.midgroundZ).toBeLessThanOrEqual(stereo.metrics.screenZ + 0.02);
+    expect(stereo.metrics.popAheadOfScreenMeters).toBeGreaterThanOrEqual(0.65);
+    expect(stereo.metrics.popAheadOfPanelMeters).toBeGreaterThanOrEqual(0.2);
+    expect(stereo.metrics.backgroundBehindScreenMeters).toBeGreaterThanOrEqual(0.5);
+    expect(stereo.metrics.faceRoundnessMeters).toBeGreaterThanOrEqual(0.06);
+    expect(stereo.metrics.noseReliefMeters).toBeGreaterThanOrEqual(0.012);
+    expect(stereo.metrics.edgePopViolationMeters).toBeLessThanOrEqual(0.025);
+    expect(stereo.metrics.twoLayerSmoothFaceAlpha).toBeGreaterThanOrEqual(0.99);
+    expect(stereo.metrics.twoLayerCliffStretchAlpha).toBeLessThanOrEqual(0.01);
+    expect(stereo.metrics.screen16x9FovHDeg).toBeGreaterThanOrEqual(64);
+    expect(stereo.metrics.screen16x9FovHDeg).toBeLessThanOrEqual(72);
+    expect(stereo.metrics.screenPortraitFovVDeg).toBeLessThanOrEqual(52);
+    expect(stereo.metrics.narrowHmdClampedFovHDeg).toBeLessThanOrEqual(66);
+    expect(stereo.metrics.hudClearsScreen).toBe(true);
+
+    // 2. Zero monocular waving & high temporal stability
+    const antiWave = report.categories.antiWavingAndTemporalStability;
+    expect(antiWave.passed).toBe(true);
+    expect(antiWave.metrics.maxRayAngularErrorDeg).toBeLessThan(0.001);
+    expect(antiWave.metrics.staticBackgroundJitterU8).toBeLessThan(3.5);
+    expect(antiWave.metrics.sceneCutFirstFrameConvergence).toBeGreaterThanOrEqual(0.8);
+
+    // 3. Monotonic flicker-free overlapping transitions, NaN-safe RCAS & smooth-pan EMA stability
+    const antiFlicker = report.categories.antiFlickerSmoothness;
+    expect(antiFlicker.passed).toBe(true);
+    expect(antiFlicker.metrics.maxTransitionDip).toBe(0);
+    expect(antiFlicker.metrics.maxOverlapSnap).toBeLessThanOrEqual(0.01);
+    expect(antiFlicker.metrics.rcasWhiteSafe).toBe(true);
+    expect(antiFlicker.metrics.rcasHighlightBounded).toBe(true);
+    expect(antiFlicker.metrics.smoothPanFalseResets).toBe(0);
+
+    // 4. Zero clipped HUD buttons & zero overlaps
+    const hud = report.categories.hudLegibilityAndLayout;
+    expect(hud.passed).toBe(true);
+    expect(hud.metrics.clippedButtons).toBe(0);
+    expect(hud.metrics.overlappingPanelPairs).toBe(0);
+    expect(hud.metrics.minFontPx).toBeGreaterThanOrEqual(14);
+
+    // 5. HMD-tracked HRTF spatial audio fidelity
+    const audio = report.categories.spatialAudioFidelity;
+    expect(audio.passed).toBe(true);
+    expect(audio.metrics.rightEarLateralizationDot).toBeGreaterThan(0.99);
+    expect(audio.metrics.corsGateAccuracy).toBe(1);
+
+    // 6. Full WebXR native resolution utilization
+    const res = report.categories.xrMaxResolutionUtilization;
+    expect(res.passed).toBe(true);
+    expect(res.metrics.desktopNativeUtilRatio).toBe(1);
+    expect(res.metrics.androidNativeUtilRatio).toBe(1);
+  });
+});

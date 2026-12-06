@@ -1,0 +1,1230 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  computePanelCanvasSize,
+  computeTwoLayerStretchAlpha,
+  fitButtonLayout,
+  SpatialRenderer,
+  XR_HUD_AUTO_HIDE_MS,
+} from '../src/shared/spatial_renderer';
+import { buildXrControlPanels } from '../src/shared/vr_comfort';
+
+interface DrawCallRecord {
+  kind: 'elements' | 'arrays';
+  program: string;
+  viewport: [number, number, number, number];
+  scissor: [number, number, number, number];
+  scissorTest: boolean;
+  blend: boolean;
+  colorMask: [boolean, boolean, boolean, boolean];
+  depthMask: boolean;
+  texUnit0: number | null;
+  texUnit1: number | null;
+  texUnit2: number | null;
+  uniformSamplers: Record<string, number>;
+  eyeProjMatrixFirstElem: number | null;
+}
+
+class MockWebGL2 {
+  public readonly VERTEX_SHADER = 0x8b31;
+  public readonly FRAGMENT_SHADER = 0x8b30;
+  public readonly COMPILE_STATUS = 0x8b81;
+  public readonly LINK_STATUS = 0x8b82;
+  public readonly TEXTURE_2D = 0x0de1;
+  public readonly TEXTURE_MIN_FILTER = 0x2801;
+  public readonly TEXTURE_MAG_FILTER = 0x2800;
+  public readonly LINEAR = 0x2601;
+  public readonly LINEAR_MIPMAP_LINEAR = 0x2703;
+  public readonly TEXTURE_WRAP_S = 0x2802;
+  public readonly TEXTURE_WRAP_T = 0x2803;
+  public readonly CLAMP_TO_EDGE = 0x812f;
+  public readonly REPEAT = 0x2901;
+  public readonly UNPACK_ALIGNMENT = 0x0cf5;
+  public readonly RGBA = 0x1908;
+  public readonly R8 = 0x8229;
+  public readonly RED = 0x1903;
+  public readonly UNSIGNED_BYTE = 0x1401;
+  public readonly ARRAY_BUFFER = 0x8892;
+  public readonly ELEMENT_ARRAY_BUFFER = 0x8893;
+  public readonly STATIC_DRAW = 0x88e4;
+  public readonly DYNAMIC_DRAW = 0x88e8;
+  public readonly FLOAT = 0x1406;
+  public readonly UNSIGNED_SHORT = 0x1403;
+  public readonly TRIANGLES = 0x0004;
+  public readonly TRIANGLE_STRIP = 0x0005;
+  public readonly LINES = 0x0001;
+  public readonly TEXTURE0 = 0x84c0;
+  public readonly TEXTURE1 = 0x84c1;
+  public readonly TEXTURE2 = 0x84c2;
+  public readonly TEXTURE3 = 0x84c3;
+  public readonly FRAMEBUFFER = 0x8d40;
+  public readonly COLOR_ATTACHMENT0 = 0x8ce0;
+  public readonly FRAMEBUFFER_COMPLETE = 0x8cd5;
+  public readonly SCISSOR_TEST = 0x0c11;
+  public readonly BLEND = 0x0be2;
+  public readonly DEPTH_TEST = 0x0b71;
+  public readonly CULL_FACE = 0x0b44;
+  public readonly POLYGON_OFFSET_FILL = 0x8037;
+  public readonly BACK = 0x0405;
+  public readonly SRC_ALPHA = 0x0302;
+  public readonly ONE_MINUS_SRC_ALPHA = 0x0303;
+  public readonly COLOR_BUFFER_BIT = 0x4000;
+  public readonly DEPTH_BUFFER_BIT = 0x0100;
+  public readonly MAX_RENDERBUFFER_SIZE = 0x84e8;
+
+  private nextTextureId = 1;
+  private nextProgramId = 0;
+  private readonly programNames = ['screen', 'panel', 'ray', 'env', 'jbu', 'inpaint', 'envAmb'];
+
+  public activeUnit = 0;
+  public boundTextures = new Map<number, number | null>([
+    [0, null],
+    [1, null],
+    [2, null],
+  ]);
+  public currentProgram = 'none';
+  public currentViewport: [number, number, number, number] = [0, 0, 0, 0];
+  public currentScissor: [number, number, number, number] = [0, 0, 0, 0];
+  public scissorTestEnabled = false;
+  public blendEnabled = false;
+  public cullFaceEnabled = false;
+  public currentColorMask: [boolean, boolean, boolean, boolean] = [true, true, true, true];
+  public currentDepthMask = true;
+  public projFirstElemByProgram = new Map<string, number>();
+  public samplersByProgram = new Map<string, Record<string, number>>();
+  public clearEvents: Array<{ scissorTest: boolean; blend: boolean }> = [];
+  public drawCalls: DrawCallRecord[] = [];
+  public textureUploads: Array<{ unit: number; texId: number | null; kind: string }> = [];
+
+  createShader(): object {
+    return {};
+  }
+  shaderSource(): void {}
+  compileShader(): void {}
+  getShaderParameter(): boolean {
+    return true;
+  }
+  getShaderInfoLog(): string {
+    return '';
+  }
+  deleteShader(): void {}
+
+  createProgram(): { name: string } {
+    const name = this.programNames[this.nextProgramId] ?? `prog_${this.nextProgramId}`;
+    this.nextProgramId++;
+    this.samplersByProgram.set(name, {});
+    return { name };
+  }
+  attachShader(): void {}
+  linkProgram(): void {}
+  getProgramParameter(): boolean {
+    return true;
+  }
+  getProgramInfoLog(): string {
+    return '';
+  }
+  deleteProgram(): void {}
+
+  getUniformLocation(prog: { name: string }, uniform: string): { prog: string; uniform: string } {
+    return { prog: prog.name, uniform };
+  }
+
+  createVertexArray(): object {
+    return {};
+  }
+  bindVertexArray(): void {}
+  deleteVertexArray(): void {}
+  createBuffer(): object {
+    return {};
+  }
+  bindBuffer(): void {}
+  bufferData(): void {}
+  bufferSubData(): void {}
+  deleteBuffer(): void {}
+  enableVertexAttribArray(): void {}
+  vertexAttribPointer(): void {}
+
+  createTexture(): number {
+    return this.nextTextureId++;
+  }
+  activeTexture(unit: number): void {
+    this.activeUnit = unit - this.TEXTURE0;
+  }
+  bindTexture(_target: number, tex: number | null): void {
+    this.boundTextures.set(this.activeUnit, tex);
+  }
+  deleteTexture(): void {}
+  texParameteri(): void {}
+  pixelStorei(): void {}
+  getExtension(): null {
+    return null;
+  }
+  getParameter(pname: number): number {
+    if (pname === this.MAX_RENDERBUFFER_SIZE) {
+      return 8192;
+    }
+    return 1;
+  }
+  texParameterf(): void {}
+  generateMipmap(): void {}
+  texImage2D(): void {
+    this.textureUploads.push({
+      unit: this.activeUnit,
+      texId: this.boundTextures.get(this.activeUnit) ?? null,
+      kind: 'texImage2D',
+    });
+  }
+  texSubImage2D(): void {
+    this.textureUploads.push({
+      unit: this.activeUnit,
+      texId: this.boundTextures.get(this.activeUnit) ?? null,
+      kind: 'texSubImage2D',
+    });
+  }
+
+  useProgram(prog: { name: string } | null): void {
+    this.currentProgram = prog?.name ?? 'none';
+  }
+  uniform1i(loc: { prog: string; uniform: string } | null, value: number): void {
+    if (!loc) return;
+    const map = this.samplersByProgram.get(loc.prog) ?? {};
+    map[loc.uniform] = value;
+    this.samplersByProgram.set(loc.prog, map);
+  }
+  uniform1f(): void {}
+  uniform2f(): void {}
+  uniform3f(): void {}
+  uniform4f(): void {}
+  uniformMatrix3fv(): void {}
+  uniformMatrix4fv(
+    loc: { prog: string; uniform: string } | null,
+    _transpose: boolean,
+    mat: Float32Array,
+  ): void {
+    if (loc && loc.uniform === 'uProj') {
+      this.projFirstElemByProgram.set(loc.prog, mat[0] ?? 0);
+    }
+  }
+
+  createFramebuffer(): object {
+    return {};
+  }
+  deleteFramebuffer(): void {}
+  framebufferTexture2D(): void {}
+  checkFramebufferStatus(): number {
+    return this.FRAMEBUFFER_COMPLETE;
+  }
+  bindFramebuffer(): void {}
+  polygonOffset(): void {}
+  viewport(x: number, y: number, w: number, h: number): void {
+    this.currentViewport = [x, y, w, h];
+  }
+  scissor(x: number, y: number, w: number, h: number): void {
+    this.currentScissor = [x, y, w, h];
+  }
+  enable(cap: number): void {
+    if (cap === this.SCISSOR_TEST) this.scissorTestEnabled = true;
+    if (cap === this.BLEND) this.blendEnabled = true;
+    if (cap === this.CULL_FACE) this.cullFaceEnabled = true;
+  }
+  disable(cap: number): void {
+    if (cap === this.SCISSOR_TEST) this.scissorTestEnabled = false;
+    if (cap === this.BLEND) this.blendEnabled = false;
+    if (cap === this.CULL_FACE) this.cullFaceEnabled = false;
+  }
+  cullFace(): void {}
+  blendFunc(): void {}
+  colorMask(r: boolean, g: boolean, b: boolean, a: boolean): void {
+    this.currentColorMask = [r, g, b, a];
+  }
+  depthMask(flag: boolean): void {
+    this.currentDepthMask = flag;
+  }
+  clearColor(): void {}
+  clear(): void {
+    this.clearEvents.push({
+      scissorTest: this.scissorTestEnabled,
+      blend: this.blendEnabled,
+    });
+  }
+
+  private recordDraw(kind: 'elements' | 'arrays'): void {
+    this.drawCalls.push({
+      kind,
+      program: this.currentProgram,
+      viewport: [...this.currentViewport],
+      scissor: [...this.currentScissor],
+      scissorTest: this.scissorTestEnabled,
+      blend: this.blendEnabled,
+      colorMask: [...this.currentColorMask],
+      depthMask: this.currentDepthMask,
+      texUnit0: this.boundTextures.get(0) ?? null,
+      texUnit1: this.boundTextures.get(1) ?? null,
+      texUnit2: this.boundTextures.get(2) ?? null,
+      uniformSamplers: { ...(this.samplersByProgram.get(this.currentProgram) ?? {}) },
+      eyeProjMatrixFirstElem: this.projFirstElemByProgram.get(this.currentProgram) ?? null,
+    });
+  }
+
+  drawElements(): void {
+    this.recordDraw('elements');
+  }
+  drawArrays(): void {
+    this.recordDraw('arrays');
+  }
+
+  makeXRCompatible(): Promise<void> {
+    return Promise.resolve();
+  }
+  isContextLost(): boolean {
+    return false;
+  }
+}
+
+describe('SpatialRenderer stereo WebXR rendering', () => {
+  const originalGlobals = new Map<string, PropertyDescriptor | undefined>();
+
+  function setGlobal(name: string, value: unknown): void {
+    if (!originalGlobals.has(name)) {
+      originalGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    }
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      writable: true,
+      value,
+    });
+  }
+
+  beforeEach(() => {
+    setGlobal('window', {
+      devicePixelRatio: 1,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    setGlobal('document', {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          fillStyle: '',
+          strokeStyle: '',
+          lineWidth: 1,
+          lineCap: 'round',
+          lineJoin: 'round',
+          font: '',
+          textAlign: 'center',
+          textBaseline: 'middle',
+          save: () => {},
+          restore: () => {},
+          beginPath: () => {},
+          moveTo: () => {},
+          lineTo: () => {},
+          closePath: () => {},
+          roundRect: () => {},
+          clearRect: () => {},
+          fillRect: () => {},
+          arc: () => {},
+          fill: () => {},
+          stroke: () => {},
+          fillText: () => {},
+          measureText: (text: string) => ({ width: text.length * 16 }),
+          createLinearGradient: () => ({ addColorStop: () => {} }),
+          createRadialGradient: () => ({ addColorStop: () => {} }),
+        }),
+      }),
+    });
+    setGlobal('requestAnimationFrame', () => 1);
+    setGlobal('cancelAnimationFrame', () => {});
+  });
+
+  afterEach(() => {
+    for (const [name, desc] of originalGlobals.entries()) {
+      if (desc) {
+        Object.defineProperty(globalThis, name, desc);
+      } else {
+        delete (globalThis as Record<string, unknown>)[name];
+      }
+    }
+    originalGlobals.clear();
+  });
+
+  it('keeps video color and depth textures isolated from overlay buttons across both stereo eyes', async () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    const leftView = {
+      eye: 'left',
+      projectionMatrix: new Float32Array([1.1, 0, 0, 0, 0, 1.1, 0, 0, 0, 0, -1, -1, 0, 0, -0.1, 0]),
+      transform: {
+        inverse: {
+          matrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.032, -1.6, 0, 1]),
+        },
+      },
+    };
+    const rightView = {
+      eye: 'right',
+      projectionMatrix: new Float32Array([1.2, 0, 0, 0, 0, 1.2, 0, 0, 0, 0, -1, -1, 0, 0, -0.1, 0]),
+      transform: {
+        inverse: {
+          matrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.032, -1.6, 0, 1]),
+        },
+      },
+    };
+
+    const viewports = new Map<object, { x: number; y: number; width: number; height: number }>([
+      [leftView, { x: 0, y: 0, width: 1024, height: 1024 }],
+      [rightView, { x: 1024, y: 0, width: 1024, height: 1024 }],
+    ]);
+
+    class MockXRWebGLLayer {
+      public readonly framebuffer = { id: 'xr-fb' };
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.0;
+      }
+      getViewport(view: object) {
+        return viewports.get(view);
+      }
+    }
+    setGlobal('XRWebGLLayer', MockXRWebGLLayer);
+
+    let xrRafCallback: ((time: number, frame: unknown) => void) | null = null;
+    const fakeSession = {
+      renderState: { baseLayer: null as unknown },
+      inputSources: [],
+      updateRenderState: async (state: { baseLayer: unknown }) => {
+        fakeSession.renderState.baseLayer = state.baseLayer;
+      },
+      requestReferenceSpace: async () => ({}),
+      addEventListener: () => {},
+      requestAnimationFrame: (cb: (time: number, frame: unknown) => void) => {
+        xrRafCallback = cb;
+        return 1;
+      },
+      end: async () => {},
+    };
+
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/158.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async (mode: string) => mode === 'immersive-vr',
+        requestSession: async () => fakeSession,
+      },
+    });
+
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'sbs',
+      depthScale: 0.28,
+      curvature: 0.16,
+      convergence: 0.65,
+      comfortMode: true,
+      screenDistance: 2.8,
+    });
+
+    await renderer.enterXr();
+    expect(xrRafCallback).not.toBeNull();
+
+    const makeFrame = () => ({
+      getViewerPose: () => ({
+        transform: {
+          position: { x: 0, y: 1.6, z: 0 },
+          orientation: { x: 0, y: 0, z: 0, w: 1 },
+        },
+        views: [leftView, rightView],
+      }),
+    });
+
+    // Run Frame 1
+    gl.drawCalls = [];
+    gl.clearEvents = [];
+    xrRafCallback!(16, makeFrame());
+
+    // Simulate activeTexture(TEXTURE2) left behind by overlays before next frame updates video & depth textures
+    gl.textureUploads = [];
+    renderer.updateColorTexture({} as TexImageSource, 1280, 720);
+    renderer.updateDepthMap(new Uint8Array(256 * 144), 256, 144);
+    expect(gl.textureUploads).toEqual([
+      { unit: 0, texId: 1, kind: 'texImage2D' },
+      { unit: 1, texId: 2, kind: 'texImage2D' },
+    ]);
+
+    // Run Frame 2
+    gl.drawCalls = [];
+    gl.clearEvents = [];
+    xrRafCallback!(32, makeFrame());
+
+    expect(gl.clearEvents).toEqual([{ scissorTest: false, blend: false }]);
+    expect(gl.scissorTestEnabled).toBe(false);
+
+    // Shared RGB-guided JBU (1 pass) + 2-step background inpainting (2 passes) + 16x8 ambient EMA (1 pass) run ONCE per frame.
+    expect(gl.drawCalls.filter((c) => c.program === 'jbu')).toHaveLength(1);
+    expect(gl.drawCalls.filter((c) => c.program === 'inpaint')).toHaveLength(2);
+    expect(gl.drawCalls.filter((c) => c.program === 'envAmb')).toHaveLength(1);
+
+    // Pure 360° IBL sky dome draws once per eye with zero video-reflection floor pass.
+    expect(gl.drawCalls.filter((c) => c.program === 'env')).toHaveLength(2);
+    expect(gl.cullFaceEnabled).toBe(false);
+
+    // Two-Layer rendering issues Layer 0 (inpainted background) + Layer 1 (foreground cutout)
+    // for each eye (2 layers x 2 eyes = 4 draws), binding colorTex (1) on unit 0,
+    // guidedDepthTex on unit 5, and bgInpaintTexB on unit 7.
+    const screenDraws = gl.drawCalls.filter((c) => c.program === 'screen');
+    expect(screenDraws).toHaveLength(4);
+
+    for (const draw of screenDraws) {
+      expect(draw.texUnit0).toBe(1);
+      expect(draw.uniformSamplers.uColorTex).toBe(0);
+      expect(draw.uniformSamplers.uGuidedDepthTex).toBe(5);
+      expect(draw.uniformSamplers.uBgInpaintTex).toBe(7);
+      expect(draw.scissorTest).toBe(true);
+      expect(draw.blend).toBe(true);
+    }
+
+    expect(screenDraws[0].viewport).toEqual([0, 0, 1024, 1024]);
+    expect(screenDraws[0].scissor).toEqual([0, 0, 1024, 1024]);
+    expect(screenDraws[0].eyeProjMatrixFirstElem).toBeCloseTo(1.1, 4);
+    expect(screenDraws[1].viewport).toEqual([0, 0, 1024, 1024]);
+    expect(screenDraws[1].eyeProjMatrixFirstElem).toBeCloseTo(1.1, 4);
+
+    expect(screenDraws[2].viewport).toEqual([1024, 0, 1024, 1024]);
+    expect(screenDraws[2].scissor).toEqual([1024, 0, 1024, 1024]);
+    expect(screenDraws[2].eyeProjMatrixFirstElem).toBeCloseTo(1.2, 4);
+    expect(screenDraws[3].viewport).toEqual([1024, 0, 1024, 1024]);
+    expect(screenDraws[3].eyeProjMatrixFirstElem).toBeCloseTo(1.2, 4);
+
+    // Two-layer cliff rejection helper keeps smooth curved faces 100% solid and rejects stretched walls.
+    expect(computeTwoLayerStretchAlpha(0.84, 0.85, 0.002, 0.02)).toBe(1);
+    expect(computeTwoLayerStretchAlpha(0.55, 0.85, 0.08, 0.45)).toBe(0);
+
+    // Both eyes must render HUD panels (9 per eye without video, including dock-bg & env-mode) on dedicated TEXTURE2 with BLEND enabled.
+    const panelDraws = gl.drawCalls.filter((c) => c.program === 'panel');
+    expect(panelDraws).toHaveLength(18);
+    expect(panelDraws.slice(0, 2).map((d) => d.texUnit2)).toEqual([5, 3]);
+    expect(panelDraws.slice(9, 11).map((d) => d.texUnit2)).toEqual([5, 3]);
+    for (const panelDraw of panelDraws) {
+      expect(panelDraw.uniformSamplers.uPanelTex).toBe(2);
+      expect(panelDraw.texUnit0).toBe(1);
+      expect(panelDraw.texUnit1).toBe(2);
+      expect(panelDraw.blend).toBe(true);
+      expect(panelDraw.scissorTest).toBe(true);
+    }
+
+    renderer.dispose();
+  });
+
+  it('renders video seek/transport HUD without clobbering video textures and dispatches XR ray clicks', async () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    const leftView = {
+      eye: 'left',
+      projectionMatrix: new Float32Array([1.1, 0, 0, 0, 0, 1.1, 0, 0, 0, 0, -1, -1, 0, 0, -0.1, 0]),
+      transform: {
+        inverse: {
+          matrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.032, -1.6, 0, 1]),
+        },
+      },
+    };
+    const rightView = {
+      eye: 'right',
+      projectionMatrix: new Float32Array([1.2, 0, 0, 0, 0, 1.2, 0, 0, 0, 0, -1, -1, 0, 0, -0.1, 0]),
+      transform: {
+        inverse: {
+          matrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.032, -1.6, 0, 1]),
+        },
+      },
+    };
+
+    class VideoXRWebGLLayer {
+      public readonly framebuffer = { id: 'xr-fb' };
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.0;
+      }
+      getViewport(view: object) {
+        return view === leftView
+          ? { x: 0, y: 0, width: 1024, height: 1024 }
+          : { x: 1024, y: 0, width: 1024, height: 1024 };
+      }
+    }
+    setGlobal('XRWebGLLayer', VideoXRWebGLLayer);
+
+    let xrRafCallback: ((time: number, frame: unknown) => void) | null = null;
+    let selectHandler: ((ev: unknown) => void) | null = null;
+    const fakeSession = {
+      renderState: { baseLayer: null as unknown },
+      inputSources: [],
+      updateRenderState: async (state: { baseLayer: unknown }) => {
+        fakeSession.renderState.baseLayer = state.baseLayer;
+      },
+      requestReferenceSpace: async () => ({}),
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        if (ev === 'select') selectHandler = fn;
+      },
+      requestAnimationFrame: (cb: (time: number, frame: unknown) => void) => {
+        xrRafCallback = cb;
+        return 1;
+      },
+      end: async () => {},
+    };
+
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/158.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async (mode: string) => mode === 'immersive-vr',
+        requestSession: async () => fakeSession,
+      },
+    });
+
+    const videoActions: unknown[] = [];
+    const depthPatches: unknown[] = [];
+    const srModes: string[] = [];
+    const envModes: string[] = [];
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.34,
+      curvature: 0.18,
+      convergence: 0.62,
+      comfortMode: false,
+      depthPreset: 'cinema',
+      screenDistance: 2.8,
+      onVideoAction: (a) => videoActions.push(a),
+      onDepthChange: (p) => depthPatches.push(p),
+      onSrModeChange: (m) => srModes.push(m),
+      onVrEnvironmentChange: (m) => envModes.push(m),
+    });
+
+    renderer.updateVideoHudState({
+      hasVideo: true,
+      paused: false,
+      currentTime: 25,
+      duration: 100,
+      canSeek: true,
+    });
+
+    await renderer.enterXr('immersive-vr');
+    gl.drawCalls = [];
+    xrRafCallback!(16, {
+      getViewerPose: () => ({
+        transform: {
+          position: { x: 0, y: 1.6, z: 0 },
+          orientation: { x: 0, y: 0, z: 0, w: 1 },
+        },
+        views: [leftView, rightView],
+      }),
+    });
+
+    const screenDraws = gl.drawCalls.filter((c) => c.program === 'screen');
+    expect(screenDraws).toHaveLength(4);
+    for (const d of screenDraws) {
+      expect(d.texUnit0).toBe(1);
+      expect(d.uniformSamplers.uGuidedDepthTex).toBe(5);
+    }
+    const panelDraws = gl.drawCalls.filter((c) => c.program === 'panel');
+    expect(panelDraws).toHaveLength(30);
+
+    // Helper to orient a forward-facing ray through (tx, ty, tz) in world space from viewer (0, 1.6, 0).
+    const fireSelectAt = (tx: number, ty: number, tz: number) => {
+      const dx = tx;
+      const dy = ty - 1.6;
+      const dz = tz;
+      const len = Math.hypot(dx, dy, dz);
+      const vx = dx / len;
+      const vy = dy / len;
+      const vz = dz / len;
+      const qx = vy;
+      const qy = -vx;
+      const qw = 1 - vz;
+      const qlen = Math.hypot(qx, qy, qw) || 1;
+      selectHandler?.({
+        inputSource: { targetRaySpace: {} },
+        frame: {
+          getPose: () => ({
+            transform: {
+              position: { x: 0, y: 1.6, z: 0 },
+              orientation: { x: qx / qlen, y: qy / qlen, z: 0, w: qw / qlen },
+            },
+          }),
+        },
+      });
+    };
+
+    const panels = buildXrControlPanels(2.8, true);
+    const panelAt = (id: string) => panels.find((p) => p.id === id)!;
+    const playPanel = panelAt('video-play-pause');
+    const seekPanel = panelAt('video-seek');
+    const presetPanel = panelAt('depth-preset');
+    const srPanel = panelAt('sr-mode');
+    const envPanel = panelAt('env-mode');
+
+    // Play/pause center button
+    fireSelectAt(playPanel.x, 1.6 + playPanel.y, playPanel.z);
+    // Seek bar midpoint -> fraction ~0.5
+    fireSelectAt(seekPanel.x, 1.6 + seekPanel.y, seekPanel.z);
+    // Depth preset button -> cycles 'cinema' -> 'portrait'
+    fireSelectAt(presetPanel.x, 1.6 + presetPanel.y, presetPanel.z);
+    // SR mode button -> cycles 'gpu' -> 'ai'
+    fireSelectAt(srPanel.x, 1.6 + srPanel.y, srPanel.z);
+    // ENV mode button -> cycles 'ambient' -> 'void' -> 'venice' -> 'ambient'
+    fireSelectAt(envPanel.x, 1.6 + envPanel.y, envPanel.z);
+    fireSelectAt(envPanel.x, 1.6 + envPanel.y, envPanel.z);
+    fireSelectAt(envPanel.x, 1.6 + envPanel.y, envPanel.z);
+
+    expect(videoActions[0]).toEqual({ type: 'play-pause' });
+    expect((videoActions[1] as { type: string; fraction: number }).type).toBe('seek-fraction');
+    expect((videoActions[1] as { type: string; fraction: number }).fraction).toBeCloseTo(0.5, 1);
+    expect(depthPatches[0]).toMatchObject({ depthPreset: 'portrait' });
+    expect(srModes[0]).toBe('ai');
+    expect(envModes).toEqual(['void', 'venice', 'ambient']);
+
+    renderer.dispose();
+  });
+
+  it('calls requestSession synchronously before makeXRCompatible when preferredMode is provided', async () => {
+    const gl = new MockWebGL2();
+    const callOrder: string[] = [];
+    gl.makeXRCompatible = () => {
+      callOrder.push('makeXRCompatible');
+      return Promise.resolve();
+    };
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    class OrderedXRWebGLLayer {
+      public readonly framebuffer = { id: 'xr-fb' };
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.0;
+      }
+      constructor() {
+        callOrder.push('XRWebGLLayer');
+      }
+      getViewport() {
+        return { x: 0, y: 0, width: 512, height: 512 };
+      }
+    }
+    setGlobal('XRWebGLLayer', OrderedXRWebGLLayer);
+
+    let isSessionSupportedCalls = 0;
+    const fakeSession = {
+      renderState: { baseLayer: null as unknown },
+      inputSources: [],
+      updateRenderState: async () => {},
+      requestReferenceSpace: async () => ({}),
+      addEventListener: () => {},
+      requestAnimationFrame: () => 1,
+      end: async () => {},
+    };
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/158.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async () => {
+          isSessionSupportedCalls++;
+          return true;
+        },
+        requestSession: async (mode: string) => {
+          callOrder.push(`requestSession:${mode}`);
+          return fakeSession;
+        },
+      },
+    });
+
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'sbs',
+      depthScale: 0.28,
+      curvature: 0.16,
+      convergence: 0.65,
+    });
+
+    await renderer.enterXr('immersive-vr');
+    expect(isSessionSupportedCalls).toBe(0);
+    expect(callOrder).toEqual(['requestSession:immersive-vr', 'makeXRCompatible', 'XRWebGLLayer']);
+
+    renderer.dispose();
+  });
+
+  it('fits every XR button icon and label cleanly inside panel bounds without clipping', () => {
+    const casesById: Record<string, Array<{ label: string; hasIcon: boolean }>> = {
+      recenter: [
+        { label: 'RECENTER', hasIcon: true },
+        { label: 'CENTER', hasIcon: true },
+      ],
+      exit: [
+        { label: 'EXIT SPATIALIZE', hasIcon: true },
+        { label: 'EXIT', hasIcon: true },
+      ],
+      'sr-mode': [
+        { label: 'SR: AI 2X', hasIcon: true },
+        { label: 'SR: GPU', hasIcon: true },
+        { label: 'SR: OFF', hasIcon: true },
+      ],
+      'depth-preset': [
+        { label: 'EXTREME', hasIcon: true },
+        { label: 'POP-OUT', hasIcon: true },
+        { label: 'PEOPLE', hasIcon: true },
+        { label: 'CINEMA', hasIcon: true },
+        { label: 'SUBTLE', hasIcon: true },
+      ],
+      'depth-minus': [{ label: '3D -', hasIcon: false }],
+      'depth-plus': [{ label: '3D +', hasIcon: false }],
+      'depth-focus': [
+        { label: 'FOCUS: DEEP', hasIcon: true },
+        { label: 'FOCUS: MID', hasIcon: true },
+        { label: 'FOCUS: POP', hasIcon: true },
+      ],
+      'video-prev': [{ label: 'PREV', hasIcon: true }],
+      'video-back': [{ label: '-10s', hasIcon: true }],
+      'video-play-pause': [
+        { label: 'PAUSE', hasIcon: true },
+        { label: 'PLAY', hasIcon: true },
+      ],
+      'video-fwd': [{ label: '+10s', hasIcon: true }],
+      'video-next': [{ label: 'NEXT', hasIcon: true }],
+    };
+
+    for (const hasVideo of [false, true]) {
+      const panels = buildXrControlPanels(2.8, hasVideo);
+      for (const panel of panels) {
+        const variants = casesById[panel.id];
+        if (!variants) continue;
+        const { w, h } = computePanelCanvasSize(panel.width, panel.height);
+        for (const variant of variants) {
+          const layout = fitButtonLayout(
+            w,
+            h,
+            variant.label,
+            variant.hasIcon,
+            (fontPx) => variant.label.length * fontPx * 0.65,
+          );
+          expect(layout.fits).toBe(true);
+          expect(layout.fontPx).toBeGreaterThanOrEqual(14);
+          if (variant.hasIcon) {
+            expect(layout.iconCenterX - layout.iconRadius).toBeGreaterThanOrEqual(layout.pad);
+            expect(layout.textLeftX).toBeGreaterThan(layout.iconCenterX + layout.iconRadius);
+          }
+          expect(layout.textLeftX + layout.textMaxW).toBeLessThanOrEqual(w - layout.pad);
+        }
+      }
+    }
+  });
+
+  it('auto-dismisses XR HUD after 3s of non-input, wakes on empty-space click, requests full viewport scale, and allocates prevDepthTex cleanly', async () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    const requestedViewportScales: number[] = [];
+    const makeView = (eye: 'left' | 'right') => ({
+      eye,
+      projectionMatrix: new Float32Array(16),
+      transform: {
+        position: { x: eye === 'left' ? -0.032 : 0.032, y: 1.6, z: 0 },
+        orientation: { x: 0, y: 0, z: 0, w: 1 },
+        inverse: { matrix: new Float32Array(16) },
+      },
+      requestViewportScale: (scale: number) => requestedViewportScales.push(scale),
+    });
+
+    class FakeLayer {
+      public readonly framebuffer = { id: 'xr-fb' };
+      public readonly framebufferWidth = 4096;
+      public readonly framebufferHeight = 2048;
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.85;
+      }
+      getViewport(v: { eye: string }) {
+        return v.eye === 'left'
+          ? { x: 0, y: 0, width: 2048, height: 2048 }
+          : { x: 2048, y: 0, width: 2048, height: 2048 };
+      }
+    }
+    setGlobal('XRWebGLLayer', FakeLayer);
+
+    let xrRaf: ((t: number, frame: unknown) => void) | null = null;
+    let selectCb: ((ev: unknown) => void) | null = null;
+    const fakeSession = {
+      renderState: { baseLayer: null as unknown },
+      inputSources: [],
+      updateRenderState: async (s: { baseLayer: unknown }) => {
+        fakeSession.renderState.baseLayer = s.baseLayer;
+      },
+      requestReferenceSpace: async () => ({}),
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        if (ev === 'select') selectCb = fn;
+      },
+      requestAnimationFrame: (cb: (t: number, f: unknown) => void) => {
+        xrRaf = cb;
+        return 1;
+      },
+      end: async () => {},
+    };
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/158.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async () => true,
+        requestSession: async () => fakeSession,
+      },
+    });
+
+    let fakeNow = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    const poses: unknown[] = [];
+    const actions: unknown[] = [];
+    try {
+      const renderer = new SpatialRenderer({
+        canvas: fakeCanvas,
+        previewMode: 'parallax',
+        depthScale: 0.44,
+        curvature: 0.16,
+        convergence: 0.46,
+        onVideoAction: (a) => actions.push(a),
+        onXrPoseUpdate: (p) => poses.push(p),
+      });
+
+      // Verify prevDepthTex uses texImage2D on its first full-size upload (fixing 2x2 flicker bug).
+      gl.textureUploads = [];
+      renderer.updateDepthMap(new Uint8Array(16 * 16).fill(100), 16, 16, 160);
+      renderer.updateDepthMap(new Uint8Array(16 * 16).fill(110), 16, 16, 160);
+      const unit3Uploads = gl.textureUploads.filter((u) => u.unit === 3);
+      expect(unit3Uploads.length).toBe(1);
+      expect(unit3Uploads[0].kind).toBe('texImage2D');
+
+      await renderer.enterXr('immersive-vr');
+      const fakeFrame = {
+        getViewerPose: () => ({
+          transform: {
+            position: { x: 0, y: 1.6, z: 0 },
+            orientation: { x: 0, y: 0, z: 0, w: 1 },
+          },
+          views: [makeView('left'), makeView('right')],
+        }),
+      };
+
+      // Frame 1 at t=1000ms: HUD visible, viewport scale 1.0 requested, HMD pose emitted.
+      gl.drawCalls = [];
+      xrRaf!(fakeNow, fakeFrame);
+      expect(renderer.isHudVisible).toBe(true);
+      expect(gl.drawCalls.filter((c) => c.program === 'panel').length).toBeGreaterThan(0);
+      expect(requestedViewportScales).toEqual([1.0, 1.0]);
+      expect(poses.length).toBe(1);
+
+      // Advance past 3000ms with no hover/select: HUD auto-dismisses, 0 panel draws.
+      fakeNow += XR_HUD_AUTO_HIDE_MS + 100;
+      gl.drawCalls = [];
+      xrRaf!(fakeNow, fakeFrame);
+      expect(renderer.isHudVisible).toBe(false);
+      expect(gl.drawCalls.filter((c) => c.program === 'panel')).toHaveLength(0);
+
+      // Trigger click while hidden wakes HUD without firing any hidden button.
+      (selectCb as ((ev: unknown) => void) | null)?.({
+        inputSource: { targetRaySpace: {} },
+        frame: {
+          getPose: () => ({
+            transform: {
+              position: { x: 0, y: 1.6, z: 0 },
+              orientation: { x: 0, y: 0, z: 0, w: 1 },
+            },
+          }),
+        },
+      });
+      expect(renderer.isHudVisible).toBe(true);
+      expect(actions).toHaveLength(0);
+
+      // Next XR frame draws panels again.
+      gl.drawCalls = [];
+      xrRaf!(fakeNow + 16, fakeFrame);
+      expect(gl.drawCalls.filter((c) => c.program === 'panel').length).toBeGreaterThan(0);
+
+      renderer.dispose();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('wakes hidden HUD and draws 3D laser ray on controller selectstart, squeeze, or gamepad trigger/buttons without accidental clicks', async () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    const makeView = (eye: 'left' | 'right') => ({
+      eye,
+      projectionMatrix: new Float32Array(16),
+      transform: {
+        position: { x: eye === 'left' ? -0.032 : 0.032, y: 1.6, z: 0 },
+        orientation: { x: 0, y: 0, z: 0, w: 1 },
+        inverse: { matrix: new Float32Array(16) },
+      },
+    });
+
+    class FakeLayer {
+      public readonly framebuffer = { id: 'xr-fb' };
+      public readonly framebufferWidth = 3456;
+      public readonly framebufferHeight = 1728;
+      getViewport(v: { eye: string }) {
+        return v.eye === 'left'
+          ? { x: 0, y: 0, width: 1728, height: 1728 }
+          : { x: 1728, y: 0, width: 1728, height: 1728 };
+      }
+    }
+    setGlobal('XRWebGLLayer', FakeLayer);
+
+    // Controller aimed directly at the center PLAY/PAUSE panel from anchor-local (0, 0, 0).
+    const playPanelDefault = buildXrControlPanels(2.7, true).find(
+      (p) => p.id === 'video-play-pause',
+    )!;
+    const pitchDown = Math.atan2(playPanelDefault.y, Math.abs(playPanelDefault.z));
+    const controllerQuat = {
+      x: Math.sin(pitchDown / 2),
+      y: 0,
+      z: 0,
+      w: Math.cos(pitchDown / 2),
+    };
+    const rightController = {
+      targetRaySpace: { id: 'right-ray' },
+      targetRayMode: 'tracked-pointer' as const,
+      gamepad: {
+        buttons: [
+          { pressed: false, value: 0 }, // trigger
+          { pressed: false, value: 0 }, // grip
+          { pressed: false, value: 0 },
+          { pressed: false, value: 0 },
+          { pressed: false, value: 0 }, // A button
+        ],
+        axes: [0, 0],
+      },
+    };
+
+    const listeners = new Map<string, (ev: unknown) => void>();
+    let xrRaf: ((t: number, frame: unknown) => void) | null = null;
+    const fakeSession = {
+      renderState: { baseLayer: null as unknown },
+      inputSources: [rightController],
+      updateRenderState: async (s: { baseLayer: unknown }) => {
+        fakeSession.renderState.baseLayer = s.baseLayer;
+      },
+      requestReferenceSpace: async () => ({}),
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        listeners.set(ev, fn);
+      },
+      requestAnimationFrame: (cb: (t: number, f: unknown) => void) => {
+        xrRaf = cb;
+        return 1;
+      },
+      end: async () => {},
+    };
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/158.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async () => true,
+        requestSession: async () => fakeSession,
+      },
+    });
+
+    let fakeNow = 2000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    const actions: unknown[] = [];
+    try {
+      const renderer = new SpatialRenderer({
+        canvas: fakeCanvas,
+        previewMode: 'parallax',
+        depthScale: 0.44,
+        curvature: 0.16,
+        convergence: 0.46,
+        onVideoAction: (a) => actions.push(a),
+      });
+      renderer.updateVideoHudState({
+        hasVideo: true,
+        paused: false,
+        currentTime: 10,
+        duration: 100,
+        canSeek: true,
+      });
+
+      await renderer.enterXr('immersive-vr');
+      const makeFrame = (aimAtPanel: boolean) => ({
+        getViewerPose: () => ({
+          transform: {
+            position: { x: 0, y: 1.6, z: 0 },
+            orientation: { x: 0, y: 0, z: 0, w: 1 },
+          },
+          views: [makeView('left'), makeView('right')],
+        }),
+        getPose: () => ({
+          transform: {
+            position: { x: 0, y: 1.6, z: 0 },
+            orientation: aimAtPanel ? controllerQuat : { x: 0, y: 0, z: 0, w: 1 },
+          },
+        }),
+      });
+
+      // Frame 1: aiming straight ahead (away from HUD), HUD visible + laser ray drawn for both eyes.
+      gl.drawCalls = [];
+      xrRaf!(fakeNow, makeFrame(false));
+      expect(renderer.isHudVisible).toBe(true);
+      expect(gl.drawCalls.filter((c) => c.program === 'ray')).toHaveLength(2);
+
+      // Auto-hide HUD after 3s of no hover or button press.
+      fakeNow += XR_HUD_AUTO_HIDE_MS + 100;
+      gl.drawCalls = [];
+      xrRaf!(fakeNow, makeFrame(false));
+      expect(renderer.isHudVisible).toBe(false);
+      expect(gl.drawCalls.filter((c) => c.program === 'ray')).toHaveLength(0);
+
+      // 1) Wake via `selectstart` while aiming directly at PLAY/PAUSE:
+      //    HUD wakes immediately, and matching `select` release MUST NOT accidentally pause video!
+      listeners.get('selectstart')?.({ inputSource: rightController, frame: makeFrame(true) });
+      expect(renderer.isHudVisible).toBe(true);
+      listeners.get('select')?.({ inputSource: rightController, frame: makeFrame(true) });
+      listeners.get('selectend')?.({ inputSource: rightController, frame: makeFrame(true) });
+      expect(actions).toHaveLength(0);
+
+      // Next frame renders both HUD panels and 3D laser rays.
+      gl.drawCalls = [];
+      xrRaf!(fakeNow + 16, makeFrame(true));
+      expect(gl.drawCalls.filter((c) => c.program === 'ray')).toHaveLength(2);
+
+      // Auto-hide again while aiming away.
+      fakeNow += XR_HUD_AUTO_HIDE_MS + 100;
+      xrRaf!(fakeNow, makeFrame(false));
+      expect(renderer.isHudVisible).toBe(false);
+
+      // 2) Wake via analog gamepad trigger pull (OpenXR bindings where `select` doesn't fire):
+      rightController.gamepad.buttons[0] = { pressed: false, value: 0.45 };
+      gl.drawCalls = [];
+      xrRaf!(fakeNow + 16, makeFrame(true));
+      expect(renderer.isHudVisible).toBe(true);
+      expect(gl.drawCalls.filter((c) => c.program === 'ray')).toHaveLength(2);
+      expect(actions).toHaveLength(0);
+
+      // Release wake pull -> suppressed (no accidental click).
+      rightController.gamepad.buttons[0] = { pressed: false, value: 0 };
+      fakeNow += 50;
+      xrRaf!(fakeNow, makeFrame(true));
+      expect(actions).toHaveLength(0);
+
+      // 3) After wake suppression expires, a deliberate gamepad trigger press+release clicks PLAY/PAUSE!
+      fakeNow += 500;
+      rightController.gamepad.buttons[0] = { pressed: true, value: 1 };
+      xrRaf!(fakeNow, makeFrame(true));
+      rightController.gamepad.buttons[0] = { pressed: false, value: 0 };
+      fakeNow += 32;
+      xrRaf!(fakeNow, makeFrame(true));
+      expect(actions).toEqual([{ type: 'play-pause' }]);
+
+      renderer.dispose();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('reuses a synchronously pre-requested XRSession in enterXr without requesting twice', async () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    let requestCalls = 0;
+    const fakeSession = {
+      renderState: { baseLayer: null as unknown },
+      inputSources: [],
+      updateRenderState: async (state: { baseLayer: unknown }) => {
+        fakeSession.renderState.baseLayer = state.baseLayer;
+      },
+      requestReferenceSpace: async () => ({}),
+      addEventListener: () => {},
+      requestAnimationFrame: () => 1,
+      end: async () => {},
+    };
+    class MockXRWebGLLayer {
+      public readonly framebuffer = { id: 'xr-fb-pre' };
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.0;
+      }
+      getViewport() {
+        return { x: 0, y: 0, width: 1024, height: 1024 };
+      }
+    }
+    setGlobal('XRWebGLLayer', MockXRWebGLLayer);
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/158.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async () => true,
+        requestSession: async () => {
+          requestCalls++;
+          return fakeSession;
+        },
+      },
+    });
+
+    // Synchronously initiate requestSession BEFORE constructing SpatialRenderer (mirrors click handler).
+    const pre = SpatialRenderer.preRequestXrSession('immersive-vr');
+    expect(pre).not.toBeNull();
+    expect(requestCalls).toBe(1);
+
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.36,
+      curvature: 0.14,
+      convergence: 0.5,
+    });
+    await renderer.enterXr('immersive-vr', pre);
+    expect(requestCalls).toBe(1);
+    expect(renderer.isInXr).toBe(true);
+    renderer.dispose();
+  });
+});
