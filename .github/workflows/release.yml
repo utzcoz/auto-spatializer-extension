@@ -1,0 +1,137 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Release Extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify lint, typecheck, and unit tests
+        run: |
+          npm run lint
+          npm run typecheck
+          npm test
+
+      - name: Build production extension
+        run: npm run build
+
+      - name: Sync dist/manifest.json version with tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG || "";
+            const manifestPath = "dist/manifest.json";
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            const match = tag.replace(/^v/i, "").match(/^(\d+(?:\.\d+){0,3})/);
+            if (match) {
+              const parts = match[1].split(".").map(Number);
+              if (parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 65535)) {
+                manifest.version = parts.join(".");
+              }
+            }
+            if (tag && tag !== manifest.version) {
+              manifest.version_name = tag;
+            }
+            fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+            console.log(`Manifest version synced: version=${manifest.version}${manifest.version_name ? `, version_name=${manifest.version_name}` : ""}`);
+          '
+
+      - name: Package extension archive and checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          SAFE_TAG="${TAG//\//-}"
+          ARCHIVE_NAME="auto-spatializer-extension-${SAFE_TAG}.zip"
+          mkdir -p release
+          (cd dist && zip -r -9 "../release/${ARCHIVE_NAME}" . -x '*.map')
+          (cd release && sha256sum "${ARCHIVE_NAME}" > SHA256SUMS.txt)
+          echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
+          ls -lh "release/${ARCHIVE_NAME}" release/SHA256SUMS.txt
+
+      - name: Generate default release notes summary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          AUTO_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="${TAG}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            --jq '.body' 2>/dev/null || true)"
+
+          if printf '%s\n' "${AUTO_NOTES}" | grep -q "^## What's Changed"; then
+            printf '%s\n' "${AUTO_NOTES}" > release/RELEASE_NOTES.md
+          else
+            if [ -n "${PREV_TAG}" ]; then
+              COMMITS="$(git log "${PREV_TAG}..${TAG}" --no-merges --pretty=format:"- %s (%h)")"
+              if [ -z "${COMMITS}" ]; then
+                COMMITS="$(git log "${PREV_TAG}..${TAG}" --pretty=format:"- %s (%h)")"
+              fi
+            else
+              COMMITS="$(git log "${TAG}" -n 50 --no-merges --pretty=format:"- %s (%h)")"
+            fi
+            {
+              echo "## What's Changed"
+              if [ -n "${COMMITS}" ]; then
+                printf '%s\n' "${COMMITS}"
+              fi
+              if [ -n "${AUTO_NOTES}" ]; then
+                echo ""
+                printf '%s\n' "${AUTO_NOTES}"
+              fi
+            } > release/RELEASE_NOTES.md
+          fi
+          cat release/RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_ARGS=()
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "release/${ARCHIVE_NAME}" \
+              release/SHA256SUMS.txt \
+              --clobber
+            gh release edit "${TAG}" \
+              --title "${TAG}" \
+              --notes-file release/RELEASE_NOTES.md \
+              ${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}
+          else
+            gh release create "${TAG}" \
+              "release/${ARCHIVE_NAME}" \
+              release/SHA256SUMS.txt \
+              --title "${TAG}" \
+              --notes-file release/RELEASE_NOTES.md \
+              ${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}
+          fi
