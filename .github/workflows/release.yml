@@ -61,17 +61,25 @@ jobs:
             console.log(`Manifest version synced: version=${manifest.version}${manifest.version_name ? `, version_name=${manifest.version_name}` : ""}`);
           '
 
-      - name: Package extension archive and checksums
+      - name: Package extension archive (.zip), signed CRX3 (.crx), and checksums
         env:
           TAG: ${{ github.ref_name }}
+          CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
         run: |
+          if [ -z "${CRX_PRIVATE_KEY}" ]; then
+            echo "::error::Missing required GitHub Actions secret CRX_PRIVATE_KEY for CRX3 signing."
+            exit 1
+          fi
           SAFE_TAG="${TAG//\//-}"
           ARCHIVE_NAME="auto-spatializer-extension-${SAFE_TAG}.zip"
+          CRX_NAME="auto-spatializer-extension-${SAFE_TAG}.crx"
           mkdir -p release
           (cd dist && zip -r -9 "../release/${ARCHIVE_NAME}" . -x '*.map')
-          (cd release && sha256sum "${ARCHIVE_NAME}" > SHA256SUMS.txt)
+          node scripts/pack-crx.mjs --zip "release/${ARCHIVE_NAME}" --out "release/${CRX_NAME}"
+          (cd release && sha256sum "${ARCHIVE_NAME}" "${CRX_NAME}" > SHA256SUMS.txt)
           echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
-          ls -lh "release/${ARCHIVE_NAME}" release/SHA256SUMS.txt
+          echo "CRX_NAME=${CRX_NAME}" >> "$GITHUB_ENV"
+          ls -lh "release/${ARCHIVE_NAME}" "release/${CRX_NAME}" release/SHA256SUMS.txt
 
       - name: Generate default release notes summary
         env:
@@ -121,6 +129,7 @@ jobs:
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" \
               "release/${ARCHIVE_NAME}" \
+              "release/${CRX_NAME}" \
               release/SHA256SUMS.txt \
               --clobber
             gh release edit "${TAG}" \
@@ -130,6 +139,7 @@ jobs:
           else
             gh release create "${TAG}" \
               "release/${ARCHIVE_NAME}" \
+              "release/${CRX_NAME}" \
               release/SHA256SUMS.txt \
               --title "${TAG}" \
               --notes-file release/RELEASE_NOTES.md \
