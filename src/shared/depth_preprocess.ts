@@ -132,6 +132,7 @@ export function convertLinearDepthToDisparity(
   count = rawDepth.length,
   out?: Float32Array,
   floorState?: LinearDepthFloorState,
+  validMask?: Float32Array,
 ): Float32Array {
   const dst =
     out && out.length >= count
@@ -156,7 +157,7 @@ export function convertLinearDepthToDisparity(
   }
   for (let i = 0; i < count; i += stride) {
     const v = rawDepth[i];
-    if (Number.isFinite(v) && v > 1e-4) {
+    if (Number.isFinite(v) && v > 1e-4 && (!validMask || validMask[i] > 0.3)) {
       sampleScratch[posN++] = v;
     }
   }
@@ -183,9 +184,13 @@ export function convertLinearDepthToDisparity(
   }
   const fallbackZ = floorZ * 40;
   for (let i = 0; i < count; i++) {
-    const v = rawDepth[i];
-    const safeZ = Number.isFinite(v) && v > 0 ? Math.max(floorZ, v) : fallbackZ;
-    dst[i] = 1 / safeZ;
+    if (validMask && validMask[i] < 0.25) {
+      dst[i] = 0;
+    } else {
+      const v = rawDepth[i];
+      const safeZ = Number.isFinite(v) && v > 0 ? Math.max(floorZ, v) : fallbackZ;
+      dst[i] = 1 / safeZ;
+    }
   }
   return dst;
 }
@@ -331,6 +336,84 @@ export function rgbaToNchwFloat32(
   return out;
 }
 
+/**
+ * Converts RGBA pixels into `[0, 1]` NCHW float32 tensor (used by MoGe-2 ONNX models).
+ */
+export function rgbaToNchwUnitFloat32(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+  outBuffer?: Float32Array,
+): Float32Array {
+  const pixelCount = width * height;
+  if (rgba.length < pixelCount * 4) {
+    throw new Error(`Expected at least ${pixelCount * 4} RGBA bytes, got ${rgba.length}`);
+  }
+  const needed = 3 * pixelCount;
+  const out =
+    outBuffer && outBuffer.length >= needed
+      ? outBuffer.length === needed
+        ? outBuffer
+        : outBuffer.subarray(0, needed)
+      : new Float32Array(needed);
+  const inv255 = 1 / 255;
+  const gOffset = pixelCount;
+  const bOffset = pixelCount * 2;
+  for (let i = 0, base = 0; i < pixelCount; i++, base += 4) {
+    out[i] = rgba[base] * inv255;
+    out[gOffset + i] = rgba[base + 1] * inv255;
+    out[bOffset + i] = rgba[base + 2] * inv255;
+  }
+  return out;
+}
+
+/**
+ * Fast bilinear resampling of a single-channel Float32 depth map (e.g. from a fixed-size
+ * 518x518 Distill-Any-Depth output back to the aspect-preserving model resolution).
+ */
+export function resizeFloat32Bilinear(
+  src: Float32Array,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  out?: Float32Array,
+): Float32Array {
+  const needed = dstW * dstH;
+  const dst =
+    out && out.length >= needed
+      ? out.length === needed
+        ? out
+        : out.subarray(0, needed)
+      : new Float32Array(needed);
+  if (srcW === dstW && srcH === dstH) {
+    dst.set(src.subarray(0, needed));
+    return dst;
+  }
+  const sx = srcW / dstW;
+  const sy = srcH / dstH;
+  for (let y = 0; y < dstH; y++) {
+    const fy = Math.min(srcH - 1, Math.max(0, (y + 0.5) * sy - 0.5));
+    const y0 = fy | 0;
+    const y1 = y0 + 1 < srcH ? y0 + 1 : srcH - 1;
+    const wy = fy - y0;
+    const wy0 = 1 - wy;
+    const r0 = y0 * srcW;
+    const r1 = y1 * srcW;
+    const oRow = y * dstW;
+    for (let x = 0; x < dstW; x++) {
+      const fx = Math.min(srcW - 1, Math.max(0, (x + 0.5) * sx - 0.5));
+      const x0 = fx | 0;
+      const x1 = x0 + 1 < srcW ? x0 + 1 : srcW - 1;
+      const wx = fx - x0;
+      const top = src[r0 + x0] * (1 - wx) + src[r0 + x1] * wx;
+      const bot = src[r1 + x0] * (1 - wx) + src[r1 + x1] * wx;
+      dst[oRow + x] = top * wy0 + bot * wy;
+    }
+  }
+  return dst;
+}
+
 export interface DepthNormalizeOptions {
   enhanceSubjects?: boolean;
   motionAdaptive?: boolean;
@@ -344,10 +427,15 @@ export interface DepthNormalizeOptions {
 }
 
 /**
- * Separable 3-tap edge-preserving spatial smoothing removes 14x14 ViT patch ripples
- * on smooth walls/skin while keeping sharp foreground/person silhouettes intact.
+ * Separable 3-tap RGB-guided bilateral filter removes 14x14 ViT patch ripples on smooth
+ * walls/skin while locking foreground silhouettes tightly onto RGB edges before EMA.
  */
-function smoothNormalizedDepthInPlace(buf: Float32Array, width: number, height: number): void {
+function smoothNormalizedDepthInPlace(
+  buf: Float32Array,
+  width: number,
+  height: number,
+  rgb?: Uint8Array,
+): void {
   const count = width * height;
   if (width < 3 || height < 3 || count === 0) {
     return;
@@ -356,6 +444,26 @@ function smoothNormalizedDepthInPlace(buf: Float32Array, width: number, height: 
     smoothScratch = new Float32Array(count);
   }
   const edgeThresh = 0.08;
+  const invDepthVar = 1 / (0.045 * 0.045);
+  const invRgbVar = 1 / (26 * 26 * 3);
+  const hasRgb = Boolean(rgb && rgb.length >= count * 3);
+
+  const pairWeight = (idxA: number, idxB: number, dA: number, dB: number): number => {
+    const dd = Math.abs(dB - dA);
+    if (dd >= edgeThresh) {
+      return 0;
+    }
+    let w = Math.exp(-dd * dd * invDepthVar);
+    if (hasRgb && rgb) {
+      const oA = idxA * 3;
+      const oB = idxB * 3;
+      const dr = rgb[oB] - rgb[oA];
+      const dg = rgb[oB + 1] - rgb[oA + 1];
+      const db = rgb[oB + 2] - rgb[oA + 2];
+      w *= Math.exp(-(dr * dr + dg * dg + db * db) * invRgbVar);
+    }
+    return w;
+  };
 
   // Horizontal pass: buf -> smoothScratch
   for (let y = 0; y < height; y++) {
@@ -366,8 +474,8 @@ function smoothNormalizedDepthInPlace(buf: Float32Array, width: number, height: 
       const c = buf[idx];
       const l = buf[idx - 1];
       const r = buf[idx + 1];
-      const wl = Math.abs(l - c) < edgeThresh ? 1 : 0;
-      const wr = Math.abs(r - c) < edgeThresh ? 1 : 0;
+      const wl = pairWeight(idx, idx - 1, c, l);
+      const wr = pairWeight(idx, idx + 1, c, r);
       smoothScratch[idx] = (c * 2 + l * wl + r * wr) / (2 + wl + wr);
     }
     smoothScratch[row + width - 1] = buf[row + width - 1];
@@ -385,11 +493,97 @@ function smoothNormalizedDepthInPlace(buf: Float32Array, width: number, height: 
       const c = smoothScratch[idx];
       const u = smoothScratch[idx - width];
       const d = smoothScratch[idx + width];
-      const wu = Math.abs(u - c) < edgeThresh ? 1 : 0;
-      const wd = Math.abs(d - c) < edgeThresh ? 1 : 0;
+      const wu = pairWeight(idx, idx - width, c, u);
+      const wd = pairWeight(idx, idx + width, c, d);
       buf[idx] = (c * 2 + u * wu + d * wd) / (2 + wu + wd);
     }
   }
+}
+
+/**
+ * Estimates integer global camera-pan translation `(dx, dy)` in depth-map pixels via
+ * coarse strided RGB SAD (< 0.1ms). Returns `{ dx: 0, dy: 0 }` unless a coherent global
+ * shift cuts frame-wide error by >= 30% with low residual, keeping backgrounds rock-solid
+ * during smooth camera pans without warping local object motion.
+ */
+export function estimateGlobalPanShift(
+  curRgb: Uint8Array,
+  prevRgb: Uint8Array,
+  width: number,
+  height: number,
+): { dx: number; dy: number } {
+  if (
+    width < 28 ||
+    height < 28 ||
+    curRgb.length < width * height * 3 ||
+    prevRgb.length < width * height * 3
+  ) {
+    return { dx: 0, dy: 0 };
+  }
+  const marginX = 6;
+  const marginY = 4;
+  const stepX = Math.max(4, (width / 20) | 0);
+  const stepY = Math.max(4, (height / 14) | 0);
+
+  const evalSad = (dx: number, dy: number): number => {
+    let sum = 0;
+    let n = 0;
+    for (let y = marginY; y < height - marginY; y += stepY) {
+      const py = y - dy;
+      for (let x = marginX; x < width - marginX; x += stepX) {
+        const px = x - dx;
+        const oC = (y * width + x) * 3;
+        const oP = (py * width + px) * 3;
+        sum +=
+          Math.abs(curRgb[oC] - prevRgb[oP]) +
+          Math.abs(curRgb[oC + 1] - prevRgb[oP + 1]) +
+          Math.abs(curRgb[oC + 2] - prevRgb[oP + 2]);
+        n += 3;
+      }
+    }
+    return n > 0 ? sum / (n * 255) : 1;
+  };
+
+  const sad0 = evalSad(0, 0);
+  if (sad0 < 0.015) {
+    return { dx: 0, dy: 0 };
+  }
+  let bestDx = 0;
+  let bestDy = 0;
+  let bestSad = sad0;
+  // Coarse step-2 search over [-6..6] x [-4..4]
+  for (let dy = -4; dy <= 4; dy += 2) {
+    for (let dx = -6; dx <= 6; dx += 2) {
+      if (dx === 0 && dy === 0) continue;
+      const s = evalSad(dx, dy);
+      if (s < bestSad) {
+        bestSad = s;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+  // Local +/-1 refinement around coarse winner
+  const baseDx = bestDx;
+  const baseDy = bestDy;
+  for (let oy = -1; oy <= 1; oy++) {
+    for (let ox = -1; ox <= 1; ox++) {
+      if (ox === 0 && oy === 0) continue;
+      const cx = baseDx + ox;
+      const cy = baseDy + oy;
+      if (cx < -6 || cx > 6 || cy < -4 || cy > 4) continue;
+      const s = evalSad(cx, cy);
+      if (s < bestSad) {
+        bestSad = s;
+        bestDx = cx;
+        bestDy = cy;
+      }
+    }
+  }
+  if (bestSad < sad0 * 0.7 && bestSad < 0.065) {
+    return { dx: bestDx, dy: bestDy };
+  }
+  return { dx: 0, dy: 0 };
 }
 
 export function normalizeDepthMap(
@@ -569,15 +763,35 @@ export function normalizeDepthMap(
     }
 
     if (spatialSmooth && width >= 3 && height >= 3) {
-      smoothNormalizedDepthInPlace(frameBuf, width, height);
+      smoothNormalizedDepthInPlace(frameBuf, width, height, curRgb);
     }
 
     if (prevSmoothed) {
+      const pan =
+        motionAdaptive && activePrevRgb && curRgb
+          ? estimateGlobalPanShift(curRgb, activePrevRgb, width, height)
+          : { dx: 0, dy: 0 };
+      const hasPan = pan.dx !== 0 || pan.dy !== 0;
+
       for (let i = 0; i < count; i++) {
         const shaped = frameBuf[i];
-        let alpha = emaAlpha;
-        if (motionAdaptive) {
-          const delta = Math.abs(shaped - prevSmoothed[i]);
+        let prevIdx = i;
+        let outOfPanBounds = false;
+        if (hasPan) {
+          const x = i % width;
+          const y = (i / width) | 0;
+          const px = x - pan.dx;
+          const py = y - pan.dy;
+          if (px < 0 || px >= width || py < 0 || py >= height) {
+            outOfPanBounds = true;
+          } else {
+            prevIdx = py * width + px;
+          }
+        }
+        const prevVal = prevSmoothed[prevIdx];
+        let alpha = outOfPanBounds ? 1.0 : emaAlpha;
+        if (motionAdaptive && !outOfPanBounds) {
+          const delta = Math.abs(shaped - prevVal);
           if (delta <= 0.035) {
             alpha = Math.max(0.1, emaAlpha * 0.45);
           } else if (delta >= 0.22) {
@@ -595,9 +809,10 @@ export function normalizeDepthMap(
           // (zero residual previous-frame depth ghosting) while keeping truly static pixels calm.
           if (activePrevRgb && curRgb) {
             const o = i * 3;
-            const dr = Math.abs(curRgb[o] - activePrevRgb[o]);
-            const dg = Math.abs(curRgb[o + 1] - activePrevRgb[o + 1]);
-            const db = Math.abs(curRgb[o + 2] - activePrevRgb[o + 2]);
+            const op = prevIdx * 3;
+            const dr = Math.abs(curRgb[o] - activePrevRgb[op]);
+            const dg = Math.abs(curRgb[o + 1] - activePrevRgb[op + 1]);
+            const db = Math.abs(curRgb[o + 2] - activePrevRgb[op + 2]);
             const rgbDelta = Math.max(dr, dg, db);
             if (rgbDelta >= 16) {
               alpha = 1.0;
@@ -608,7 +823,7 @@ export function normalizeDepthMap(
               alpha = Math.max(0.1, emaAlpha * 0.45);
             }
           } else if (activePrevLuma && curLuma) {
-            const lumaDelta = Math.abs(curLuma[i] - activePrevLuma[i]);
+            const lumaDelta = Math.abs(curLuma[i] - activePrevLuma[prevIdx]);
             if (lumaDelta >= 16) {
               alpha = 1.0;
             } else if (lumaDelta >= 8) {
@@ -619,7 +834,7 @@ export function normalizeDepthMap(
             }
           }
         }
-        const blended = alpha * shaped + (1 - alpha) * prevSmoothed[i];
+        const blended = alpha * shaped + (1 - alpha) * prevVal;
         smoothed[i] = blended;
         const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
         depthU8[i] = q16 >> 8;

@@ -3,10 +3,12 @@ import {
   DEFAULT_MODEL_BASE_URL,
   DEFAULT_SR_MODEL_BASE_URL,
   DEFAULT_SR_MODEL_ID,
+  DEPTH_MODEL_CATALOG,
+  SR_MODEL_CATALOG,
 } from './model_cache';
-import type { ExtensionSettings } from './types';
+import type { DepthModelId, ExtensionSettings, SrModelId } from './types';
 
-export const CURRENT_SETTINGS_VERSION = 10;
+export const CURRENT_SETTINGS_VERSION = 11;
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: CURRENT_SETTINGS_VERSION,
@@ -39,6 +41,15 @@ export async function getSettings(): Promise<ExtensionSettings> {
     ...raw,
   };
   const savedVer = raw.settingsVersion ?? 0;
+  const safeDepthModel: DepthModelId =
+    merged.depthModel in DEPTH_MODEL_CATALOG ? merged.depthModel : DEFAULT_DEPTH_MODEL_ID;
+  const safeSrModel: SrModelId =
+    merged.srModel in SR_MODEL_CATALOG
+      ? merged.srModel
+      : (merged.srModel as string) === 'apisr-2x'
+        ? 'realesr-general-x4v3'
+        : DEFAULT_SR_MODEL_ID;
+
   // Automatically migrate pre-v9 persisted settings to the clinical zero-dizziness tune
   // (2.7m / 68°x48° FOV, ~0.84° total vergence span, ~0.03 D foreground VAC, true stereo floor).
   if (savedVer < 9) {
@@ -59,13 +70,19 @@ export async function getSettings(): Promise<ExtensionSettings> {
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;
   }
-  // v9 -> v10: turn off experimental S=2 multi-frame by default (prevents DA3 cross-view
-  // residual ghosts on dynamic video) while preserving user model & comfort settings.
-  if (savedVer < CURRENT_SETTINGS_VERSION) {
+  // v9..v10 -> v11: migrate to commercial-licensed DA-V2 Small default (+8 pt VR depth score)
+  // and sanitize any previously persisted non-commercial model IDs.
+  if (
+    savedVer < CURRENT_SETTINGS_VERSION ||
+    safeDepthModel !== merged.depthModel ||
+    safeSrModel !== merged.srModel
+  ) {
     const migrated: ExtensionSettings = {
       ...merged,
       settingsVersion: CURRENT_SETTINGS_VERSION,
       temporalMultiFrame: false,
+      depthModel: savedVer < 11 && safeDepthModel === 'v3-small' ? DEFAULT_DEPTH_MODEL_ID : safeDepthModel,
+      srModel: safeSrModel,
     };
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;

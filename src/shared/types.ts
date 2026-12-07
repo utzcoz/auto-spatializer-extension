@@ -2,19 +2,17 @@ export type VideoResolutionPreset = 'fast' | 'balanced' | 'quality';
 export type PreviewMode = 'parallax' | 'sbs' | 'anaglyph';
 export type DepthPreset = 'subtle' | 'cinema' | 'portrait' | 'popout' | 'extreme';
 export type DepthModelId =
+  | 'v2-small-fp16'
+  | 'v2-small-q4'
+  | 'moge2-vits'
+  | 'distill-small'
   | 'v3-small'
   | 'v3-small-fp16'
   | 'v3-small-q8'
-  | 'v3-base'
-  | 'v2-small-q4'
-  | 'v2-small-fp16'
-  | 'v2-base-q4f16'
-  | 'v2-base-fp16'
-  | 'v2-large-q4f16';
+  | 'v3-base';
 export type SrModelId =
-  | 'realesr-general-x4v3'
-  | 'apisr-2x'
   | 'swin2sr-realworld-4x'
+  | 'realesr-general-x4v3'
   | 'swin2sr-classical-2x'
   | 'swin2sr-light-2x';
 export type SuperResolutionMode = 'off' | 'gpu' | 'ai';

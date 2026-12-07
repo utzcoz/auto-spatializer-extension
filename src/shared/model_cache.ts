@@ -13,10 +13,18 @@ export interface DepthModelSpec {
   /** Tensor rank expected by the ONNX model: 4 = [1,3,H,W] (V2), 5 = [1,1,3,H,W] (V3). */
   inputRank: 4 | 5;
   /**
-   * Output polarity: 'disparity' = larger is closer (V2);
-   * 'depth' = positive ray depth z where smaller is closer (V3 -> 1/z).
+   * Output polarity: 'disparity' = larger is closer (V2 / Distill);
+   * 'depth' = positive ray depth z where smaller is closer (V3 / MoGe-2 -> 1/z).
    */
   outputKind: 'disparity' | 'depth';
+  /** Input normalization convention: 'imagenet' (default) or 'zero-one' ([0,1] RGB for MoGe-2). */
+  inputNorm?: 'imagenet' | 'zero-one';
+  /** Optional fixed square input resolution required by models with static pos embeddings (e.g. 518). */
+  fixedInputSize?: number;
+  /** Optional specialized graph adapter ('moge2' takes image + num_tokens, outputs points + mask). */
+  modelKind?: 'standard' | 'moge2';
+  /** Commercial-safe upstream license identifier (Apache-2.0, MIT, BSD-3-Clause). */
+  license: 'Apache-2.0' | 'MIT';
   /** Whether the ONNX graph contains FP16 WebGPU ops requiring adapter `shader-f16`. */
   requiresWebGpuF16?: boolean;
 }
@@ -30,15 +38,74 @@ export interface SrModelSpec {
   scale: 2 | 4;
   padMultiple: number;
   approxMB: number;
+  license: 'Apache-2.0' | 'BSD-3-Clause';
 }
 
-export const DEFAULT_DEPTH_MODEL_ID: DepthModelId = 'v3-small';
+export const DEFAULT_DEPTH_MODEL_ID: DepthModelId = 'v2-small-fp16';
 export const DEFAULT_SR_MODEL_ID: SrModelId = 'swin2sr-realworld-4x';
 
 export const DEPTH_MODEL_CATALOG: Record<DepthModelId, DepthModelSpec> = {
+  'v2-small-fp16': {
+    id: 'v2-small-fp16',
+    label: 'Depth Anything V2 Small (FP16 · Best Live VR · ~48 MB)',
+    shortLabel: 'V2-Small FP16',
+    familyLabel: 'Depth Anything V2',
+    baseUrl: 'https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/resolve/main/onnx',
+    graphFile: 'model_fp16.onnx',
+    dataFile: 'model_fp16.onnx_data',
+    approxMB: 48.2,
+    inputRank: 4,
+    outputKind: 'disparity',
+    license: 'Apache-2.0',
+    requiresWebGpuF16: true,
+  },
+  'v2-small-q4': {
+    id: 'v2-small-q4',
+    label: 'Depth Anything V2 Small (Q4 · Fast Universal · ~26 MB)',
+    shortLabel: 'V2-Small Q4',
+    familyLabel: 'Depth Anything V2',
+    baseUrl: 'https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/resolve/main/onnx',
+    graphFile: 'model_q4.onnx',
+    dataFile: 'model_q4.onnx_data',
+    approxMB: 26.3,
+    inputRank: 4,
+    outputKind: 'disparity',
+    license: 'Apache-2.0',
+  },
+  'moge2-vits': {
+    id: 'moge2-vits',
+    label: 'MoGe-2 ViT-S Metric + Sky Mask (MIT · Ultra Calm · ~141 MB)',
+    shortLabel: 'MoGe-2 ViT-S',
+    familyLabel: 'MoGe-2',
+    baseUrl: 'https://huggingface.co/Ruicheng/moge-2-vits-normal-onnx/resolve/main',
+    graphFile: 'model.onnx',
+    dataFile: '',
+    approxMB: 140.9,
+    inputRank: 4,
+    outputKind: 'depth',
+    inputNorm: 'zero-one',
+    modelKind: 'moge2',
+    license: 'MIT',
+  },
+  'distill-small': {
+    id: 'distill-small',
+    label: 'Distill-Any-Depth Small (518px · Crisp Photos · ~99 MB)',
+    shortLabel: 'Distill Small',
+    familyLabel: 'Distill-Any-Depth',
+    baseUrl:
+      'https://huggingface.co/FuryTMP/Distill-Any-Depth-Small-onnx/resolve/main/' +
+      'Distill%20Any%20Depth%20Small',
+    graphFile: 'model.onnx',
+    dataFile: '',
+    approxMB: 99.0,
+    inputRank: 4,
+    outputKind: 'disparity',
+    fixedInputSize: 518,
+    license: 'MIT',
+  },
   'v3-small': {
     id: 'v3-small',
-    label: 'Depth Anything V3 Small (FP32 · Best Live VR · ~101 MB)',
+    label: 'Depth Anything V3 Small (FP32 · Multi-View · ~101 MB)',
     shortLabel: 'V3-Small',
     familyLabel: 'Depth Anything V3',
     baseUrl: 'https://huggingface.co/onnx-community/depth-anything-v3-small/resolve/main/onnx',
@@ -47,6 +114,7 @@ export const DEPTH_MODEL_CATALOG: Record<DepthModelId, DepthModelSpec> = {
     approxMB: 100.5,
     inputRank: 5,
     outputKind: 'depth',
+    license: 'Apache-2.0',
   },
   'v3-small-fp16': {
     id: 'v3-small-fp16',
@@ -59,6 +127,7 @@ export const DEPTH_MODEL_CATALOG: Record<DepthModelId, DepthModelSpec> = {
     approxMB: 50.5,
     inputRank: 5,
     outputKind: 'depth',
+    license: 'Apache-2.0',
     requiresWebGpuF16: true,
   },
   'v3-small-q8': {
@@ -72,10 +141,11 @@ export const DEPTH_MODEL_CATALOG: Record<DepthModelId, DepthModelSpec> = {
     approxMB: 27.6,
     inputRank: 5,
     outputKind: 'depth',
+    license: 'Apache-2.0',
   },
   'v3-base': {
     id: 'v3-base',
-    label: 'Depth Anything V3 Base (FP32 · Ultra 3D · ~394 MB)',
+    label: 'Depth Anything V3 Base (FP32 · High Detail · ~394 MB)',
     shortLabel: 'V3-Base',
     familyLabel: 'Depth Anything V3',
     baseUrl: 'https://huggingface.co/onnx-community/depth-anything-v3-base/resolve/main/onnx',
@@ -84,97 +154,14 @@ export const DEPTH_MODEL_CATALOG: Record<DepthModelId, DepthModelSpec> = {
     approxMB: 393.6,
     inputRank: 5,
     outputKind: 'depth',
-  },
-  'v2-small-q4': {
-    id: 'v2-small-q4',
-    label: 'Depth Anything V2 Small (Q4 · Fast · ~26 MB)',
-    shortLabel: 'V2-Small Q4',
-    familyLabel: 'Depth Anything V2',
-    baseUrl: 'https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/resolve/main/onnx',
-    graphFile: 'model_q4.onnx',
-    dataFile: 'model_q4.onnx_data',
-    approxMB: 26.3,
-    inputRank: 4,
-    outputKind: 'disparity',
-  },
-  'v2-small-fp16': {
-    id: 'v2-small-fp16',
-    label: 'Depth Anything V2 Small (FP16 · Crisp · ~48 MB)',
-    shortLabel: 'V2-Small FP16',
-    familyLabel: 'Depth Anything V2',
-    baseUrl: 'https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/resolve/main/onnx',
-    graphFile: 'model_fp16.onnx',
-    dataFile: 'model_fp16.onnx_data',
-    approxMB: 48.2,
-    inputRank: 4,
-    outputKind: 'disparity',
-    requiresWebGpuF16: true,
-  },
-  'v2-base-q4f16': {
-    id: 'v2-base-q4f16',
-    label: 'Depth Anything V2 Base (Q4F16 · High · ~72 MB)',
-    shortLabel: 'V2-Base Q4F16',
-    familyLabel: 'Depth Anything V2',
-    baseUrl: 'https://huggingface.co/onnx-community/depth-anything-v2-base-ONNX/resolve/main/onnx',
-    graphFile: 'model_q4f16.onnx',
-    dataFile: 'model_q4f16.onnx_data',
-    approxMB: 72.3,
-    inputRank: 4,
-    outputKind: 'disparity',
-    requiresWebGpuF16: true,
-  },
-  'v2-base-fp16': {
-    id: 'v2-base-fp16',
-    label: 'Depth Anything V2 Base (FP16 · High VR · ~187 MB)',
-    shortLabel: 'V2-Base FP16',
-    familyLabel: 'Depth Anything V2',
-    baseUrl: 'https://huggingface.co/onnx-community/depth-anything-v2-base-ONNX/resolve/main/onnx',
-    graphFile: 'model_fp16.onnx',
-    dataFile: 'model_fp16.onnx_data',
-    approxMB: 187.4,
-    inputRank: 4,
-    outputKind: 'disparity',
-    requiresWebGpuF16: true,
-  },
-  'v2-large-q4f16': {
-    id: 'v2-large-q4f16',
-    label: 'Depth Anything V2 Large (Q4F16 · Max 335M · ~231 MB)',
-    shortLabel: 'V2-Large Q4F16',
-    familyLabel: 'Depth Anything V2',
-    baseUrl: 'https://huggingface.co/onnx-community/depth-anything-v2-large-ONNX/resolve/main/onnx',
-    graphFile: 'model_q4f16.onnx',
-    dataFile: 'model_q4f16.onnx_data',
-    approxMB: 230.6,
-    inputRank: 4,
-    outputKind: 'disparity',
-    requiresWebGpuF16: true,
+    license: 'Apache-2.0',
   },
 };
 
 export const SR_MODEL_CATALOG: Record<SrModelId, SrModelSpec> = {
-  'realesr-general-x4v3': {
-    id: 'realesr-general-x4v3',
-    label: 'Real-ESRGAN General 4x (Fast · ~4.9 MB)',
-    shortLabel: 'Real-ESRGAN 4x',
-    baseUrl: 'https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main',
-    file: 'realesr-general-x4v3.onnx',
-    scale: 4,
-    padMultiple: 4,
-    approxMB: 4.9,
-  },
-  'apisr-2x': {
-    id: 'apisr-2x',
-    label: 'APISR RRDB-GAN 2x (FP16 · Real Video · ~8.6 MB)',
-    shortLabel: 'APISR 2x',
-    baseUrl: 'https://huggingface.co/Xenova/2x_APISR_RRDB_GAN_generator-onnx/resolve/main/onnx',
-    file: 'model_fp16.onnx',
-    scale: 2,
-    padMultiple: 4,
-    approxMB: 8.6,
-  },
   'swin2sr-realworld-4x': {
     id: 'swin2sr-realworld-4x',
-    label: 'Swin2SR RealWorld 4x BSRGAN (FP16 · ~27 MB)',
+    label: 'Swin2SR RealWorld 4x BSRGAN (Apache-2.0 · ~27 MB)',
     shortLabel: 'Swin2SR 4x',
     baseUrl:
       'https://huggingface.co/onnx-community/swin2SR-realworld-sr-x4-64-bsrgan-psnr-ONNX/resolve/main/onnx',
@@ -182,26 +169,40 @@ export const SR_MODEL_CATALOG: Record<SrModelId, SrModelSpec> = {
     scale: 4,
     padMultiple: 8,
     approxMB: 27.0,
+    license: 'Apache-2.0',
+  },
+  'realesr-general-x4v3': {
+    id: 'realesr-general-x4v3',
+    label: 'Real-ESRGAN General 4x (BSD-3-Clause · Fast · ~4.9 MB)',
+    shortLabel: 'Real-ESRGAN 4x',
+    baseUrl: 'https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main',
+    file: 'realesr-general-x4v3.onnx',
+    scale: 4,
+    padMultiple: 4,
+    approxMB: 4.9,
+    license: 'BSD-3-Clause',
   },
   'swin2sr-classical-2x': {
     id: 'swin2sr-classical-2x',
-    label: 'Swin2SR Classical 2x (FP16 · High Detail · ~31 MB)',
+    label: 'Swin2SR Classical 2x (Apache-2.0 · High Detail · ~31 MB)',
     shortLabel: 'Swin2SR 2x',
     baseUrl: 'https://huggingface.co/Xenova/swin2SR-classical-sr-x2-64/resolve/main/onnx',
     file: 'model_fp16.onnx',
     scale: 2,
     padMultiple: 8,
     approxMB: 30.9,
+    license: 'Apache-2.0',
   },
   'swin2sr-light-2x': {
     id: 'swin2sr-light-2x',
-    label: 'Swin2SR Lightweight 2x (FP16 · Fast · ~7.2 MB)',
+    label: 'Swin2SR Lightweight 2x (Apache-2.0 · Fast · ~7.2 MB)',
     shortLabel: 'Swin2SR Lite',
     baseUrl: 'https://huggingface.co/Xenova/swin2SR-lightweight-x2-64/resolve/main/onnx',
     file: 'model_fp16.onnx',
     scale: 2,
     padMultiple: 8,
     approxMB: 7.2,
+    license: 'Apache-2.0',
   },
 };
 
@@ -233,11 +234,12 @@ export function getDepthModelSpec(modelId?: DepthModelId | string): DepthModelSp
 }
 
 /**
- * Selects the optimal depth model ID for the active GPU capabilities.
- * When using the default `v3-small` (FP32 ~101 MB) without a custom mirror on a WebGPU
- * GPU with `shader-f16` support (e.g. Steam Frame / modern desktop GPUs), transparently
- * promotes to `v3-small-fp16` (~51 MB, 2x lower VRAM bandwidth & ~1.5x faster live video
- * depth inference) unless `v3-small-fp16` previously failed on WebGPU.
+ * Selects the optimal commercial depth model ID for the active GPU capabilities:
+ * - Default `v2-small-fp16` (~48 MB, Apache-2.0) runs at full speed on `shader-f16` WebGPU
+ *   and automatically resolves to `v2-small-q4` (~26 MB, Apache-2.0) on non-F16 / WASM CPUs
+ *   or if `v2-small-fp16` previously failed on WebGPU.
+ * - Explicit `v3-small` (~101 MB, Apache-2.0) auto-promotes to `v3-small-fp16` (~51 MB) on
+ *   `shader-f16` WebGPU GPUs when no custom mirror is set.
  */
 export function resolveOptimalDepthModelId(
   requestedId: DepthModelId | undefined,
@@ -248,6 +250,12 @@ export function resolveOptimalDepthModelId(
   },
 ): DepthModelId {
   const baseId = getDepthModelSpec(requestedId).id;
+  if (baseId === 'v2-small-fp16') {
+    if (!options.supportsWebGpuF16 || options.failedModels?.has('v2-small-fp16')) {
+      return 'v2-small-q4';
+    }
+    return baseId;
+  }
   if (baseId !== 'v3-small' || !options.supportsWebGpuF16) {
     return baseId;
   }

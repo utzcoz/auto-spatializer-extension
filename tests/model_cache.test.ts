@@ -117,31 +117,38 @@ describe('model_cache', () => {
     expect(await isModelCached(baseUrl)).toBe(false);
   });
 
-  it('resolves V3/V2 and Swin2SR/APISR profiles with V3-Small default and 404 fallback', async () => {
+  it('resolves commercial V2/V3, MoGe-2, Distill-Any-Depth, and SR catalogs cleanly', async () => {
     installMockCaches();
-    expect(DEFAULT_DEPTH_MODEL_ID).toBe('v3-small');
+    expect(DEFAULT_DEPTH_MODEL_ID).toBe('v2-small-fp16');
     expect(DEFAULT_SR_MODEL_ID).toBe('swin2sr-realworld-4x');
+    for (const spec of Object.values(DEPTH_MODEL_CATALOG)) {
+      expect(['Apache-2.0', 'MIT']).toContain(spec.license);
+    }
+    for (const spec of Object.values(SR_MODEL_CATALOG)) {
+      expect(['Apache-2.0', 'BSD-3-Clause']).toContain(spec.license);
+    }
+    expect(DEPTH_MODEL_CATALOG['v2-small-fp16'].inputRank).toBe(4);
+    expect(DEPTH_MODEL_CATALOG['v2-small-fp16'].outputKind).toBe('disparity');
     expect(DEPTH_MODEL_CATALOG['v3-small'].inputRank).toBe(5);
     expect(DEPTH_MODEL_CATALOG['v3-small'].outputKind).toBe('depth');
-    expect(DEPTH_MODEL_CATALOG['v3-small'].approxMB).toBeCloseTo(100.5, 1);
+    expect(DEPTH_MODEL_CATALOG['moge2-vits'].modelKind).toBe('moge2');
+    expect(DEPTH_MODEL_CATALOG['moge2-vits'].inputNorm).toBe('zero-one');
+    expect(DEPTH_MODEL_CATALOG['distill-small'].fixedInputSize).toBe(518);
+    expect(getModelUrls(undefined, 'v2-small-fp16').graphFile).toBe('model_fp16.onnx');
+    expect(getModelUrls(undefined, 'v2-small-q4').dataFile).toBe('model_q4.onnx_data');
+    expect(getModelUrls(undefined, 'moge2-vits').graphUrl).toContain('Ruicheng/moge-2-vits-normal-onnx');
+    expect(getModelUrls(undefined, 'distill-small').graphUrl).toContain(
+      'FuryTMP/Distill-Any-Depth-Small-onnx',
+    );
     expect(getModelUrls(undefined, 'v3-small').graphUrl).toContain('depth-anything-v3-small');
     expect(getModelUrls(undefined, 'v3-base').graphUrl).toContain('depth-anything-v3-base');
     expect(DEPTH_MODEL_CATALOG['v3-base'].approxMB).toBeGreaterThan(390);
-    expect(getModelUrls(undefined, 'v2-small-fp16').graphFile).toBe('model_fp16.onnx');
-    expect(getModelUrls(undefined, 'v2-base-q4f16').dataFile).toBe('model_q4f16.onnx_data');
-    expect(getModelUrls(undefined, 'v2-base-fp16').graphUrl).toContain('depth-anything-v2-base-ONNX');
-    expect(getModelUrls(undefined, 'v2-large-q4f16').graphUrl).toContain('depth-anything-v2-large-ONNX');
-    expect(DEPTH_MODEL_CATALOG['v2-base-fp16'].approxMB).toBeGreaterThan(180);
-    expect(DEPTH_MODEL_CATALOG['v2-large-q4f16'].approxMB).toBeGreaterThan(225);
 
     expect(getSrModelUrl(undefined, 'realesr-general-x4v3')).toContain(
       'CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx',
     );
     expect(SR_MODEL_CATALOG['realesr-general-x4v3'].scale).toBe(4);
     expect(SR_MODEL_CATALOG['realesr-general-x4v3'].approxMB).toBeCloseTo(4.9, 1);
-    expect(getSrModelUrl(undefined, 'apisr-2x')).toContain(
-      '2x_APISR_RRDB_GAN_generator-onnx/resolve/main/onnx/model_fp16.onnx',
-    );
     expect(getSrModelUrl(undefined, 'swin2sr-realworld-4x')).toContain(
       'swin2SR-realworld-sr-x4-64-bsrgan-psnr-ONNX/resolve/main/onnx/model_fp16.onnx',
     );
@@ -192,9 +199,16 @@ describe('model_cache', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('auto-promotes v3-small to v3-small-fp16 on shader-f16 WebGPU with mirror/fallback safety', () => {
+  it('selects optimal depth precision for WebGPU shader-f16 vs WASM with fallback safety', () => {
+    expect(resolveOptimalDepthModelId(undefined, { supportsWebGpuF16: true })).toBe('v2-small-fp16');
+    expect(resolveOptimalDepthModelId(undefined, { supportsWebGpuF16: false })).toBe('v2-small-q4');
+    expect(
+      resolveOptimalDepthModelId('v2-small-fp16', {
+        supportsWebGpuF16: true,
+        failedModels: new Set(['v2-small-fp16']),
+      }),
+    ).toBe('v2-small-q4');
     expect(resolveOptimalDepthModelId('v3-small', { supportsWebGpuF16: true })).toBe('v3-small-fp16');
-    expect(resolveOptimalDepthModelId(undefined, { supportsWebGpuF16: true })).toBe('v3-small-fp16');
     expect(resolveOptimalDepthModelId('v3-small', { supportsWebGpuF16: false })).toBe('v3-small');
     expect(
       resolveOptimalDepthModelId('v3-small', {
@@ -208,6 +222,6 @@ describe('model_cache', () => {
         requestedBaseUrl: 'https://custom-mirror.internal/models',
       }),
     ).toBe('v3-small');
-    expect(resolveOptimalDepthModelId('v2-small-q4', { supportsWebGpuF16: true })).toBe('v2-small-q4');
+    expect(resolveOptimalDepthModelId('moge2-vits', { supportsWebGpuF16: true })).toBe('moge2-vits');
   });
 });

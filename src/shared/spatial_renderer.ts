@@ -370,18 +370,30 @@ void main() {
     return;
   }
 
-  vec2 cands[12] = vec2[12](
-    vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0),
+  vec2 coarseCands[12] = vec2[12](
     vec2(-2.0, 0.0), vec2(2.0, 0.0), vec2(0.0, -2.0), vec2(0.0, 2.0),
-    vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0)
+    vec2(-4.0, 0.0), vec2(4.0, 0.0), vec2(0.0, -4.0), vec2(0.0, 4.0),
+    vec2(-2.0, -2.0), vec2(2.0, -2.0), vec2(-2.0, 2.0), vec2(2.0, 2.0)
   );
   vec2 bestOff = vec2(0.0);
   float bestSad = sad0;
   for (int i = 0; i < 12; i++) {
-    float s = patchSad(uv, cands[i] * uFlowTexel);
+    float s = patchSad(uv, coarseCands[i] * uFlowTexel);
     if (s < bestSad) {
       bestSad = s;
-      bestOff = cands[i];
+      bestOff = coarseCands[i];
+    }
+  }
+  vec2 refineBase = bestOff;
+  vec2 fineCands[4] = vec2[4](
+    vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)
+  );
+  for (int i = 0; i < 4; i++) {
+    vec2 cand = clamp(refineBase + fineCands[i], vec2(-4.0), vec2(4.0));
+    float s = patchSad(uv, cand * uFlowTexel);
+    if (s < bestSad) {
+      bestSad = s;
+      bestOff = cand;
     }
   }
 
@@ -391,7 +403,7 @@ void main() {
   float conf = smoothstep(0.032, 0.085, sad0) *
                smoothstep(0.62, 0.28, ratio) *
                smoothstep(0.14, 0.06, bestSad);
-  vec2 enc = 0.5 + 0.5 * (bestOff * 0.5) * conf;
+  vec2 enc = 0.5 + 0.5 * (bestOff * 0.25) * conf;
   outColor = vec4(clamp(enc, 0.0, 1.0), conf, 1.0);
 }
 `;
@@ -418,12 +430,8 @@ uniform vec2 uDepthTexel;
 uniform vec4 uCropRect;
 out vec4 outColor;
 
-float sampleRawDepth(vec2 uv) {
-  vec2 advUv = uv;
-  if (uHasFlow > 0.5) {
-    vec2 flow = (texture(uFlowTex, uv).rg - 0.5) * 2.0 * uMaxFlowUv;
-    advUv = clamp(uv - flow, 0.0, 1.0);
-  }
+float sampleRawDepth(vec2 uv, vec2 flow) {
+  vec2 advUv = clamp(uv - flow, 0.0, 1.0);
   float cur = texture(uDepthTex, advUv).r;
   if (uDepthLerp >= 0.999) {
     return cur;
@@ -443,14 +451,17 @@ vec2 toColorUv(vec2 uv) {
 
 void main() {
   vec2 uv = clamp(vUv, 0.0, 1.0);
-  float dC = sampleRawDepth(uv);
+  // Sample flow once per guided-depth texel so all JBU and background taps share a
+  // single coherent advection vector (saves 28 fetches/texel and avoids boundary smear).
+  vec2 flow = (uHasFlow > 0.5) ? ((texture(uFlowTex, uv).rg - 0.5) * 2.0 * uMaxFlowUv) : vec2(0.0);
+  float dC = sampleRawDepth(uv, flow);
   vec3 cC = texture(uColorTex, toColorUv(uv)).rgb;
 
   // 13-tap RGB-guided joint bilateral filter:
   // - Spatial radii: 1.15x depthTexel (8-ring) + 2.2x depthTexel (4-cardinal)
-  // - Color kernel exp(-|ΔRGB|^2 * 38.0): cuts weight to <0.005 across sharp color boundaries
-  //   so hair/skin/shirt silhouettes never bleed depth into adjacent background walls.
-  // - Depth range kernel exp(-|Δd| * 14.0): preserves sharp occlusion discontinuities.
+  // - Color kernel exp(-|ΔRGB|^2 * 22.0): locks depth onto real hair/shoulder contours
+  //   without amplifying video compression macroblocks into jagged silhouette aliasing.
+  // - Depth range kernel: preserves sharp occlusion discontinuities.
   vec2 r1 = uDepthTexel * 1.15;
   vec2 r2 = uDepthTexel * 2.2;
   vec2 offsets[12] = vec2[12](
@@ -471,11 +482,9 @@ void main() {
 
   for (int i = 0; i < 12; i++) {
     vec2 nuv = clamp(uv + offsets[i], 0.0, 1.0);
-    float dn = sampleRawDepth(nuv);
+    float dn = sampleRawDepth(nuv, flow);
     vec3 cn = texture(uColorTex, toColorUv(nuv)).rgb;
     vec3 dc = cn - cC;
-    // Smooth RGB-guided kernel (22.0) snaps depth onto real hair/shoulder contours without
-    // amplifying video compression macroblocks into jagged silhouette aliasing.
     float wC = exp(-dot(dc, dc) * 22.0);
     float wD = mix(0.45, 1.0, exp(-abs(dn - dC) * 10.0));
     float w = sWeights[i] * wC * wD;
@@ -501,8 +510,8 @@ void main() {
     vec2(0.0, -1.0), vec2(0.0, 1.0)
   );
   for (int i = 0; i < 8; i++) {
-    minNbr = min(minNbr, sampleRawDepth(clamp(uv + bgDirs[i] * rBg1, 0.0, 1.0)));
-    minNbr = min(minNbr, sampleRawDepth(clamp(uv + bgDirs[i] * rBg2, 0.0, 1.0)));
+    minNbr = min(minNbr, sampleRawDepth(clamp(uv + bgDirs[i] * rBg1, 0.0, 1.0), flow));
+    minNbr = min(minNbr, sampleRawDepth(clamp(uv + bgDirs[i] * rBg2, 0.0, 1.0), flow));
   }
 
   float fgOverhang = max(0.0, guidedDepth - minNbr);
@@ -551,40 +560,59 @@ void main() {
   }
 
   float bgDepth = g.b;
-  // Pass 0 searches near genuine background (2.5 & 6.5 texels) with steep inverse-square
-  // distance weighting so each side of a subject strictly inherits its own adjacent wall/lamp
-  // instead of blending opposite sides into a flat muddy halo.
-  // Pass 1 propagates clean filled background deeper behind wider overhangs (6.5 & 15.0 texels)
-  // while preserving already high-confidence Pass-0 pixels near the silhouette edge!
+  // Pass 0 performs directional horizontal ray-marching first (nearest valid background left
+  // and right at 1.5, 3.5, 6.5, 10.5 texels) so vertical architectural structures (doorframes,
+  // columns, walls) continue crisply up to the silhouette without isotropic blur; Pass 1 then
+  // propagates filled regions deeper behind wide overhangs while preserving crisp Pass-0 edges.
+  vec3 colSum = vec3(0.0);
+  float wSum = 0.0;
+
+  if (uPassIndex < 0.5) {
+    float steps[4] = float[4](1.5, 3.5, 6.5, 10.5);
+    for (int side = -1; side <= 1; side += 2) {
+      float fSide = float(side);
+      for (int s = 0; s < 4; s++) {
+        float rad = steps[s];
+        vec2 nuv = clamp(uv + vec2(fSide * rad * uTexel.x, 0.0), 0.0, 1.0);
+        vec4 gn = texture(uGuidedDepthTex, nuv);
+        float depthExcess = max(0.0, gn.r - bgDepth);
+        float wDepth = exp(-depthExcess * 34.0);
+        float wBg = 1.0 - gn.a * 0.92;
+        float wValid = wDepth * wBg;
+        if (wValid > 0.25) {
+          vec4 sn = sampleSrc(nuv);
+          float wDist = 2.4 / (0.25 + rad * rad * 0.18);
+          colSum += sn.rgb * (wValid * wDist);
+          wSum += wValid * wDist;
+          break;
+        }
+      }
+    }
+  }
+
   float rA = mix(2.5, 6.5, uPassIndex);
   float rB = mix(6.5, 15.0, uPassIndex);
-
-  vec2 dirs[10] = vec2[10](
+  vec2 dirs[8] = vec2[8](
     vec2(-1.0, 0.0), vec2(1.0, 0.0),
-    vec2(-1.6, 0.0), vec2(1.6, 0.0),
     vec2(-1.0, -0.35), vec2(1.0, -0.35),
     vec2(-1.0, 0.35), vec2(1.0, 0.35),
     vec2(0.0, -0.9), vec2(0.0, 0.9)
   );
+  float fallbackScale = (uPassIndex < 0.5 && wSum > 0.2) ? 0.18 : 1.0;
 
-  vec3 colSum = vec3(0.0);
-  float wSum = 0.0;
-
-  for (int i = 0; i < 10; i++) {
+  for (int i = 0; i < 8; i++) {
     vec2 dir = dirs[i];
-    // Strongly favor horizontal background continuation (stereo & head parallax are horizontal).
-    float horizBias = (i < 4) ? 1.6 : ((i < 8) ? 0.9 : 0.45);
+    float horizBias = (i < 2) ? 1.5 : ((i < 6) ? 0.85 : 0.45);
     for (int ring = 0; ring < 2; ring++) {
       float rad = (ring == 0) ? rA : rB;
       vec2 nuv = clamp(uv + dir * rad * uTexel, 0.0, 1.0);
       vec4 gn = texture(uGuidedDepthTex, nuv);
       vec4 sn = sampleSrc(nuv);
-      // Strictly reject foreground pixels (depth > bgDepth): exp(-0.30 * 32) < 0.0001.
       float depthExcess = max(0.0, gn.r - bgDepth);
       float wDepth = exp(-depthExcess * 32.0);
       float wConf = mix(1.0 - gn.a * 0.9, max(0.02, sn.a), uPassIndex);
       float wDist = horizBias / (0.25 + rad * rad * 0.14);
-      float w = wDepth * wConf * wDist;
+      float w = wDepth * wConf * wDist * fallbackScale;
       colSum += sn.rgb * w;
       wSum += w;
     }
@@ -654,6 +682,18 @@ void main() {
       if (gR.a > 0.14) maxNbrR = max(maxNbrR, gR.r);
       if (gU.a > 0.14) maxNbrR = max(maxNbrR, gU.r);
       if (gD.a > 0.14) maxNbrR = max(maxNbrR, gD.r);
+      // Check 4 diagonal neighbors only when no cardinal cliff was found so 45-degree
+      // silhouettes (slanted shoulders, walking limbs) never suffer triangular sawtooths.
+      if (maxNbrR - gInfo.r < 0.08) {
+        vec4 gUL = texture(uGuidedDepthTex, clamp(aUv + vec2(-gs.x, -gs.y), 0.0, 1.0));
+        vec4 gUR = texture(uGuidedDepthTex, clamp(aUv + vec2( gs.x, -gs.y), 0.0, 1.0));
+        vec4 gDL = texture(uGuidedDepthTex, clamp(aUv + vec2(-gs.x,  gs.y), 0.0, 1.0));
+        vec4 gDR = texture(uGuidedDepthTex, clamp(aUv + vec2( gs.x,  gs.y), 0.0, 1.0));
+        if (gUL.a > 0.14) maxNbrR = max(maxNbrR, gUL.r);
+        if (gUR.a > 0.14) maxNbrR = max(maxNbrR, gUR.r);
+        if (gDL.a > 0.14) maxNbrR = max(maxNbrR, gDL.r);
+        if (gDR.a > 0.14) maxNbrR = max(maxNbrR, gDR.r);
+      }
       float cliffLift = smoothstep(0.05, 0.14, maxNbrR - gInfo.r);
       rawDepth = mix(gInfo.r, maxNbrR, cliffLift);
     }
@@ -4145,7 +4185,7 @@ export class SpatialRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.flowFieldTex);
     gl.uniform1i(this.uJbuFlowTexLoc, 13);
     gl.uniform1f(this.uJbuHasFlow, this.hasFlowRef ? 1.0 : 0.0);
-    gl.uniform2f(this.uJbuMaxFlowUv, 2 / FLOW_FBO_W, 2 / FLOW_FBO_H);
+    gl.uniform2f(this.uJbuMaxFlowUv, 4 / FLOW_FBO_W, 4 / FLOW_FBO_H);
     gl.uniform1f(this.uJbuDepthLerp, depthLerp);
     gl.uniform2f(this.uJbuDepthTexel, this.depthTexel[0], this.depthTexel[1]);
     gl.uniform4f(

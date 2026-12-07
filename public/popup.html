@@ -167,7 +167,7 @@
 
     <div class="card">
       <div class="row">
-        <strong id="depth-model-heading">Depth Model Cache (~101 MB)</strong>
+        <strong id="depth-model-heading">Depth Model Cache (~48 MB)</strong>
         <div style="display:flex; gap:6px;">
           <button type="button" class="primary" id="preload-model">Download</button>
           <button type="button" id="clear-cache">Clear</button>
@@ -176,15 +176,14 @@
       <div class="row">
         <label for="depth-model">Spatializer Model</label>
         <select id="depth-model">
-          <option value="v3-small" selected>V3 Small FP32 (~101 MB · Best Live VR)</option>
+          <option value="v2-small-fp16" selected>V2 Small FP16 (~48 MB · Best Live VR)</option>
+          <option value="v2-small-q4">V2 Small Q4 (~26 MB · Fast Universal)</option>
+          <option value="moge2-vits">MoGe-2 ViT-S (~141 MB · Ultra Calm)</option>
+          <option value="distill-small">Distill-Any-Depth Small (~99 MB · Crisp Photos)</option>
+          <option value="v3-small">V3 Small FP32 (~101 MB · Multi-View)</option>
           <option value="v3-small-fp16">V3 Small FP16 (~51 MB · Fast WebGPU)</option>
           <option value="v3-small-q8">V3 Small INT8 (~28 MB · Fast CPU/WASM)</option>
-          <option value="v3-base">V3 Base FP32 (~394 MB · Ultra 3D)</option>
-          <option value="v2-base-fp16">V2 Base FP16 (~187 MB · High VR)</option>
-          <option value="v2-large-q4f16">V2 Large Q4F16 (~231 MB · Max 335M)</option>
-          <option value="v2-base-q4f16">V2 Base Q4F16 (~72 MB · High)</option>
-          <option value="v2-small-fp16">V2 Small FP16 (~48 MB · Crisp)</option>
-          <option value="v2-small-q4">V2 Small Q4 (~26 MB · Fast)</option>
+          <option value="v3-base">V3 Base FP32 (~394 MB · High Detail)</option>
         </select>
       </div>
       <div class="hint">
@@ -201,7 +200,6 @@
         <select id="sr-model">
           <option value="swin2sr-realworld-4x" selected>Swin2SR 4x RealWorld (~27 MB · Best)</option>
           <option value="realesr-general-x4v3">Real-ESRGAN General 4x (~4.9 MB · Fast 4x)</option>
-          <option value="apisr-2x">APISR 2x FP16 (~8.6 MB · Fast Video)</option>
           <option value="swin2sr-classical-2x">Swin2SR 2x Classical (~31 MB)</option>
           <option value="swin2sr-light-2x">Swin2SR 2x Light FP16 (~7.2 MB)</option>
         </select>

@@ -8,8 +8,10 @@ import {
   type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
+  resizeFloat32Bilinear,
   resizeRgbU8,
   rgbaToNchwFloat32,
+  rgbaToNchwUnitFloat32,
   rgbU8ToRgbaClamped,
   type TemporalDepthState,
   uint8ToBase64,
@@ -237,15 +239,17 @@ async function getSession(
       );
     } catch (fp16Err) {
       if (
-        activeSpec.id === 'v3-small-fp16' &&
-        (requestedDepthModel ?? DEFAULT_DEPTH_MODEL_ID) === 'v3-small'
+        (activeSpec.id === 'v3-small-fp16' &&
+          (requestedDepthModel ?? DEFAULT_DEPTH_MODEL_ID) === 'v3-small') ||
+        activeSpec.id === 'v2-small-fp16'
       ) {
+        const fallbackId = activeSpec.id === 'v2-small-fp16' ? 'v2-small-q4' : 'v3-small';
         console.warn(
-          '[AutoSpatializer] Auto-promoted v3-small-fp16 fetch failed; falling back to v3-small FP32:',
+          `[AutoSpatializer] ${activeSpec.id} fetch failed; falling back to ${fallbackId}:`,
           fp16Err,
         );
-        webgpuFailedModels.add('v3-small-fp16');
-        activeSpec = getDepthModelSpec('v3-small');
+        webgpuFailedModels.add(activeSpec.id);
+        activeSpec = getDepthModelSpec(fallbackId);
         loadRes = await loadDepthModelFiles(
           baseUrl,
           (progress) => {
@@ -471,15 +475,28 @@ async function runDepthInference(
       const pixelCount = width * height;
       traceEnd(decodeSpan);
 
-      const needed = 3 * pixelCount;
+      const spec = getDepthModelSpec(effectiveModelId);
+      const inferW = spec.fixedInputSize ?? width;
+      const inferH = spec.fixedInputSize ?? height;
+      let inferRgba = rgba;
+      if (inferW !== width || inferH !== height) {
+        const srcRgb = curRgb ?? extractRgbU8(rgba, width, height);
+        const scaledRgb = resizeRgbU8(srcRgb, width, height, inferW, inferH);
+        inferRgba = rgbU8ToRgbaClamped(scaledRgb, inferW, inferH);
+      }
+
+      const inferPixels = inferW * inferH;
+      const needed = 3 * inferPixels;
       if (!reusableInputBuf || reusableInputBuf.length < needed) {
         reusableInputBuf = new Float32Array(needed);
       }
       const nchwSpan = traceStart('AS:ort.rgbaToNchw', 'AutoSpatializer: Inference');
-      const inputData = rgbaToNchwFloat32(rgba, width, height, reusableInputBuf);
+      const inputData =
+        spec.inputNorm === 'zero-one'
+          ? rgbaToNchwUnitFloat32(inferRgba, inferW, inferH, reusableInputBuf)
+          : rgbaToNchwFloat32(inferRgba, inferW, inferH, reusableInputBuf);
       traceEnd(nchwSpan);
 
-      const spec = getDepthModelSpec(effectiveModelId);
       const prevState = isVideo ? temporalStates.get(sessionId) : null;
       const rgbStats =
         isVideo && curRgb && prevState?.rgb && prevState.rgb.length === pixelCount * 3
@@ -496,6 +513,7 @@ async function runDepthInference(
         isVideo &&
           activeBackend === 'webgpu' &&
           spec.inputRank === 5 &&
+          !spec.fixedInputSize &&
           payload.temporalMultiFrame === true &&
           !multiFrameUnsupportedModels.has(spec.id) &&
           !hardRgbCut &&
@@ -511,6 +529,7 @@ async function runDepthInference(
 
       let usedMultiFrame = false;
       let inputTensor: ort.Tensor;
+      let numTokensTensor: ort.Tensor | undefined;
       if (canTryMultiFrame && prevMf) {
         const mfNeeded = needed * 2;
         if (!reusableMultiFrameBuf || reusableMultiFrameBuf.length < mfNeeded) {
@@ -519,19 +538,32 @@ async function runDepthInference(
         const mfView = reusableMultiFrameBuf.subarray(0, mfNeeded);
         mfView.set(prevMf.nchw, 0);
         mfView.set(inputData, needed);
-        inputTensor = new ort.Tensor('float32', mfView, [1, 2, 3, height, width]);
+        inputTensor = new ort.Tensor('float32', mfView, [1, 2, 3, inferH, inferW]);
         usedMultiFrame = true;
       } else {
-        const inputDims = spec.inputRank === 5 ? [1, 1, 3, height, width] : [1, 3, height, width];
+        const inputDims = spec.inputRank === 5 ? [1, 1, 3, inferH, inferW] : [1, 3, inferH, inferW];
         inputTensor = new ort.Tensor('float32', inputData, inputDims);
       }
+      const isMoge2 = spec.modelKind === 'moge2';
+      if (isMoge2) {
+        const tokens = isVideo ? 400n : 800n;
+        numTokensTensor = new ort.Tensor('int64', BigInt64Array.from([tokens]), []);
+      }
       const inputName = session.inputNames[0] ?? 'pixel_values';
-      const outputName = session.outputNames.includes('predicted_depth')
-        ? 'predicted_depth'
-        : (session.outputNames[0] ?? 'predicted_depth');
+      const outputName = isMoge2
+        ? 'points'
+        : session.outputNames.includes('predicted_depth')
+          ? 'predicted_depth'
+          : (session.outputNames[0] ?? 'predicted_depth');
+      const requestedOutputs = isMoge2 ? ['points', 'mask'] : [outputName];
+      const buildFeeds = (inKey: string): Record<string, ort.Tensor> =>
+        isMoge2 && numTokensTensor
+          ? { [inKey]: inputTensor, num_tokens: numTokensTensor }
+          : { [inKey]: inputTensor };
 
       let outputs: Record<string, ort.Tensor>;
       let outTensor: ort.Tensor | undefined;
+      let maskTensor: ort.Tensor | undefined;
       let depthU8: Uint8Array;
       let depth16: Uint8Array;
       let sceneCut = false;
@@ -541,14 +573,14 @@ async function runDepthInference(
         const runT0 = performance.now();
         try {
           try {
-            outputs = await session.run({ [inputName]: inputTensor }, [outputName]);
+            outputs = await session.run(buildFeeds(inputName), requestedOutputs);
           } catch (err) {
             if (usedMultiFrame) {
               // Some community V3 exports fix num_images=1; fall back transparently to S=1.
               multiFrameUnsupportedModels.add(spec.id);
               usedMultiFrame = false;
               (inputTensor as { dispose?: () => void }).dispose?.();
-              inputTensor = new ort.Tensor('float32', inputData, [1, 1, 3, height, width]);
+              inputTensor = new ort.Tensor('float32', inputData, [1, 1, 3, inferH, inferW]);
               outputs = await session.run({ [inputName]: inputTensor }, [outputName]);
             } else if (backend === 'webgpu' && !webgpuFailedModels.has(spec.id)) {
               console.warn(
@@ -561,10 +593,14 @@ async function runDepthInference(
               const fallback = await getSession(modelBaseUrl, modelId);
               activeBackend = fallback.backend;
               const fbIn = fallback.session.inputNames[0] ?? inputName;
-              const fbOut = fallback.session.outputNames.includes('predicted_depth')
-                ? 'predicted_depth'
-                : (fallback.session.outputNames[0] ?? outputName);
-              outputs = await fallback.session.run({ [fbIn]: inputTensor }, [fbOut]);
+              const fbOuts = isMoge2
+                ? ['points', 'mask']
+                : [
+                    fallback.session.outputNames.includes('predicted_depth')
+                      ? 'predicted_depth'
+                      : (fallback.session.outputNames[0] ?? outputName),
+                  ];
+              outputs = await fallback.session.run(buildFeeds(fbIn), fbOuts);
             } else {
               throw err;
             }
@@ -581,32 +617,46 @@ async function runDepthInference(
           }
         }
 
-        const outName =
-          activeBackend === backend
+        const outName = isMoge2
+          ? 'points'
+          : activeBackend === backend
             ? outputName
             : (await getSession(modelBaseUrl, modelId)).session.outputNames.includes('predicted_depth')
               ? 'predicted_depth'
               : ((await getSession(modelBaseUrl, modelId)).session.outputNames[0] ?? outputName);
         outTensor = outputs[outName] ?? outputs[outputName];
+        maskTensor = isMoge2 ? outputs.mask : undefined;
         if (!outTensor) {
           throw new Error(`Missing output tensor "${outName}"`);
         }
 
         const fullOutput = outTensor.data as Float32Array;
-        const rawModelOutput =
-          usedMultiFrame && fullOutput.length >= pixelCount * 2
-            ? fullOutput.subarray(pixelCount, pixelCount * 2)
-            : fullOutput;
-        // Depth Anything V3 predicts positive ray depth z (smaller = closer); convert to
-        // physically proportional optical disparity (1/z) with asymmetric floorZ damping so
-        // brief near-corner intrusions cannot make the room breathe.
+        let rawModelOutput: Float32Array;
+        let validMask: Float32Array | undefined;
+        if (isMoge2) {
+          const zArr = new Float32Array(pixelCount);
+          for (let i = 0; i < pixelCount; i++) {
+            zArr[i] = fullOutput[i * 3 + 2];
+          }
+          rawModelOutput = zArr;
+          validMask = maskTensor ? (maskTensor.data as Float32Array) : undefined;
+        } else if (inferW !== width || inferH !== height) {
+          rawModelOutput = resizeFloat32Bilinear(fullOutput, inferW, inferH, width, height);
+        } else {
+          rawModelOutput =
+            usedMultiFrame && fullOutput.length >= pixelCount * 2
+              ? fullOutput.subarray(pixelCount, pixelCount * 2)
+              : fullOutput;
+        }
+        // Depth Anything V3 & MoGe-2 predict positive ray depth z (smaller = closer); convert
+        // to physically proportional optical disparity (1/z) with asymmetric floorZ damping.
         const floorState: LinearDepthFloorState = {
           prevFloorZ: isVideo ? prevState?.floorZ : undefined,
           skipDamping: !isVideo || hardRgbCut,
         };
         const rawDisparity =
           spec.outputKind === 'depth'
-            ? convertLinearDepthToDisparity(rawModelOutput, pixelCount, undefined, floorState)
+            ? convertLinearDepthToDisparity(rawModelOutput, pixelCount, undefined, floorState, validMask)
             : rawModelOutput;
         const emaAlpha = isVideo ? (payload.comfortMode === false ? 0.32 : 0.24) : 0;
         const normSpan = traceStart('AS:ort.normalizeDepth', 'AutoSpatializer: Inference');
@@ -658,7 +708,9 @@ async function runDepthInference(
         }
       } finally {
         (inputTensor as { dispose?: () => void }).dispose?.();
+        (numTokensTensor as { dispose?: () => void } | undefined)?.dispose?.();
         (outTensor as { dispose?: () => void } | undefined)?.dispose?.();
+        (maskTensor as { dispose?: () => void } | undefined)?.dispose?.();
       }
 
       const encSpan = traceStart('AS:ort.encodeDepthBase64', 'AutoSpatializer: Inference');

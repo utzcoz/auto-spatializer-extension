@@ -5,13 +5,16 @@ import {
   computeModelDimensions,
   computeRgbSceneStats,
   convertLinearDepthToDisparity,
+  estimateGlobalPanShift,
   extractLumaU8,
   extractRgbU8,
   type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
+  resizeFloat32Bilinear,
   resizeRgbU8,
   rgbaToNchwFloat32,
+  rgbaToNchwUnitFloat32,
   rgbU8ToRgbaClamped,
   uint8ToBase64,
   unpackDepth16ToFloat32,
@@ -418,5 +421,48 @@ describe('base64 and raw RGB transport helpers', () => {
     expect(rgba.length).toBe(16);
     expect(Array.from(rgba.slice(0, 4))).toEqual([255, 0, 0, 255]);
     expect(Array.from(rgba.slice(12, 16))).toEqual([255, 255, 255, 255]);
+
+    const unit = rgbaToNchwUnitFloat32(rgba, 2, 2);
+    expect(unit[0]).toBeCloseTo(1, 5);
+    expect(unit[4]).toBeCloseTo(0, 5);
+    expect(unit[5]).toBeCloseTo(1, 5);
+
+    const f32 = new Float32Array([0, 1, 0, 1]);
+    const f32Down = resizeFloat32Bilinear(f32, 2, 2, 1, 1);
+    expect(f32Down[0]).toBeCloseTo(0.5, 4);
+  });
+
+  it('estimates global camera pan shift and suppresses MoGe-2 sky mask pixels', () => {
+    const w = 32;
+    const h = 32;
+    const prev = new Uint8Array(w * h * 3);
+    const cur = new Uint8Array(w * h * 3);
+    const pattern = (x: number, y: number): [number, number, number] => [
+      Math.round(127 + 90 * Math.sin(x * 0.45) * Math.cos(y * 0.35)),
+      Math.round(127 + 80 * Math.cos(x * 0.3 + y * 0.4)),
+      Math.round(127 + 70 * Math.sin((x + y) * 0.5)),
+    ];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const [r0, g0, b0] = pattern(x, y);
+        const [r1, g1, b1] = pattern(x - 3, y + 1);
+        const o = (y * w + x) * 3;
+        prev[o] = r0;
+        prev[o + 1] = g0;
+        prev[o + 2] = b0;
+        cur[o] = r1;
+        cur[o + 1] = g1;
+        cur[o + 2] = b1;
+      }
+    }
+    const shift = estimateGlobalPanShift(cur, prev, w, h);
+    expect(shift).toEqual({ dx: 3, dy: -1 });
+
+    // MoGe-2 sky mask zeros invalid sky pixels cleanly while preserving valid foreground disparity.
+    const z = new Float32Array([1.0, 2.0, 0.5, 5.0]);
+    const mask = new Float32Array([0.95, 0.9, 0.05, 0.85]);
+    const disp = convertLinearDepthToDisparity(z, 4, undefined, undefined, mask);
+    expect(disp[0]).toBeCloseTo(1.0, 4);
+    expect(disp[2]).toBe(0);
   });
 });
