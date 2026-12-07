@@ -67,14 +67,15 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(res.metrics.desktopNativeUtilRatio).toBe(1);
     expect(res.metrics.androidNativeUtilRatio).toBe(1);
 
-    // 7. Sub-pixel silhouette anti-aliasing & 1px confetti suppression
+    // 7. Sub-pixel silhouette anti-aliasing, unconditional cliff rejection & confetti suppression
     const aa = report.categories.silhouetteAntiAliasing;
     expect(aa.passed).toBe(true);
     expect(aa.metrics.smoothFaceAlpha).toBeGreaterThanOrEqual(0.99);
     expect(aa.metrics.cliffStretchAlpha).toBeLessThanOrEqual(0.02);
+    expect(aa.metrics.outerCliffTriangleAlpha).toBeLessThanOrEqual(0.01);
     expect(aa.metrics.confettiIslandAlpha).toBeLessThanOrEqual(0.05);
-    expect(aa.metrics.maxSinglePixelAlphaStep).toBeLessThanOrEqual(0.78);
-    expect(aa.metrics.intermediateAaSamples).toBeGreaterThanOrEqual(1);
+    expect(aa.metrics.maxSinglePixelAlphaStep).toBeLessThanOrEqual(0.62);
+    expect(aa.metrics.intermediateAaSamples).toBeGreaterThanOrEqual(2);
 
     // 8. 480p -> 720p/1080p upscaling quality & strict anti-ringing fidelity
     const up = report.categories.videoUpscalingQuality;

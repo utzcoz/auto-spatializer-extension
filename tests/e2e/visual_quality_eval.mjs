@@ -313,53 +313,106 @@ function estimateHorizontalStereoShiftPx(img, ex0, ey0, ex1, ey1, maxShift = 22)
  *      If the spatializer adds jagged sawtooth cutouts or double-edge seams when viewed
  *      from a stereo/parallax angle, `aliasExcessRatio` rises immediately!
  */
+function downsampleHalfUniform(img) {
+  const nw = Math.floor(img.width / 2);
+  const nh = Math.floor(img.height / 2);
+  const rgba = new Uint8Array(nw * nh * 4);
+  for (let y = 0; y < nh; y++) {
+    for (let x = 0; x < nw; x++) {
+      const i00 = (y * 2 * img.width + x * 2) * 4;
+      const i10 = i00 + 4;
+      const i01 = ((y * 2 + 1) * img.width + x * 2) * 4;
+      const i11 = i01 + 4;
+      const o = (y * nw + x) * 4;
+      rgba[o] = (img.rgba[i00] + img.rgba[i10] + img.rgba[i01] + img.rgba[i11] + 2) >> 2;
+      rgba[o + 1] = (img.rgba[i00 + 1] + img.rgba[i10 + 1] + img.rgba[i01 + 1] + img.rgba[i11 + 1] + 2) >> 2;
+      rgba[o + 2] = (img.rgba[i00 + 2] + img.rgba[i10 + 2] + img.rgba[i01 + 2] + img.rgba[i11 + 2] + 2) >> 2;
+      rgba[o + 3] = 255;
+    }
+  }
+  return { width: nw, height: nh, rgba };
+}
+
+function cropSbsLeftEyeCenterBand(img) {
+  const nw = Math.floor(img.width / 2);
+  const nh = Math.floor(img.height / 2);
+  const y0 = Math.floor((img.height - nh) / 2);
+  const rgba = new Uint8Array(nw * nh * 4);
+  for (let y = 0; y < nh; y++) {
+    const srcOff = (y0 + y) * img.width * 4;
+    rgba.set(img.rgba.subarray(srcOff, srcOff + nw * 4), y * nw * 4);
+  }
+  return { width: nw, height: nh, rgba };
+}
+
 function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = false) {
-  const w = isSbs ? Math.floor(shiftedImg.width / 2) : shiftedImg.width;
-  const h = shiftedImg.height;
-  const cw = centerImg.width;
-  const ch = centerImg.height;
+  // In desktop SBS mode, each eye renders the 16:9 theater screen at exact 0.5x width AND
+  // 0.5x height centered vertically (letterboxed inside 640x720). Cropping the middle 640x360
+  // band of the SBS left eye and comparing against a 2x2 downsampled 640x360 mono reference
+  // yields exact 1:1 coordinate alignment with zero black-letterbox contamination!
+  const refImg = isSbs && centerImg.width >= shiftedImg.width ? downsampleHalfUniform(centerImg) : centerImg;
+  const tgtImg = isSbs ? cropSbsLeftEyeCenterBand(shiftedImg) : shiftedImg;
+  const w = tgtImg.width;
+  const h = tgtImg.height;
+  const cw = refImg.width;
+  const ch = refImg.height;
   const [bx0, by0, bx1, by1] = bboxNorm;
 
-  // 1. Scanline contour 2nd-derivative roughness along left & right silhouette strips
-  const yStart = clamp(Math.floor(h * (by0 + 0.08)), 6, h - 7);
-  const yEnd = clamp(Math.floor(h * Math.min(0.92, by1 - 0.06)), yStart + 16, h - 6);
-
-  const measureSideContour = (xCenterFrac) => {
-    const xMin = clamp(Math.floor(w * (xCenterFrac - 0.06)), 4, w - 5);
-    const xMax = clamp(Math.ceil(w * (xCenterFrac + 0.06)), xMin + 8, w - 5);
+  // 1. Scanline contour 2nd-derivative roughness + rolling-median spike protrusion detector
+  //    along left & right silhouette strips (±6.5% tightly tracks true hair/shoulder/sleeve
+  //    contours and catches 3..40px periodic mesh-row sawtooth spikes per side).
+  const measureSideContour = (im, widthLim, heightLim, xCenterFrac, sideSign) => {
+    const ys = clamp(Math.floor(heightLim * (by0 + 0.04)), 6, heightLim - 7);
+    const ye = clamp(Math.floor(heightLim * Math.min(0.92, by1 - 0.02)), ys + 16, heightLim - 6);
+    const xMin = clamp(Math.floor(widthLim * (xCenterFrac - 0.065)), 4, widthLim - 5);
+    const xMax = clamp(Math.ceil(widthLim * (xCenterFrac + 0.065)), xMin + 8, widthLim - 5);
     const xs = [];
-    for (let y = yStart; y < yEnd; y++) {
+    for (let y = ys; y < ye; y++) {
       let bestX = -1;
       let bestGrad = 0;
       for (let x = xMin; x <= xMax; x++) {
-        // Compute horizontal gradient across a 2px window for sub-pixel edge localization
-        const g = Math.abs(lumaAt(shiftedImg, x + 1, y) - lumaAt(shiftedImg, x - 1, y));
+        const g = Math.abs(lumaAt(im, x + 1, y) - lumaAt(im, x - 1, y));
         if (g > bestGrad) {
           bestGrad = g;
           bestX = x;
         }
       }
       if (bestGrad >= 18 && bestX >= 0) {
-        // Parabolic sub-pixel peak refinement
-        const gL = Math.abs(lumaAt(shiftedImg, bestX, y) - lumaAt(shiftedImg, bestX - 2, y));
-        const gR = Math.abs(lumaAt(shiftedImg, bestX + 2, y) - lumaAt(shiftedImg, bestX, y));
+        const gL = Math.abs(lumaAt(im, bestX, y) - lumaAt(im, bestX - 2, y));
+        const gR = Math.abs(lumaAt(im, bestX + 2, y) - lumaAt(im, bestX, y));
         const denom = 2 * (gL - 2 * bestGrad + gR);
         const sub = Math.abs(denom) > 1e-3 ? clamp((gL - gR) / denom, -0.5, 0.5) : 0;
         xs.push({ y, x: bestX + sub });
       }
     }
     const curvs = [];
-    let spikeSteps = 0;
+    let sawSteps = 0;
+    let spikeProtrusions = 0;
+    let maxSpikePx = 0;
     for (let i = 1; i < xs.length - 1; i++) {
       if (xs[i].y === xs[i - 1].y + 1 && xs[i + 1].y === xs[i].y + 1) {
-        // Ignore genuine background jumps > 8px (e.g. hair gap onto bright window);
-        // focus on local 1.5..7px jagged sawtooth / staircase ripples on continuous contour.
         const d1 = Math.abs(xs[i].x - xs[i - 1].x);
         const d2 = Math.abs(xs[i + 1].x - xs[i].x);
         if (d1 < 8 && d2 < 8) {
           const curv = Math.abs(xs[i + 1].x - 2 * xs[i].x + xs[i - 1].x);
           curvs.push(curv);
-          if (curv > 1.75) spikeSteps++;
+          if (curv > 1.75) sawSteps++;
+        }
+      }
+      // 9-scanline rolling median catches periodic 3..30px triangular mesh sawtooth spikes!
+      const win = [];
+      for (let k = Math.max(0, i - 4); k <= Math.min(xs.length - 1, i + 4); k++) {
+        if (Math.abs(xs[k].y - xs[i].y) <= 5) win.push(xs[k].x);
+      }
+      if (win.length >= 5) {
+        const med = percentile(win, 0.5);
+        // Scale threshold proportionally to horizontal width so 640px half-SBS eyes and 1280px
+        // mono/orbit views measure the exact same physical spike fraction (0.23%..3.1% width).
+        const sx = widthLim / 1280;
+        const outward = (xs[i].x - med) * sideSign;
+        if (outward > 3.0 * sx && outward < 40.0 * sx) {
+          spikeProtrusions++;
+          if (outward / sx > maxSpikePx) maxSpikePx = outward / sx;
         }
       }
     }
@@ -367,14 +420,25 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
       samples: curvs.length,
       meanCurvPx: mean(curvs),
       p90CurvPx: percentile(curvs, 0.9),
-      sawtoothFrac: curvs.length > 0 ? spikeSteps / curvs.length : 0,
+      sawtoothFrac: curvs.length > 0 ? sawSteps / curvs.length : 0,
+      spikeProtrusionFrac: xs.length > 0 ? spikeProtrusions / xs.length : 0,
+      maxSpikePx,
     };
   };
 
-  const leftSide = measureSideContour(bx0);
-  const rightSide = measureSideContour(bx1);
+  const centerLeft = measureSideContour(refImg, cw, ch, bx0, -1);
+  const centerRight = measureSideContour(refImg, cw, ch, bx1, 1);
+  const leftSide = measureSideContour(tgtImg, w, h, bx0, -1);
+  const rightSide = measureSideContour(tgtImg, w, h, bx1, 1);
   const meanCurvPx = (leftSide.meanCurvPx + rightSide.meanCurvPx) / 2;
   const sawtoothFrac = (leftSide.sawtoothFrac + rightSide.sawtoothFrac) / 2;
+  const leftSpikeExcess = (leftSide.spikeProtrusionFrac + 0.015) / (centerLeft.spikeProtrusionFrac + 0.015);
+  const rightSpikeExcess =
+    (rightSide.spikeProtrusionFrac + 0.015) / (centerRight.spikeProtrusionFrac + 0.015);
+  const spikeProtrusionFrac = Math.max(leftSide.spikeProtrusionFrac, rightSide.spikeProtrusionFrac);
+  // Worst-side excess prevents a clean occluding edge from masking a spiky disoccluded edge.
+  const spikeProtrusionExcess = Math.max(leftSpikeExcess, rightSpikeExcess);
+  const maxSpikePx = Math.max(leftSide.maxSpikePx, rightSide.maxSpikePx);
 
   // 2. Compare high-frequency sawtooth/checkerboard Laplacian energy in the ±6% silhouette
   //    bands of the shifted (stereo/orbit) view vs the clean center-eye frame.
@@ -406,61 +470,56 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     return sumHf / Math.max(1, cnt);
   };
 
-  const centerHf = bandHighFreqEnergy(centerImg, cw, ch);
-  const shiftedHf = bandHighFreqEnergy(shiftedImg, w, h);
+  const centerHf = bandHighFreqEnergy(refImg, cw, ch);
+  const shiftedHf = bandHighFreqEnergy(tgtImg, w, h);
   const aliasExcessRatio = shiftedHf / Math.max(0.5, centerHf);
 
   // 3. Dedicated Rim Artifact Detectors (Confetti Speckles, Horizontal Comb-Streaks,
-  //    and Binary 1px Hard-Step Staircases) compared directly against the clean center frame!
-  const measureRimArtifacts = (im, widthLim, heightLim) => {
+  //    and Binary 1px Hard-Step Staircases) evaluated PER SIDE so a clean occluding side
+  //    never masks a smeared or torn disoccluded side!
+  const measureSideRimArtifacts = (im, widthLim, heightLim, xCenterFrac) => {
     let pinholeCount = 0;
     let streakTearCount = 0;
     let hardStepCount = 0;
     let strongEdgeCount = 0;
     let rimPixels = 0;
-    const bands = [
-      [bx0 - 0.045, bx0 + 0.045],
-      [bx1 - 0.045, bx1 + 0.045],
-    ];
-    for (const [f0, f1] of bands) {
-      const xa = clamp(Math.floor(widthLim * f0), 4, widthLim - 5);
-      const xb = clamp(Math.ceil(widthLim * f1), xa + 2, widthLim - 5);
-      const ya = clamp(Math.floor(heightLim * (by0 + 0.08)), 4, heightLim - 5);
-      const yb = clamp(Math.floor(heightLim * Math.min(0.92, by1 - 0.05)), ya + 2, heightLim - 5);
-      for (let y = ya; y < yb; y++) {
-        for (let x = xa; x < xb; x++) {
-          const c = lumaAt(im, x, y);
-          const l1 = lumaAt(im, x - 1, y);
-          const r1 = lumaAt(im, x + 1, y);
-          const u1 = lumaAt(im, x, y - 1);
-          const d1 = lumaAt(im, x, y + 1);
-          const l2 = lumaAt(im, x - 2, y);
-          const r2 = lumaAt(im, x + 2, y);
-          const u2 = lumaAt(im, x, y - 2);
-          const d2 = lumaAt(im, x, y + 2);
-          const nbrMax = Math.max(l2, r2, u2, d2);
-          const nbrMin = Math.min(l2, r2, u2, d2);
-          // Isolated bright/dark confetti dot strictly outside surrounding 2px neighborhood
-          if (c > nbrMax + 24 || c < nbrMin - 24) {
-            pinholeCount++;
-          }
-          // Horizontal comb-streak tear: flat along horizontal scanline, sharp jump vertically
-          const gx = Math.abs(r1 - l1);
-          const gy = Math.abs(d1 - u1);
-          if (gy > 26 && gx < 9) {
-            streakTearCount++;
-          }
-          // Binary 1px hard-step staircase detector on high-contrast silhouette edges
-          const localSpan = Math.max(l2, l1, c, r1, r2) - Math.min(l2, l1, c, r1, r2);
-          if (localSpan >= 45) {
-            strongEdgeCount++;
-            const max1px = Math.max(Math.abs(c - l1), Math.abs(r1 - c));
-            if (max1px / localSpan > 0.78) {
-              hardStepCount++;
-            }
-          }
-          rimPixels++;
+    const xa = clamp(Math.floor(widthLim * (xCenterFrac - 0.065)), 4, widthLim - 5);
+    const xb = clamp(Math.ceil(widthLim * (xCenterFrac + 0.065)), xa + 2, widthLim - 5);
+    const ya = clamp(Math.floor(heightLim * (by0 + 0.04)), 4, heightLim - 5);
+    const yb = clamp(Math.floor(heightLim * Math.min(0.92, by1 - 0.02)), ya + 2, heightLim - 5);
+    for (let y = ya; y < yb; y++) {
+      for (let x = xa; x < xb; x++) {
+        const c = lumaAt(im, x, y);
+        const l1 = lumaAt(im, x - 1, y);
+        const r1 = lumaAt(im, x + 1, y);
+        const u1 = lumaAt(im, x, y - 1);
+        const d1 = lumaAt(im, x, y + 1);
+        const l2 = lumaAt(im, x - 2, y);
+        const r2 = lumaAt(im, x + 2, y);
+        const u2 = lumaAt(im, x, y - 2);
+        const d2 = lumaAt(im, x, y + 2);
+        const nbrMax = Math.max(l2, r2, u2, d2);
+        const nbrMin = Math.min(l2, r2, u2, d2);
+        // Isolated bright/dark confetti dot strictly outside surrounding 2px neighborhood
+        if (c > nbrMax + 24 || c < nbrMin - 24) {
+          pinholeCount++;
         }
+        // Horizontal comb-streak / rubber smear: flat along horizontal scanline, sharp jump vertically
+        const gx = Math.abs(r1 - l1);
+        const gy = Math.abs(d1 - u1);
+        if (gy > 22 && gx < 10) {
+          streakTearCount++;
+        }
+        // Binary 1px hard-step staircase detector on high-contrast silhouette edges
+        const localSpan = Math.max(l2, l1, c, r1, r2) - Math.min(l2, l1, c, r1, r2);
+        if (localSpan >= 45) {
+          strongEdgeCount++;
+          const max1px = Math.max(Math.abs(c - l1), Math.abs(r1 - c));
+          if (max1px / localSpan > 0.78) {
+            hardStepCount++;
+          }
+        }
+        rimPixels++;
       }
     }
     return {
@@ -470,23 +529,42 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     };
   };
 
-  const centerRim = measureRimArtifacts(centerImg, cw, ch);
-  const shiftedRim = measureRimArtifacts(shiftedImg, w, h);
-  const zipperPinholeFrac = shiftedRim.confettiFrac;
-  const confettiSpeckleExcess = (shiftedRim.confettiFrac + 0.0008) / (centerRim.confettiFrac + 0.0008);
-  const streakTearExcess = (shiftedRim.streakTearFrac + 0.002) / (centerRim.streakTearFrac + 0.002);
-  const hardStepExcess = (shiftedRim.hardStepFrac + 0.04) / (centerRim.hardStepFrac + 0.04);
+  const centerRimL = measureSideRimArtifacts(refImg, cw, ch, bx0);
+  const centerRimR = measureSideRimArtifacts(refImg, cw, ch, bx1);
+  const shiftedRimL = measureSideRimArtifacts(tgtImg, w, h, bx0);
+  const shiftedRimR = measureSideRimArtifacts(tgtImg, w, h, bx1);
+  const zipperPinholeFrac = Math.max(shiftedRimL.confettiFrac, shiftedRimR.confettiFrac);
+  const confettiSpeckleExcess = Math.max(
+    (shiftedRimL.confettiFrac + 0.0008) / (centerRimL.confettiFrac + 0.0008),
+    (shiftedRimR.confettiFrac + 0.0008) / (centerRimR.confettiFrac + 0.0008),
+  );
+  const streakTearExcess = Math.max(
+    (shiftedRimL.streakTearFrac + 0.003) / (centerRimL.streakTearFrac + 0.003),
+    (shiftedRimR.streakTearFrac + 0.003) / (centerRimR.streakTearFrac + 0.003),
+  );
+  const hardStepExcess = Math.max(
+    (shiftedRimL.hardStepFrac + 0.04) / (centerRimL.hardStepFrac + 0.04),
+    (shiftedRimR.hardStepFrac + 0.04) / (centerRimR.hardStepFrac + 0.04),
+  );
 
-  // Score 0..100: penalize contour sawtooth spikes, elevated diagonal alias energy,
-  // isolated rim confetti speckles, horizontal comb-streak tearing, and binary 1px hard steps.
+  // Score 0..100: penalize contour sawtooth spikes, mesh-triangle outward protrusions,
+  // elevated diagonal alias energy, rim confetti speckles, comb-streak tearing, and hard steps.
   const curvPenalty = clamp((meanCurvPx - 0.55) * 24, 0, 28);
   const sawPenalty = clamp((sawtoothFrac - 0.08) * 120, 0, 24);
+  const spikePenalty = clamp((spikeProtrusionExcess - 1.25) * 28, 0, 28);
   const hfPenalty = clamp((aliasExcessRatio - 1.08) * 65, 0, 24);
   const confettiPenalty = clamp((confettiSpeckleExcess - 1.2) * 35, 0, 25);
   const streakPenalty = clamp((streakTearExcess - 1.15) * 40, 0, 30);
   const hardStepPenalty = clamp((hardStepExcess - 1.12) * 35, 0, 20);
   const score = clamp(
-    100 - curvPenalty - sawPenalty - hfPenalty - confettiPenalty - streakPenalty - hardStepPenalty,
+    100 -
+      curvPenalty -
+      sawPenalty -
+      spikePenalty -
+      hfPenalty -
+      confettiPenalty -
+      streakPenalty -
+      hardStepPenalty,
     0,
     100,
   );
@@ -495,6 +573,9 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     score: Number(score.toFixed(1)),
     meanCurvPx: Number(meanCurvPx.toFixed(3)),
     sawtoothFrac: Number(sawtoothFrac.toFixed(3)),
+    spikeProtrusionFrac: Number(spikeProtrusionFrac.toFixed(4)),
+    spikeProtrusionExcess: Number(spikeProtrusionExcess.toFixed(3)),
+    maxSpikePx: Number(maxSpikePx.toFixed(1)),
     zipperPinholeFrac: Number(zipperPinholeFrac.toFixed(5)),
     confettiSpeckleExcess: Number(confettiSpeckleExcess.toFixed(3)),
     streakTearExcess: Number(streakTearExcess.toFixed(3)),
@@ -1184,11 +1265,14 @@ async function run() {
     await sleep(300);
     const portraitSbsGpu = await captureCanvas(ovPortrait.canvasId, '06_portrait_sbs_sr_gpu.png');
 
-    // Export 2x zoomed crops of the person's shoulder & hair silhouette for visual inspection
+    // Export 2x zoomed crops of both right & left orbit sleeves and SBS shoulder for inspection
     saveCropZoom(portraitOrbitR, 'zoom_portrait_orbitR_shoulder.png', 0.25, 0.14, 0.72, 0.76, 2);
+    saveCropZoom(portraitOrbitL, 'zoom_portrait_orbitL_sleeve.png', 0.22, 0.16, 0.7, 0.88, 2);
     saveCropZoom(portraitSbsGpu, 'zoom_portrait_sbsL_shoulder.png', 0.12, 0.14, 0.37, 0.76, 2);
 
-    const portraitBbox = [0.32, 0.14, 0.68, 0.96];
+    // Viewport-normalized silhouette bounds matching the actual rendered portrait coat & hair
+    // inside the theater screen (prevents measuring café bookshelves/windows instead of edges).
+    const portraitBbox = [0.39, 0.24, 0.61, 0.88];
     const portraitFgSbs = sbsRegionStats(portraitSbsGpu, 0.36, 0.2, 0.64, 0.85);
     const portraitBgSbs = sbsRegionStats(portraitSbsGpu, 0.08, 0.14, 0.24, 0.7);
     const portraitShiftFg = estimateHorizontalStereoShiftPx(portraitSbsGpu, 0.4, 0.25, 0.6, 0.72);
@@ -1543,7 +1627,8 @@ async function run() {
         );
       }
 
-      const frameAlias = measureSilhouetteAliasing(vidF0MonoGpu, sbsFrame, fMeta.personBboxNorm, true);
+      const aliasRefImg = fMeta.scene === 'cafe_portrait' ? portraitMonoGpu : vidF0MonoGpu;
+      const frameAlias = measureSilhouetteAliasing(aliasRefImg, sbsFrame, fMeta.personBboxNorm, true);
 
       perFrameResults.push({
         frame: frameIdx,
@@ -1713,6 +1798,13 @@ async function run() {
             portraitAliasSbsGpu.hardStepExcess,
           ).toFixed(3),
         ),
+        maxPortraitSpikeExcess: Number(
+          Math.max(
+            portraitAliasOrbitR.spikeProtrusionExcess,
+            portraitAliasOrbitL.spikeProtrusionExcess,
+          ).toFixed(3),
+        ),
+        minVideoAliasScore: Number(Math.min(...perFrameResults.map((r) => r.aliasScore)).toFixed(1)),
         meanWakeGhostRatio: Number(meanWakeGhostRatio.toFixed(3)),
         maxWakeGhostRatio: Number(maxWakeGhostRatio.toFixed(3)),
         postCutGhostRatio: Number(postCutGhostRatio.toFixed(3)),
@@ -1778,6 +1870,11 @@ async function run() {
       ) < 1.4,
       `Outline confetti speckle exceeded limit (R=${portraitAliasOrbitR.confettiSpeckleExcess}, ` +
         `L=${portraitAliasOrbitL.confettiSpeckleExcess}, SBS=${portraitAliasSbsGpu.confettiSpeckleExcess})`,
+    );
+    assert(
+      Math.max(portraitAliasOrbitR.spikeProtrusionExcess, portraitAliasOrbitL.spikeProtrusionExcess) < 1.8,
+      `Mesh-triangle sawtooth spike protrusion exceeded limit ` +
+        `(R=${portraitAliasOrbitR.spikeProtrusionExcess}, L=${portraitAliasOrbitL.spikeProtrusionExcess})`,
     );
     assert(ghostScore >= 75, `Moving-video residual ghost score too low (${ghostScore.toFixed(1)} < 75)`);
     assert(overallScore >= 82, `Overall visual quality score ${overallScore} < 82`);

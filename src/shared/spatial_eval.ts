@@ -5,6 +5,7 @@ import {
   applyGpuEasuRcasFilter,
   applyGpuFsr2PassFilter,
   computeContinuousTransitionStart,
+  computeJacobianUvDepthSlope,
   computePanelCanvasSize,
   computeRcasLobe,
   computeRgssSilhouetteCoverage,
@@ -96,6 +97,7 @@ export interface SpatializerEvaluationReport {
     silhouetteAntiAliasing: EvalCategoryResult<{
       smoothFaceAlpha: number;
       cliffStretchAlpha: number;
+      outerCliffTriangleAlpha: number;
       confettiIslandAlpha: number;
       maxSinglePixelAlphaStep: number;
       intermediateAaSamples: number;
@@ -913,30 +915,70 @@ export function evaluateXrMaxResolutionUtilization(): EvalCategories['xrMaxResol
 
 export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAntiAliasing'] {
   const smoothFaceAlpha = Number(
-    computeRgssSilhouetteCoverage(0.85, 0.84, [0.85, 0.84, 0.85, 0.84], 1.5, 0.02, 0.01).toFixed(4),
+    computeRgssSilhouetteCoverage(
+      0.85,
+      0.84,
+      [0.85, 0.84, 0.85, 0.84, 0.85, 0.84, 0.85, 0.84],
+      1.5,
+      0.02,
+      0.01,
+    ).toFixed(4),
   );
   const cliffStretchAlpha = Number(
-    computeRgssSilhouetteCoverage(0.55, 0.85, [0.85, 0.85, 0.85, 0.85], 60.0, 0.45, 0.35).toFixed(4),
+    computeRgssSilhouetteCoverage(
+      0.55,
+      0.85,
+      [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+      112.0,
+      0.45,
+      0.35,
+    ).toFixed(4),
   );
-  // Isolated 1px foreground confetti speckle surrounded by 4 background sub-samples must vanish.
+  // Regression gate for outer tips of a 40x horizontally stretched oblique cliff triangle
+  // (du=1/320 over 40px, dv=1/180 over 4px, Δdepth=0.70) where depthCliff == 0 AND
+  // interpolated vertexDepth matches bgDepth (0.15 == 0.15): exact 2x2 Jacobian UV slope
+  // MUST recover ~224 (not collapsed ~11.9!) and discard the entire stretched triangle.
+  const stretchedCliffUvSlope = computeJacobianUvDepthSlope(
+    0.7 / 40,
+    0.0,
+    1 / (320 * 40),
+    0.0,
+    0.0,
+    1 / (180 * 4),
+  );
+  const outerCliffTriangleAlpha = Number(
+    computeTwoLayerStretchAlpha(0.15, 0.15, stretchedCliffUvSlope, 0.0, 0.01).toFixed(4),
+  );
+  // Isolated 1px foreground confetti speckle surrounded by background sub-samples must vanish.
   const confettiIslandAlpha = Number(
-    computeRgssSilhouetteCoverage(0.85, 0.85, [0.15, 0.15, 0.15, 0.15], 2.0, 0.7, 0.65).toFixed(4),
+    computeRgssSilhouetteCoverage(
+      0.85,
+      0.85,
+      [0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15],
+      2.0,
+      0.7,
+      0.65,
+    ).toFixed(4),
   );
 
   // Sample a steep 0.85 -> 0.15 person outline (spanning 1.5 display pixels) across 1px steps
-  // and verify Tent-RGSS sub-pixel coverage produces a smooth anti-aliased ramp.
+  // and verify 8-tap Double-RGSS sub-pixel coverage produces a silky 2px+ anti-aliased ramp.
   const depthAt = (x: number): number => {
     const t = Math.max(0, Math.min(1, (x - 1.0) / 1.5));
     return 0.85 * (1 - t) + 0.15 * t;
   };
   const alphas: number[] = [];
-  for (let x = 0; x <= 4; x++) {
+  for (let x = 0; x <= 5; x++) {
     const dC = depthAt(x);
-    const subs: [number, number, number, number] = [
-      depthAt(x + 0.28),
-      depthAt(x - 0.28),
-      depthAt(x + 0.72),
-      depthAt(x - 0.72),
+    const subs: [number, number, number, number, number, number, number, number] = [
+      depthAt(x + 0.18),
+      depthAt(x - 0.18),
+      depthAt(x + 0.45),
+      depthAt(x - 0.45),
+      depthAt(x + 0.46),
+      depthAt(x - 0.46),
+      depthAt(x + 1.08),
+      depthAt(x - 1.08),
     ];
     const localFw = Math.abs(depthAt(x + 0.5) - depthAt(x - 0.5));
     alphas.push(computeRgssSilhouetteCoverage(0.85, dC, subs, 1.5, 0.6, localFw));
@@ -944,7 +986,7 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   let maxSinglePixelAlphaStep = 0;
   let intermediateAaSamples = 0;
   for (let i = 0; i < alphas.length; i++) {
-    if (alphas[i] > 0.12 && alphas[i] < 0.88) {
+    if (alphas[i] > 0.1 && alphas[i] < 0.9) {
       intermediateAaSamples++;
     }
     if (i > 0) {
@@ -960,22 +1002,26 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   if (cliffStretchAlpha > 0.02) {
     issues.push(`Stretched cliff triangle alpha (${cliffStretchAlpha}) leaked > 0.02`);
   }
+  if (outerCliffTriangleAlpha > 0.01) {
+    issues.push(`Outer stretched cliff tip alpha (${outerCliffTriangleAlpha}) leaked > 0.01`);
+  }
   if (confettiIslandAlpha > 0.05) {
     issues.push(`Isolated 1px confetti island alpha (${confettiIslandAlpha}) survived > 0.05`);
   }
-  if (maxSinglePixelAlphaStep > 0.78) {
-    issues.push(`Steep outline collapsed into hard 1px step (maxStep=${maxSinglePixelAlphaStep} > 0.78)`);
+  if (maxSinglePixelAlphaStep > 0.62) {
+    issues.push(`Steep outline collapsed into hard 1px step (maxStep=${maxSinglePixelAlphaStep} > 0.62)`);
   }
-  if (intermediateAaSamples < 1) {
-    issues.push('Zero intermediate sub-pixel anti-aliasing samples across steep silhouette cliff');
+  if (intermediateAaSamples < 2) {
+    issues.push(`Too few intermediate sub-pixel AA samples across cliff (${intermediateAaSamples} < 2)`);
   }
 
   let score = 100;
   if (smoothFaceAlpha < 0.99) score -= 25;
   if (cliffStretchAlpha > 0.02) score -= 25;
+  if (outerCliffTriangleAlpha > 0.01) score -= 35;
   score -= Math.min(25, Math.max(0, confettiIslandAlpha - 0.02) * 120);
-  score -= Math.min(25, Math.max(0, maxSinglePixelAlphaStep - 0.65) * 90);
-  if (intermediateAaSamples < 1) score -= 25;
+  score -= Math.min(25, Math.max(0, maxSinglePixelAlphaStep - 0.55) * 90);
+  if (intermediateAaSamples < 2) score -= 25;
 
   return {
     name: 'Silhouette Sub-Pixel Anti-Aliasing',
@@ -984,6 +1030,7 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
     metrics: {
       smoothFaceAlpha,
       cliffStretchAlpha,
+      outerCliffTriangleAlpha,
       confettiIslandAlpha,
       maxSinglePixelAlphaStep,
       intermediateAaSamples,

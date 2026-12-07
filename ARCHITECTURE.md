@@ -8,7 +8,7 @@ Manifest V3 Chrome extension (`"incognito": "split"`) turning web media into loc
 - **Commercial-safe local AI:** On-demand `CacheStorage` models (Incognito memory fallback):
   - Depth: **DA-V2 Small** FP16/Q4 default (Apache-2.0), **MoGe-2 ViT-S** (MIT), **Distill-Any-Depth** (MIT), **DA-V3 Small/Base** (Apache-2.0).
   - Super-Resolution: **Swin2SR RealWorld 4×** default (Apache-2.0), **Real-ESRGAN 4×v3** (BSD-3-Clause), **Swin2SR 2× Classical / Light Q4** (Apache-2.0).
-- **Zero-dizziness stereo:** Two-layer `1024×576 RGBA16F` JBU + directional inpainting, **4× Tent-RGSS AA**, `R16F` depth, `0.000°` 6DoF ray alignment, `2.7 m` screen (`68° × 48°` FOV), `0.84°` vergence span, `0.023 D` VAC.
+- **Zero-dizziness stereo:** Two-layer `1024×576 RGBA16F` JBU (`16.8%` bg envelope) + 3-ring inpainting, **8-tap Double-RGSS AA** + **2×2 Jacobian cliff rejection**, `R16F` depth, `0.000°` 6DoF rays, `2.7 m` (`68° × 48°` FOV), `0.84°` vergence, `0.023 D` VAC.
 - **90Hz WebXR pipeline:** Isolated `TEXTURE0..14`, raw RGB video transport, GPU optical-flow advection, pan-compensated EMA, C0 depth crossfade, 2-pass GPU upscaling, and OpenXR/controller recentering.
 
 ---
@@ -119,7 +119,7 @@ sequenceDiagram
 | **Content Discovery** | `src/content/index.ts`, `media_detector.ts`, `dom_visibility.ts` | Open-Shadow DOM scan, occlusion/overflow filtering, video lifecycle hooks, cross-page auto-resume. |
 | **Content Stage** | `src/content/spatial_overlay.ts`, `frame_source.ts`, `video_controller.ts`, `spatial_audio.ts`, `audio_focus.ts` | Shadow DOM stage, direct XR entry + cold retry, raw RGB & WebP SR capture, playback/Next-Prev, HRTF audio, mute focus. |
 | **Preprocessing** | `src/shared/depth_preprocess.ts`, `sr_preprocess.ts`, `media_patterns.ts` | NCHW LUTs, `1/z` & sky-mask decoding, pan-compensated EMA, `computeOptimalSrPlan()`, `applySoftAntiRingingClamp()`. |
-| **XR Renderer** | `src/shared/spatial_renderer.ts`, `vr_comfort.ts`, `ibl_env.ts`, `platform_compat.ts` | 2-pass GPU SR, optical flow, 1024×576 JBU + inpainting, 4× Tent-RGSS AA, 6DoF stereo, IBL floor, recenter, auto-hide HUD. |
+| **XR Renderer** | `src/shared/spatial_renderer.ts`, `vr_comfort.ts`, `ibl_env.ts`, `platform_compat.ts` | 2-pass GPU SR, optical flow, 1024×576 JBU + 3-ring inpainting, 8-tap Double-RGSS + Jacobian AA, 6DoF stereo, IBL floor, recenter, HUD. |
 | **Infra & Eval** | `model_cache.ts`, `scene_tuner.ts`, `security.ts`, `spatial_eval.ts`, `storage.ts`, `perf_trace.ts` | Streaming model cache, SSRF/MIME/prompt guards, 8-gate evaluator, `v10` settings, opt-in `AS:*` Perfetto tracing. |
 
 ---
@@ -152,12 +152,12 @@ sequenceDiagram
 
 - **Render passes (once per frame before stereo eyes):**
   - **Pass 0 (`flowProgram`):** `128×72` coarse optical flow advects depth between neural updates at 90Hz.
-  - **Pass A (`jbuProgram`):** `1024×576 RGBA16F` RGB-guided JBU outputs guided depth (`r`), cliff (`g`), background envelope (`b`), overhang mask (`a`).
-  - **Pass B1/B2 (`inpaintProgram`):** `512×288` 2-step ping-pong coherent-side directional background fill.
+  - **Pass A (`jbuProgram`):** `1024×576 RGBA16F` RGB-guided JBU outputs guided depth (`r`), cliff (`g`), wide `16.8%` background envelope (`b`), overhang + outer-bokeh mask (`a`).
+  - **Pass B1/B2 (`inpaintProgram`):** `512×288` 2-step ping-pong 3-ring coherent-side directional fill (`~19%` reach, zero foreground bleed).
   - **Pass C (`easuProgram`):** Viewport-capped 5-tap Catmull-Rom HD FBO (`TEXTURE14`, sub-HD only).
 - **Eye pass (`screenProgram`):**
-  - **Layer 0:** Watertight background sheet with polygon offset + inpainted disocclusion strips.
-  - **Layer 1:** Foreground cutout with **4× Tent-RGSS sub-pixel AA** and view-invariant UV cliff rejection (`vertUvSlope`), eliminating sawtooths, comb-streaks, and 1px confetti.
+  - **Layer 0:** Watertight background sheet with polygon offset + wide inpainted disocclusion strips.
+  - **Layer 1:** Rim-lifted foreground plateau with **8-tap Double-RGSS AA** (`0.48px` + `1.17px` rings), **exact 2×2 Jacobian (`gradUv * uGridStep`) cliff rejection**, depth-gradient rim color decontamination, and muted rim RCAS.
   - **Projection (`SCREEN_VERT`):** Diopter-bounded `tanh` inverse-depth along live 6DoF mid-eye rays (`uHeadLocalPos`, `0.000°` ray error).
 - **Clinical stereo envelope (`v10` defaults: `People / Portrait`, `2.7 m`):**
 
@@ -216,8 +216,8 @@ sequenceDiagram
 | Suite | Command | Coverage |
 | --- | --- | --- |
 | **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**. |
-| **Objective Math Eval** | `npm test` (`tests/spatial_eval.test.ts`) | **8-category scorecard (`97.6/100 A+`)**: stereo/VAC, Tent-RGSS AA, anti-waving, anti-flicker, HUD, HRTF audio, XR max-res, 480p → 1080p SR. |
-| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases: portrait aliasing, architecture, 4K 360°, 12-frame moving video, H.264 480p → HD (**`97.7/100 A+`**). |
+| **Objective Math Eval** | `npm test` (`tests/spatial_eval.test.ts`) | **8-category scorecard (`97.6/100 A+`)**: stereo/VAC, 8-tap RGSS + Jacobian AA, anti-waving, anti-flicker, HUD, HRTF audio, XR max-res, 480p → 1080p SR. |
+| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases: per-side silhouette AA & spike/smear gates, architecture, 4K 360°, 12-frame moving video, H.264 480p → HD. |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Live Chrome linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Full Chrome MV3 E2E** | `npm run test:e2e` | `spatial_e2e.mjs` (media patterns, stereo, WebXR, mobile) + `common_ui_e2e.mjs` (UI, Incognito, audio, video continuity). |
 | **Model & Perfetto Checks** | `npm run verify-model` / `node tests/e2e/perfetto_trace_e2e.mjs` | Local ONNX tensor check and cross-process `AS:*` Perfetto trace capture. |
