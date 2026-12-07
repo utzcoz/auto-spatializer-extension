@@ -24,6 +24,7 @@ import {
   isSrModelCached,
   loadDepthModelFiles,
   loadSrModelFile,
+  resolveOptimalDepthModelId,
   type SrModelSpec,
 } from '../shared/model_cache';
 import {
@@ -76,6 +77,7 @@ let loadedDepthKey: string | null = null;
 let sessionPromise: Promise<{
   session: ort.InferenceSession;
   backend: 'webgpu' | 'wasm';
+  effectiveModelId: DepthModelId;
 }> | null = null;
 const webgpuFailedModels = new Set<string>();
 const multiFrameUnsupportedModels = new Set<string>();
@@ -147,14 +149,47 @@ function hashDataUrl(s: string): string {
   return `${h1.toString(36)}-${h2.toString(36)}`;
 }
 
+let cachedWebGpuF16Support: boolean | null = null;
+
+async function detectWebGpuF16Support(): Promise<boolean> {
+  if (cachedWebGpuF16Support !== null) {
+    return cachedWebGpuF16Support;
+  }
+  if (!('gpu' in navigator)) {
+    cachedWebGpuF16Support = false;
+    return false;
+  }
+  try {
+    const adapter = await (
+      navigator as unknown as {
+        gpu?: {
+          requestAdapter: (opts?: {
+            powerPreference?: 'high-performance' | 'low-power';
+          }) => Promise<{ features?: { has?: (feat: string) => boolean } } | null>;
+        };
+      }
+    ).gpu?.requestAdapter({ powerPreference: 'high-performance' });
+    cachedWebGpuF16Support = Boolean(adapter?.features?.has?.('shader-f16'));
+  } catch {
+    cachedWebGpuF16Support = false;
+  }
+  return cachedWebGpuF16Support;
+}
+
 async function getSession(
   requestedBaseUrl?: string,
   requestedDepthModel?: DepthModelId,
 ): Promise<{
   session: ort.InferenceSession;
   backend: 'webgpu' | 'wasm';
+  effectiveModelId: DepthModelId;
 }> {
-  const depthModel = requestedDepthModel ?? DEFAULT_DEPTH_MODEL_ID;
+  const supportsWebGpuF16 = await detectWebGpuF16Support();
+  const depthModel = resolveOptimalDepthModelId(requestedDepthModel, {
+    requestedBaseUrl,
+    supportsWebGpuF16,
+    failedModels: webgpuFailedModels,
+  });
   const spec = getDepthModelSpec(depthModel);
   const baseUrl = requestedBaseUrl?.trim() || DEFAULT_MODEL_BASE_URL;
   const sessionKey = `${spec.id}|${baseUrl}`;
@@ -176,20 +211,56 @@ async function getSession(
 
   sessionPromise = (async () => {
     const sessSpan = traceStart('AS:ort.getSession', 'AutoSpatializer: Inference');
+    let activeSpec = spec;
+    let loadRes: {
+      modelBytes: Uint8Array;
+      externalDataBytes: Uint8Array;
+      externalDataName: string;
+    };
     const loadSpan = traceStart('AS:ort.loadModelFiles', 'AutoSpatializer: Inference');
-    const { modelBytes, externalDataBytes, externalDataName } = await loadDepthModelFiles(
-      baseUrl,
-      (progress) => {
-        modelStatus = {
-          state: 'downloading',
-          cached: false,
-          downloadPercent: progress.percent,
-          downloadedMB: Number((progress.downloadedBytes / (1024 * 1024)).toFixed(1)),
-          totalMB: Number((progress.totalBytes / (1024 * 1024)).toFixed(1)),
-        };
-      },
-      spec.id,
-    );
+    try {
+      loadRes = await loadDepthModelFiles(
+        baseUrl,
+        (progress) => {
+          modelStatus = {
+            state: 'downloading',
+            cached: false,
+            downloadPercent: progress.percent,
+            downloadedMB: Number((progress.downloadedBytes / (1024 * 1024)).toFixed(1)),
+            totalMB: Number((progress.totalBytes / (1024 * 1024)).toFixed(1)),
+          };
+        },
+        activeSpec.id,
+      );
+    } catch (fp16Err) {
+      if (
+        activeSpec.id === 'v3-small-fp16' &&
+        (requestedDepthModel ?? DEFAULT_DEPTH_MODEL_ID) === 'v3-small'
+      ) {
+        console.warn(
+          '[AutoSpatializer] Auto-promoted v3-small-fp16 fetch failed; falling back to v3-small FP32:',
+          fp16Err,
+        );
+        webgpuFailedModels.add('v3-small-fp16');
+        activeSpec = getDepthModelSpec('v3-small');
+        loadRes = await loadDepthModelFiles(
+          baseUrl,
+          (progress) => {
+            modelStatus = {
+              state: 'downloading',
+              cached: false,
+              downloadPercent: progress.percent,
+              downloadedMB: Number((progress.downloadedBytes / (1024 * 1024)).toFixed(1)),
+              totalMB: Number((progress.totalBytes / (1024 * 1024)).toFixed(1)),
+            };
+          },
+          activeSpec.id,
+        );
+      } else {
+        throw fp16Err;
+      }
+    }
+    const { modelBytes, externalDataBytes, externalDataName } = loadRes;
     traceEnd(loadSpan);
 
     modelStatus = { state: 'loading', cached: true };
@@ -202,7 +273,7 @@ async function getSession(
     };
 
     try {
-      if (!webgpuFailedModels.has(spec.id) && 'gpu' in navigator) {
+      if (!webgpuFailedModels.has(activeSpec.id) && 'gpu' in navigator) {
         try {
           const adapter = await (
             navigator as unknown as {
@@ -214,18 +285,18 @@ async function getSession(
             }
           ).gpu?.requestAdapter({ powerPreference: 'high-performance' });
           const supportsF16 = Boolean(adapter?.features?.has?.('shader-f16'));
-          if (adapter && (!spec.requiresWebGpuF16 || supportsF16)) {
+          if (adapter && (!activeSpec.requiresWebGpuF16 || supportsF16)) {
             const session = await ort.InferenceSession.create(modelBytes, {
               ...baseOptions,
               executionProviders: ['webgpu'],
             });
             modelStatus = { state: 'ready', cached: true, backend: 'webgpu' };
-            return { session, backend: 'webgpu' as const };
+            return { session, backend: 'webgpu' as const, effectiveModelId: activeSpec.id };
           }
         } catch (err) {
-          webgpuFailedModels.add(spec.id);
+          webgpuFailedModels.add(activeSpec.id);
           console.warn(
-            `[AutoSpatializer] WebGPU ORT init failed for ${spec.id}, falling back to WASM:`,
+            `[AutoSpatializer] WebGPU ORT init failed for ${activeSpec.id}, falling back to WASM:`,
             err,
           );
         }
@@ -236,7 +307,7 @@ async function getSession(
         executionProviders: ['wasm'],
       });
       modelStatus = { state: 'ready', cached: true, backend: 'wasm' };
-      return { session, backend: 'wasm' as const };
+      return { session, backend: 'wasm' as const, effectiveModelId: activeSpec.id };
     } finally {
       traceEnd(sessSpan);
     }
@@ -325,12 +396,12 @@ async function runDepthInference(
     let effectiveMaxDim = maxDim;
     const modelId = depthModel ?? DEFAULT_DEPTH_MODEL_ID;
     try {
-      const { session, backend } = await getSession(modelBaseUrl, modelId);
+      const { session, backend, effectiveModelId } = await getSession(modelBaseUrl, modelId);
       activeBackend = backend;
       effectiveMaxDim = resolveEffectiveMaxDim(maxDim, backend, isVideo);
       const cacheKey = isVideo
         ? null
-        : `${modelId}:${backend}:${effectiveMaxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
+        : `${effectiveModelId}:${backend}:${effectiveMaxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
       if (cacheKey) {
         const hit = staticDepthCache.get(cacheKey);
         if (hit) {
@@ -380,7 +451,7 @@ async function runDepthInference(
       const inputData = rgbaToNchwFloat32(rgba, width, height, reusableInputBuf);
       traceEnd(nchwSpan);
 
-      const spec = getDepthModelSpec(modelId);
+      const spec = getDepthModelSpec(effectiveModelId);
       const prevState = isVideo ? temporalStates.get(sessionId) : null;
       const rgbStats =
         isVideo && curRgb && prevState?.rgb && prevState.rgb.length === pixelCount * 3

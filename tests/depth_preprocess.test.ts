@@ -358,6 +358,37 @@ describe('RGB-guided temporal EMA, scene cuts, and 16-bit depth packing', () => 
     // must snap straight to 0.0 with zero residual person outline.
     expect(r2.nextState.smoothed[8 * w + 4]).toBeCloseTo(0.0, 5);
   });
+
+  it('adapts depth shaping curve between narrow-IQR landscapes and bimodal portraits', () => {
+    const w = 16;
+    const h = 16;
+    const n = w * h;
+    // Continuous narrow-IQR landscape: most pixels sit between 0.35..0.65 with small near/far tails
+    const landscape = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      if (i < 8) landscape[i] = 0;
+      else if (i >= n - 8) landscape[i] = 100;
+      else landscape[i] = 35 + ((i - 8) / (n - 16)) * 30;
+    }
+    // Bimodal portrait: half pixels near 10, half pixels near 90 (wide IQR)
+    const portrait = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      portrait[i] = i < n / 2 ? 10 : 90;
+    }
+    // Probe two mid-range values at identical normalized positions (0.40 and 0.60)
+    landscape[100] = 40;
+    landscape[101] = 60;
+    portrait[100] = 42;
+    portrait[101] = 58;
+    const resL = normalizeDepthMap(landscape, w, h, null, 0, { enhanceSubjects: true });
+    const resP = normalizeDepthMap(portrait, w, h, null, 0, { enhanceSubjects: true });
+    expect(resL.nextState.iqrNorm ?? 1).toBeLessThan(0.35);
+    expect(resP.nextState.iqrNorm ?? 0).toBeGreaterThan(0.7);
+    // Landscape expands mid-ground contrast stronger per unit norm than bimodal portrait
+    const landscapeSlope = (resL.nextState.smoothed[101] - resL.nextState.smoothed[100]) / 0.2;
+    const portraitSlope = (resP.nextState.smoothed[101] - resP.nextState.smoothed[100]) / 0.2;
+    expect(landscapeSlope).toBeGreaterThan(portraitSlope);
+  });
 });
 
 describe('base64 helpers', () => {

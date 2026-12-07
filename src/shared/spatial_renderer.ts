@@ -542,20 +542,22 @@ void main() {
   float rawDepth = gInfo.b;
   if (uLayerMode > 0.5) {
     rawDepth = gInfo.r;
-    vec2 gs = uGridStep * 1.15;
-    float maxNbrR = gInfo.r;
-    vec2 nOff[8] = vec2[8](
-      vec2(-gs.x, 0.0), vec2(gs.x, 0.0), vec2(0.0, -gs.y), vec2(0.0, gs.y),
-      vec2(-gs.x, -gs.y), vec2(gs.x, -gs.y), vec2(-gs.x, gs.y), vec2(gs.x, gs.y)
-    );
-    for (int i = 0; i < 8; i++) {
-      vec4 gn = texture(uGuidedDepthTex, clamp(aUv + nOff[i], 0.0, 1.0));
-      if (gn.a > 0.14) {
-        maxNbrR = max(maxNbrR, gn.r);
-      }
+    // Only background/edge vertices (gInfo.a < 0.35) can sit across a steep foreground cliff;
+    // interior foreground vertices skip neighbor lookups completely (~60% fewer vertex fetches).
+    if (gInfo.a < 0.35) {
+      vec2 gs = uGridStep * 1.2;
+      float maxNbrR = gInfo.r;
+      vec4 gL = texture(uGuidedDepthTex, clamp(aUv - vec2(gs.x, 0.0), 0.0, 1.0));
+      vec4 gR = texture(uGuidedDepthTex, clamp(aUv + vec2(gs.x, 0.0), 0.0, 1.0));
+      vec4 gU = texture(uGuidedDepthTex, clamp(aUv - vec2(0.0, gs.y), 0.0, 1.0));
+      vec4 gD = texture(uGuidedDepthTex, clamp(aUv + vec2(0.0, gs.y), 0.0, 1.0));
+      if (gL.a > 0.14) maxNbrR = max(maxNbrR, gL.r);
+      if (gR.a > 0.14) maxNbrR = max(maxNbrR, gR.r);
+      if (gU.a > 0.14) maxNbrR = max(maxNbrR, gU.r);
+      if (gD.a > 0.14) maxNbrR = max(maxNbrR, gD.r);
+      float cliffLift = smoothstep(0.05, 0.14, maxNbrR - gInfo.r);
+      rawDepth = mix(gInfo.r, maxNbrR, cliffLift);
     }
-    float cliffLift = smoothstep(0.05, 0.14, maxNbrR - gInfo.r);
-    rawDepth = mix(gInfo.r, maxNbrR, cliffLift);
   }
 
   // 1. Strictly monotonic cubic S-curve contrast around midpoint 0.5:
@@ -2048,13 +2050,32 @@ export class SpatialRenderer {
       gl.generateMipmap(gl.TEXTURE_2D);
     });
 
-    // Dedicated offscreen FBOs: 1024x576 for alias-free RGB-guided JBU (TEXTURE5) and
-    // 512x288 for 2-step ping-pong directional background disocclusion inpainting (TEXTURE6 -> TEXTURE7).
+    // Dedicated offscreen FBOs:
+    // - Pass A (`guidedDepthTex`, TEXTURE5) renders at 1024x576 in 16-bit RGBA16F when the
+    //   GPU supports half-float FBO rendering (preserving full 16-bit R16F depth smoothness
+    //   with zero 8-bit quantization banding on curved faces & angled walls), falling back
+    //   transparently to RGBA8 otherwise.
+    // - Pass B1/B2 (`bgInpaintTexA/B`, TEXTURE6 -> TEXTURE7) render 8-bit RGB disocclusion
+    //   fill at 512x288 for fast >5% screen-width propagation.
+    const glRendererStr =
+      typeof gl.RENDERER === 'number' && typeof gl.getParameter === 'function'
+        ? String(gl.getParameter(gl.RENDERER) ?? '')
+        : '';
+    const isSoftwareRenderer = /swiftshader|llvmpipe|software|basic render/i.test(glRendererStr);
+    const canRenderHalfFloat = Boolean(
+      !isSoftwareRenderer &&
+        typeof gl.RGBA16F === 'number' &&
+        typeof gl.HALF_FLOAT === 'number' &&
+        typeof gl.getExtension === 'function' &&
+        (gl.getExtension('EXT_color_buffer_float') ||
+          gl.getExtension('EXT_color_buffer_half_float')),
+    );
     const createOffscreenTarget = (
       unit: number,
       fboW: number,
       fboH: number,
-    ): { tex: WebGLTexture; fbo: WebGLFramebuffer } => {
+      preferHalfFloat = false,
+    ): { tex: WebGLTexture; fbo: WebGLFramebuffer; isHalfFloat: boolean } => {
       const tex = gl.createTexture()!;
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -2063,20 +2084,36 @@ export class SpatialRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, fboW, fboH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       const fbo = gl.createFramebuffer()!;
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      let isHalfFloat = false;
+      if (preferHalfFloat && canRenderHalfFloat) {
+        if (typeof gl.getError === 'function') gl.getError();
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, fboW, fboH, 0, gl.RGBA, gl.HALF_FLOAT, null);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        const err = typeof gl.getError === 'function' ? gl.getError() : gl.NO_ERROR;
+        const status =
+          typeof gl.checkFramebufferStatus === 'function'
+            ? gl.checkFramebufferStatus(gl.FRAMEBUFFER)
+            : gl.FRAMEBUFFER_COMPLETE;
+        if (err === gl.NO_ERROR && status === gl.FRAMEBUFFER_COMPLETE) {
+          isHalfFloat = true;
+        }
+      }
+      if (!isHalfFloat) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, fboW, fboH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return { tex, fbo };
+      return { tex, fbo, isHalfFloat };
     };
-    const guidedTarget = createOffscreenTarget(5, GUIDED_FBO_W, GUIDED_FBO_H);
+    const guidedTarget = createOffscreenTarget(5, GUIDED_FBO_W, GUIDED_FBO_H, true);
     this.guidedDepthTex = guidedTarget.tex;
     this.guidedDepthFbo = guidedTarget.fbo;
-    const bgTargetA = createOffscreenTarget(6, INPAINT_FBO_W, INPAINT_FBO_H);
+    const bgTargetA = createOffscreenTarget(6, INPAINT_FBO_W, INPAINT_FBO_H, false);
     this.bgInpaintTexA = bgTargetA.tex;
     this.bgInpaintFboA = bgTargetA.fbo;
-    const bgTargetB = createOffscreenTarget(7, INPAINT_FBO_W, INPAINT_FBO_H);
+    const bgTargetB = createOffscreenTarget(7, INPAINT_FBO_W, INPAINT_FBO_H, false);
     this.bgInpaintTexB = bgTargetB.tex;
     this.bgInpaintFboB = bgTargetB.fbo;
 

@@ -10,6 +10,7 @@ import {
   isModelCached,
   loadDepthModelFiles,
   MODEL_CACHE_NAME,
+  resolveOptimalDepthModelId,
   SR_MODEL_CATALOG,
 } from '../src/shared/model_cache';
 
@@ -189,5 +190,30 @@ describe('model_cache', () => {
     const cached = await loadDepthModelFiles(undefined, undefined, 'v3-small-fp16');
     expect(cached.fromCache).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('auto-promotes default v3-small to v3-small-fp16 on shader-f16 WebGPU while respecting custom mirrors and fallbacks', () => {
+    expect(resolveOptimalDepthModelId('v3-small', { supportsWebGpuF16: true })).toBe(
+      'v3-small-fp16',
+    );
+    expect(resolveOptimalDepthModelId(undefined, { supportsWebGpuF16: true })).toBe(
+      'v3-small-fp16',
+    );
+    expect(resolveOptimalDepthModelId('v3-small', { supportsWebGpuF16: false })).toBe('v3-small');
+    expect(
+      resolveOptimalDepthModelId('v3-small', {
+        supportsWebGpuF16: true,
+        failedModels: new Set(['v3-small-fp16']),
+      }),
+    ).toBe('v3-small');
+    expect(
+      resolveOptimalDepthModelId('v3-small', {
+        supportsWebGpuF16: true,
+        requestedBaseUrl: 'https://custom-mirror.internal/models',
+      }),
+    ).toBe('v3-small');
+    expect(resolveOptimalDepthModelId('v2-small-q4', { supportsWebGpuF16: true })).toBe(
+      'v2-small-q4',
+    );
   });
 });

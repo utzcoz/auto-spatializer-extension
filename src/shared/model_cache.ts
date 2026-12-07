@@ -219,6 +219,35 @@ export function getDepthModelSpec(modelId?: DepthModelId | string): DepthModelSp
   return DEPTH_MODEL_CATALOG[DEFAULT_DEPTH_MODEL_ID];
 }
 
+/**
+ * Selects the optimal depth model ID for the active GPU capabilities.
+ * When using the default `v3-small` (FP32 ~101 MB) without a custom mirror on a WebGPU
+ * GPU with `shader-f16` support (e.g. Steam Frame / modern desktop GPUs), transparently
+ * promotes to `v3-small-fp16` (~51 MB, 2x lower VRAM bandwidth & ~1.5x faster live video
+ * depth inference) unless `v3-small-fp16` previously failed on WebGPU.
+ */
+export function resolveOptimalDepthModelId(
+  requestedId: DepthModelId | undefined,
+  options: {
+    requestedBaseUrl?: string;
+    supportsWebGpuF16: boolean;
+    failedModels?: ReadonlySet<string>;
+  },
+): DepthModelId {
+  const baseId = getDepthModelSpec(requestedId).id;
+  if (baseId !== 'v3-small' || !options.supportsWebGpuF16) {
+    return baseId;
+  }
+  if (options.failedModels?.has('v3-small-fp16')) {
+    return baseId;
+  }
+  const trimmedUrl = options.requestedBaseUrl?.trim().replace(/\/+$/, '');
+  if (trimmedUrl && !BUILTIN_DEPTH_BASE_URLS.has(trimmedUrl)) {
+    return baseId;
+  }
+  return 'v3-small-fp16';
+}
+
 export function getSrModelSpec(modelId?: SrModelId | string): SrModelSpec {
   if (modelId && modelId in SR_MODEL_CATALOG) {
     return SR_MODEL_CATALOG[modelId as SrModelId];

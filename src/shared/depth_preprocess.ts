@@ -279,6 +279,7 @@ export interface TemporalDepthState {
   lo?: number;
   hi?: number;
   medNorm?: number;
+  iqrNorm?: number;
   floorZ?: number;
   luma?: Uint8Array;
   rgb?: Uint8Array;
@@ -423,11 +424,15 @@ export function normalizeDepthMap(
   const sampleView = sampleScratch.subarray(0, sampleCount);
   sampleView.sort();
   const curLo = sampleView[(sampleCount * 0.02) | 0] ?? 0;
+  const curP25 = sampleView[(sampleCount * 0.25) | 0] ?? curLo;
   const curMed = sampleView[(sampleCount * 0.5) | 0] ?? curLo;
+  const curP75 = sampleView[(sampleCount * 0.75) | 0] ?? curMed;
   const curHi = sampleView[Math.max(0, Math.ceil(sampleCount * 0.98) - 1)] ?? curLo;
   const curRange = curHi - curLo;
   const curMedNorm =
     curRange > 1e-6 ? Math.max(0.2, Math.min(0.8, (curMed - curLo) * (1 / curRange))) : 0.5;
+  const curIqrNorm =
+    curRange > 1e-6 ? Math.max(0.1, Math.min(0.9, (curP75 - curP25) * (1 / curRange))) : 0.5;
 
   const smoothed = new Float32Array(count);
   const depthU8 = new Uint8Array(count);
@@ -454,21 +459,32 @@ export function normalizeDepthMap(
       ? prevState.luma
       : undefined;
 
-  const shapeValue = (norm: number, activeMedNorm: number): number => {
+  // Histogram-adaptive subject shaping:
+  // - Wide bimodal IQR (iqrNorm >= 0.60, e.g. close-up portrait vs far wall): soften
+  //   sigmoid contrast (0.20 mix, 2.7 slope, 0.90 gamma) to preserve rich round face/nose
+  //   curvature and keep disocclusion cliffs narrow and effortless to fuse.
+  // - Narrow continuous IQR (iqrNorm <= 0.36, e.g. landscapes/architecture/360° scenes):
+  //   boost mid-ground S-curve separation (0.40 mix, 4.0 slope, 0.82 gamma) for deeper
+  //   architectural & midground relief without compressing highlights.
+  const shapeValue = (norm: number, activeMedNorm: number, activeIqrNorm: number): number => {
     if (!enhanceSubjects) {
       return norm;
     }
-    // Expand foreground human/portrait relief smoothly while keeping noise amplified less.
-    const gammaExpanded = norm ** 0.86;
-    const t = (norm - activeMedNorm) * 3.4;
+    const bimodalT = Math.max(0, Math.min(1, (activeIqrNorm - 0.36) / (0.62 - 0.36)));
+    const gamma = 0.82 + bimodalT * 0.08;
+    const slope = 4.0 - bimodalT * 1.3;
+    const sigmoidMix = 0.4 - bimodalT * 0.2;
+    const gammaExpanded = norm ** gamma;
+    const t = (norm - activeMedNorm) * slope;
     const sigmoid = 1 / (1 + Math.exp(-t));
-    const blended = 0.68 * gammaExpanded + 0.32 * sigmoid;
+    const blended = (1 - sigmoidMix) * gammaExpanded + sigmoidMix * sigmoid;
     return blended < 0 ? 0 : Math.min(blended, 1);
   };
 
   let lo = curLo;
   let hi = curHi;
   let medNorm = curMedNorm;
+  let iqrNorm = curIqrNorm;
   if (useEma && motionAdaptive && prevState) {
     const prevSmoothedCheck = prevState.smoothed;
     const diffStride = Math.max(1, (count / 1024) | 0);
@@ -483,7 +499,7 @@ export function normalizeDepthMap(
       else if (curNorm > 1) curNorm = 1;
       // Compare in the same shaped space as prevState.smoothed so normal subject shaping
       // never adds a false ~0.08–0.11 bias that randomly triggers scene-cut EMA resets.
-      const curShaped = shapeValue(curNorm, curMedNorm);
+      const curShaped = shapeValue(curNorm, curMedNorm, curIqrNorm);
       diffSum += Math.abs(curShaped - prevSmoothedCheck[i]);
       diffN++;
     }
@@ -511,6 +527,10 @@ export function normalizeDepthMap(
           prevState.medNorm !== undefined
             ? prevState.medNorm + (curMedNorm - prevState.medNorm) * boundsAlpha
             : curMedNorm;
+        iqrNorm =
+          prevState.iqrNorm !== undefined
+            ? prevState.iqrNorm + (curIqrNorm - prevState.iqrNorm) * boundsAlpha
+            : curIqrNorm;
       }
     }
   }
@@ -553,7 +573,7 @@ export function normalizeDepthMap(
       let norm = (finite - lo) * invRange;
       if (norm < 0) norm = 0;
       else if (norm > 1) norm = 1;
-      frameBuf[i] = shapeValue(norm, medNorm);
+      frameBuf[i] = shapeValue(norm, medNorm, iqrNorm);
     }
 
     if (spatialSmooth && width >= 3 && height >= 3) {
@@ -637,6 +657,7 @@ export function normalizeDepthMap(
       lo,
       hi,
       medNorm,
+      iqrNorm,
       floorZ: options?.floorZ ?? prevState?.floorZ,
       luma: curLuma ? new Uint8Array(curLuma) : undefined,
       rgb: curRgb ? new Uint8Array(curRgb) : undefined,

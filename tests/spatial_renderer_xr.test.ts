@@ -42,10 +42,14 @@ class MockWebGL2 {
   public readonly REPEAT = 0x2901;
   public readonly UNPACK_ALIGNMENT = 0x0cf5;
   public readonly RGBA = 0x1908;
+  public readonly RGBA16F = 0x881a;
+  public readonly HALF_FLOAT = 0x140b;
   public readonly R8 = 0x8229;
   public readonly R16F = 0x822d;
   public readonly RED = 0x1903;
   public readonly UNSIGNED_BYTE = 0x1401;
+  public readonly NO_ERROR = 0;
+  public enableHalfFloatExt = false;
   public readonly ARRAY_BUFFER = 0x8892;
   public readonly ELEMENT_ARRAY_BUFFER = 0x8893;
   public readonly STATIC_DRAW = 0x88e4;
@@ -97,6 +101,7 @@ class MockWebGL2 {
   public clearEvents: Array<{ scissorTest: boolean; blend: boolean }> = [];
   public drawCalls: DrawCallRecord[] = [];
   public textureUploads: Array<{ unit: number; texId: number | null; kind: string }> = [];
+  public textureInternalFormats = new Map<number, number>();
 
   createShader(): object {
     return {};
@@ -158,8 +163,17 @@ class MockWebGL2 {
   deleteTexture(): void {}
   texParameteri(): void {}
   pixelStorei(): void {}
-  getExtension(): null {
+  getExtension(name?: string): object | null {
+    if (
+      this.enableHalfFloatExt &&
+      (name === 'EXT_color_buffer_float' || name === 'EXT_color_buffer_half_float')
+    ) {
+      return {};
+    }
     return null;
+  }
+  getError(): number {
+    return this.NO_ERROR;
   }
   getParameter(pname: number): number {
     if (pname === this.MAX_RENDERBUFFER_SIZE) {
@@ -169,12 +183,15 @@ class MockWebGL2 {
   }
   texParameterf(): void {}
   generateMipmap(): void {}
-  texImage2D(): void {
+  texImage2D(_target?: number, _level?: number, internalFormat?: number): void {
     this.textureUploads.push({
       unit: this.activeUnit,
       texId: this.boundTextures.get(this.activeUnit) ?? null,
       kind: 'texImage2D',
     });
+    if (typeof internalFormat === 'number') {
+      this.textureInternalFormats.set(this.activeUnit, internalFormat);
+    }
   }
   texSubImage2D(): void {
     this.textureUploads.push({
@@ -1246,9 +1263,10 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(computeAdaptiveVideoTransitionMs(40, false)).toBe(45);
     expect(computeAdaptiveVideoTransitionMs(200, false)).toBe(75);
 
-    // 3. Verify SpatialRenderer uploads 16-bit depth to R16F, skips prevDepthTex on sceneCut=true,
-    // and clears residual depth state cleanly on resetDepthState().
+    // 3. Verify SpatialRenderer allocates RGBA16F guidedDepthTex when half-float FBO is supported,
+    // uploads 16-bit depth to R16F, skips prevDepthTex on sceneCut=true, and clears state cleanly.
     const gl = new MockWebGL2();
+    gl.enableHalfFloatExt = true;
     const fakeCanvas = {
       clientWidth: 1280,
       clientHeight: 720,
@@ -1266,6 +1284,7 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
       curvature: 0.1,
       convergence: 0.54,
     });
+    expect(gl.textureInternalFormats.get(5)).toBe(gl.RGBA16F);
     gl.textureUploads = [];
     const frameA = new Uint8Array(16 * 16 * 2);
     const frameB = new Uint8Array(16 * 16 * 2);
