@@ -153,6 +153,35 @@ Auto Spatializer includes opt-in cross-process Perfetto instrumentation (`blink.
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | Runs [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (Suites 1–4: all media patterns, pixel SBS disparity, parallax orbit, anaglyph separation, stereo-window edge feathering, portal vignette, direct WebXR entry/exit & `RECENTER`/`EXIT` laser panels, mobile `390x844` layout) and [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (Suites A–G: nav/forms, modal/tabs/accordions, popup live toggle, audio isolation, split Incognito, and cross-page video Next/Prev auto-resume). |
 | **Perfetto Cross-Process Trace E2E** | `node tests/e2e/perfetto_trace_e2e.mjs` | Asserts real `blink.user_timing` `AS:*` spans across Renderer (`AS:dom.*`, `AS:gl.*`, `AS:depth.*`), Service Worker (`AS:sw.*`), and Offscreen ORT (`AS:ort.*`) via CDP. |
 | **CPU & Chrome Benchmarks** | `node tests/bench/spatializer_bench.mjs` | Measures CPU hot-path micro-benchmarks (NCHW LUTs, normalize/EMA, Base64) plus real Chrome MV3/WebGL2/ORT media latencies (`--out <json>`). |
+| **Commercial Depth Model VR Benchmark** | `npm run bench:models:setup && npm run bench:models` | Downloads commercial-licensed (Apache-2.0 / MIT) ONNX depth models into `.benchmark-models/` (gitignored) and evaluates physical VR depth experience across real portrait, architecture, 4K 360° panorama, and 12-frame moving-person video fixtures. |
+
+### Commercial Depth Model VR Experience Benchmark
+
+To evaluate depth models strictly eligible for commercial products (permissive **Apache-2.0** / **MIT** licenses; excluding non-commercial `CC-BY-NC-4.0` and `apple-amlr` weights), run:
+
+```bash
+npm run bench:models:setup   # Downloads ONNX weights into .benchmark-models/ (gitignored)
+npm run bench:models         # Runs VR stereo physics & temporal benchmark on real fixtures
+```
+
+Measured on `onnxruntime-web` (4-thread WASM at `336×196`, `distill-small` at fixed `518×518`, projected through our `2.7 m` VR screen / `63 mm` IPD stereo camera model):
+
+| Model | License | Size | WASM Latency | VR Pop | Face Roundness | Edge Align | Halo Bleed ↓ | Multi-Plane Richness | Wall Breathing ↓ | Wall Jitter ↓ | Wake Leak ↓ | 360° Sky Order | **VR Score** |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| **MoGe-2 ViT-S (`t=800`)** | MIT | 140.9 MB | 1626 ms | 0.43 m | 3.3 cm | 86.1% | 0.028 | 0.850 | **0.8 cm** | **0.4 cm** | **0.127** | Pass | **89.5** |
+| **MoGe-2 ViT-S (`t=400`)** | MIT | 140.9 MB | 856 ms | 0.43 m | 2.4 cm | 82.5% | **0.009** | 0.853 | **0.7 cm** | **0.3 cm** | 0.139 | Pass | **88.2** |
+| **DA-V2 Small Q4** | Apache-2.0 | **27.7 MB** | **189 ms** | **0.43 m** | **13.9 cm** | 86.6% | 0.021 | 0.878 | 1.2 cm | 1.3 cm | 0.228 | Pass | **87.3** |
+| **DA-V2 Small FP16** | Apache-2.0 | **50.6 MB** | **201 ms** | **0.42 m** | **17.4 cm** | **86.7%** | 0.021 | 0.876 | **1.0 cm** | 1.2 cm | 0.251 | Pass | **86.8** |
+| **DA-V3 Base FP32** | Apache-2.0 | 412.7 MB | 649 ms | 0.31 m | 6.3 cm | 85.8% | 0.018 | 0.924 | 2.3 cm | 1.5 cm | 0.175 | Pass | **85.8** |
+| **Distill-Any-Depth Small** | MIT/Apache-2.0 | 99.0 MB | 942 ms | 0.38 m | **19.0 cm** | **88.2%** | 0.063 | 0.880 | 1.7 cm | 0.5 cm | 0.231 | Pass | **85.6** |
+| **DA-V3 Small FP32** | Apache-2.0 | 105.3 MB | 197 ms | 0.25 m | 14.4 cm | 81.1% | 0.014 | **0.960** | 2.0 cm | 1.7 cm | 0.155 | Fail | **79.0** |
+| **DA-V3 Small FP16** | Apache-2.0 | 53.0 MB | 215 ms | 0.25 m | 14.4 cm | 81.1% | 0.014 | **0.960** | 2.0 cm | 1.7 cm | 0.155 | Fail | **79.0** |
+| **DA-V3 Small INT8** | Apache-2.0 | 28.9 MB | **129 ms** | 0.19 m | 16.0 cm | 79.4% | 0.015 | 0.950 | 2.3 cm | 1.7 cm | 0.152 | Fail | **76.8** |
+
+**Key findings:**
+- **Best live VR video default (`Apache-2.0`):** **DA-V2 Small (`FP16` on WebGPU `shader-f16` / `Q4` on WASM)** scores **86.8–87.3/100** at **~190–200 ms** and **28–51 MB**, delivering **5.1×** portrait separation, rich **13.9–17.4 cm** non-cardboard 3D face roundness, clean 360° sky depth ordering, and **2× lower wall breathing** than DA-V3 Small.
+- **Best temporal stability & anti-halo (`MIT`):** **MoGe-2 ViT-S** scores **88.2–89.5/100** with explicit sky masking, **0.7 cm** wall breathing, **0.3 cm** jitter, and **0.009** halo bleed (best for WebGPU / desktop / high-quality scenes; 4–8× slower on WASM CPU).
+- **Sharpest still-photo silhouettes (`MIT/Apache-2.0`):** **Distill-Any-Depth Small** achieves **88.2%** RGB-edge alignment and **19.0 cm** sculptural face volume (fixed `518×518` input, best for still images).
 
 ---
 

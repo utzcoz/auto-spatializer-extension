@@ -3,5 +3,6 @@ node_modules/
 dist/
 models/*.onnx
 models/*.onnx_data
+.benchmark-models/
 *.log
 .DS_Store

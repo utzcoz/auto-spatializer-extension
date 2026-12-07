@@ -17,6 +17,8 @@
     "test:eval": "node tests/e2e/objective_eval.mjs && node tests/e2e/visual_quality_eval.mjs",
     "test:e2e": "node tests/e2e/spatial_e2e.mjs && node tests/e2e/common_ui_e2e.mjs && node tests/e2e/visual_quality_eval.mjs",
     "test:e2e:ui": "node tests/e2e/common_ui_e2e.mjs",
+    "bench:models:setup": "node scripts/setup-benchmark-models.mjs",
+    "bench:models": "node tests/bench/depth_model_bench.mjs",
     "verify-model": "node tests/verify_onnx_model.mjs"
   },
   "dependencies": {
