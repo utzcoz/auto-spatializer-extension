@@ -37,7 +37,7 @@
 | **Local Commercial-Safe Depth** | On-demand `CacheStorage` models (Incognito memory fallback): **DA-V2 Small** FP16/Q4 default (Apache-2.0), **MoGe-2 ViT-S** (MIT), **Distill-Any-Depth** (MIT), and **DA-V3** (Apache-2.0). |
 | **Hybrid 480p → 1080p Upscaling** | Live 90fps **2-pass WebGL2 Catmull-Rom + AMD FSR 1.0 RCAS** (`< 0.5 ms`, `0%` ringing) + paused/still **Swin2SR 4×/2×** & **Real-ESRGAN 4×** via WebGPU/WASM. |
 | **Zero-Dizziness 6DoF WebXR** | Direct `immersive-vr` / `immersive-ar` entry at native HMD resolution (`90Hz`), `2.7 m` distance (`68° × 48°` FOV), `0.84°` vergence span, and `0.023 D` VAC. |
-| **Crisp Silhouettes & Motion** | 1024×576 `RGBA16F` RGB-guided JBU (`16.8%` bg envelope), 3-ring ping-pong inpainting, **8-tap Double-RGSS AA** + **2×2 Jacobian cliff rejection** + rim decontamination, 90Hz optical flow. |
+| **Crisp Silhouettes & Motion** | `320×180` desktop mesh, `1024×576 RGBA16F` JBU (`16.8%` bg envelope), 3-ring `~19%` inpainting, **8-tap Double-RGSS AA** + **2×2 Jacobian cliff rejection** + rim decontamination, 90Hz optical flow. |
 | **VR Environments & Spatial Audio** | **Ambient Mood** (`2.2 s` EMA halo), **Cinema Void**, and CC0 **Venice Twilight** with 6DoF stereo floor + HMD-tracked Web Audio HRTF. |
 | **XR HUD, Recenter & Continuity** | 3s auto-hide frosted HUD; recenter via OpenXR `reset`, HUD `RECENTER`, or thumbstick click; seamless SPA & cross-page next-video auto-resume. |
 | **Fallbacks & Audio Focus** | Visible-tab crop and `viewer.html` (`chrome.tabCapture`) for CORS-protected streams; mutes overlapping page/tab audio and restores cleanly on exit. |
@@ -125,8 +125,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for sequence diagrams, shader passes, ste
 
 | Platform | WebGL2 Preview | WebXR Runtime | Notes |
 | --- | --- | --- | --- |
-| **Linux / SteamOS (Steam Frame)** | Supported | OpenXR (`immersive-vr`) | Tested with Chromium + SteamVR / Monado / WiVRn (including Adreno/Turnip Vulkan). |
-| **Windows** | Supported | OpenXR (`immersive-vr`) | `192×108` mesh, native WebXR scale up to `4.0×` (GPU-limit guarded). |
+| **Linux / SteamOS (Steam Frame)** | Supported | OpenXR (`immersive-vr`) | `320×180` mesh (`128×72` if `<= 4` cores), Chromium + SteamVR / Monado / WiVRn (incl. Adreno/Turnip Vulkan). |
+| **Windows** | Supported | OpenXR (`immersive-vr`) | `320×180` mesh, native WebXR scale up to `4.0×` (GPU-limit guarded). |
 | **Android** | Supported | WebXR (`immersive-vr` / `immersive-ar`) | `128×72` mobile mesh, native scale up to `2.0×`, touch controls. |
 
 ---
@@ -144,8 +144,8 @@ Opt-in cross-process `blink.user_timing` tracing with **zero overhead when disab
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**, and **8-gate Objective Eval (`97.6/100 A+`)**. |
-| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases: per-side silhouette AA & spike/smear gates, architecture, 4K 360°, 12-frame moving video, and H.264 480p → HD. |
+| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**, and **8-gate Objective Eval (`97.6/100 A+`, `100/100` Jacobian + 8-tap RGSS AA)**. |
+| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.1/100 A`**): per-side silhouette spike/smear gates, letterbox-free SBS checks, architecture, 4K 360°, 12-frame moving video, H.264 480p → HD. |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Sub-pixel center-eye linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (media patterns, stereo modes, WebXR, mobile) + [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (UI, Incognito, audio, video continuity). |
 | **Local ONNX & Perfetto E2E** | `npm run verify-model` / `node tests/e2e/perfetto_trace_e2e.mjs` | Validates local ONNX tensor output and cross-process `AS:*` Perfetto spans. |
