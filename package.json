@@ -14,7 +14,8 @@
     "format:check": "biome format .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:e2e": "node tests/e2e/spatial_e2e.mjs && node tests/e2e/common_ui_e2e.mjs",
+    "test:eval": "node tests/e2e/objective_eval.mjs && node tests/e2e/visual_quality_eval.mjs",
+    "test:e2e": "node tests/e2e/spatial_e2e.mjs && node tests/e2e/common_ui_e2e.mjs && node tests/e2e/visual_quality_eval.mjs",
     "test:e2e:ui": "node tests/e2e/common_ui_e2e.mjs",
     "verify-model": "node tests/verify_onnx_model.mjs"
   },

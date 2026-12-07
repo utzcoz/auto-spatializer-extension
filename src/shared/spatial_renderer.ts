@@ -390,19 +390,20 @@ void main() {
 
   float guidedDepth = sumD / max(sumW, 1e-4);
 
-  // Extended 8-direction background search (4.6x horizontal, 3.2x vertical depthTexel)
-  // anchors Layer 0 cleanly at the true background wall depth behind strong (+1m) foreground
-  // overhangs so Layer 0 never bulges forward behind silhouettes during bold stereo parallax.
-  vec2 rBg = vec2(uDepthTexel.x * 4.6, uDepthTexel.y * 3.2);
-  vec2 bgOff[8] = vec2[8](
-    vec2(-rBg.x, 0.0), vec2(rBg.x, 0.0),
-    vec2(-rBg.x * 0.7, -rBg.y * 0.6), vec2(rBg.x * 0.7, -rBg.y * 0.6),
-    vec2(-rBg.x * 0.7, rBg.y * 0.6), vec2(rBg.x * 0.7, rBg.y * 0.6),
-    vec2(0.0, -rBg.y), vec2(0.0, rBg.y)
+  // Extended 2-ring background search (4.6x/3.2x + 9.2x/5.8x depthTexel = ~3.4% screen width)
+  // anchors Layer 0 cleanly at the true background wall depth behind strong (+0.8m) foreground
+  // overhangs so Layer 0 never leaks a duplicate foreground smear during stereo or orbit parallax.
+  vec2 rBg1 = vec2(uDepthTexel.x * 4.6, uDepthTexel.y * 3.2);
+  vec2 rBg2 = vec2(uDepthTexel.x * 9.2, uDepthTexel.y * 5.8);
+  vec2 bgDirs[8] = vec2[8](
+    vec2(-1.0, 0.0), vec2(1.0, 0.0),
+    vec2(-0.7, -0.6), vec2(0.7, -0.6),
+    vec2(-0.7, 0.6), vec2(0.7, 0.6),
+    vec2(0.0, -1.0), vec2(0.0, 1.0)
   );
   for (int i = 0; i < 8; i++) {
-    float db = sampleRawDepth(clamp(uv + bgOff[i], 0.0, 1.0));
-    minNbr = min(minNbr, db);
+    minNbr = min(minNbr, sampleRawDepth(clamp(uv + bgDirs[i] * rBg1, 0.0, 1.0)));
+    minNbr = min(minNbr, sampleRawDepth(clamp(uv + bgDirs[i] * rBg2, 0.0, 1.0)));
   }
 
   float fgOverhang = max(0.0, guidedDepth - minNbr);
@@ -445,24 +446,26 @@ void main() {
   vec4 base = sampleSrc(uv);
 
   // Fast path: non-overhang pixels keep exact native color with confidence = 1.0.
-  if (g.a < 0.04) {
+  if (g.a < 0.01) {
     outColor = vec4(base.rgb, 1.0);
     return;
   }
 
   float bgDepth = g.b;
-  // Pass 0 searches near genuine background (3.5 & 8.0 texels); Pass 1 propagates clean
-  // filled background deeper behind wider overhangs (7.5 & 17.0 texels -> ~26 texel total reach,
-  // covering >5% horizontal screen width for bold +1.0m pop-out + 6DoF head parallax).
-  float rA = mix(3.5, 7.5, uPassIndex);
-  float rB = mix(8.0, 17.0, uPassIndex);
+  // Pass 0 searches near genuine background (2.5 & 6.5 texels) with steep inverse-square
+  // distance weighting so each side of a subject strictly inherits its own adjacent wall/lamp
+  // instead of blending opposite sides into a flat muddy halo.
+  // Pass 1 propagates clean filled background deeper behind wider overhangs (6.5 & 15.0 texels)
+  // while preserving already high-confidence Pass-0 pixels near the silhouette edge!
+  float rA = mix(2.5, 6.5, uPassIndex);
+  float rB = mix(6.5, 15.0, uPassIndex);
 
   vec2 dirs[10] = vec2[10](
     vec2(-1.0, 0.0), vec2(1.0, 0.0),
     vec2(-1.6, 0.0), vec2(1.6, 0.0),
-    vec2(-1.0, -0.45), vec2(1.0, -0.45),
-    vec2(-1.0, 0.45), vec2(1.0, 0.45),
-    vec2(0.0, -1.0), vec2(0.0, 1.0)
+    vec2(-1.0, -0.35), vec2(1.0, -0.35),
+    vec2(-1.0, 0.35), vec2(1.0, 0.35),
+    vec2(0.0, -0.9), vec2(0.0, 0.9)
   );
 
   vec3 colSum = vec3(0.0);
@@ -470,6 +473,8 @@ void main() {
 
   for (int i = 0; i < 10; i++) {
     vec2 dir = dirs[i];
+    // Strongly favor horizontal background continuation (stereo & head parallax are horizontal).
+    float horizBias = (i < 4) ? 1.6 : ((i < 8) ? 0.9 : 0.45);
     for (int ring = 0; ring < 2; ring++) {
       float rad = (ring == 0) ? rA : rB;
       vec2 nuv = clamp(uv + dir * rad * uTexel, 0.0, 1.0);
@@ -478,8 +483,8 @@ void main() {
       // Strictly reject foreground pixels (depth > bgDepth): exp(-0.30 * 32) < 0.0001.
       float depthExcess = max(0.0, gn.r - bgDepth);
       float wDepth = exp(-depthExcess * 32.0);
-      float wConf = mix(1.0 - gn.a * 0.85, max(0.05, sn.a), uPassIndex);
-      float wDist = 1.0 / (0.6 + rad * 0.22);
+      float wConf = mix(1.0 - gn.a * 0.9, max(0.02, sn.a), uPassIndex);
+      float wDist = horizBias / (0.25 + rad * rad * 0.14);
       float w = wDepth * wConf * wDist;
       colSum += sn.rgb * w;
       wSum += w;
@@ -487,8 +492,11 @@ void main() {
   }
 
   vec3 filled = (wSum > 1e-4) ? (colSum / wSum) : base.rgb;
-  vec3 outRgb = mix(base.rgb, filled, smoothstep(0.0, 0.06, wSum));
-  float outConf = max(base.a, clamp(wSum * 0.45, 0.0, 1.0));
+  // Pass 1 preserves crisp high-confidence Pass-0 edge pixels so already-matched background
+  // right next to the silhouette never blurs into a muddy halo seam.
+  float keepBase = uPassIndex * smoothstep(0.45, 0.85, base.a);
+  vec3 outRgb = mix(mix(base.rgb, filled, smoothstep(0.0, 0.04, wSum)), base.rgb, keepBase);
+  float outConf = max(base.a, clamp(wSum * 0.75, 0.0, 1.0));
   outColor = vec4(outRgb, outConf);
 }
 `;
@@ -500,6 +508,7 @@ layout(location = 0) in vec2 aUv;
 
 uniform sampler2D uGuidedDepthTex;
 uniform float uLayerMode;
+uniform vec2 uGridStep;
 uniform mat4 uProj;
 uniform mat4 uView;
 uniform mat4 uModel;
@@ -524,8 +533,30 @@ out float vDepthGrad;
 void main() {
   vec4 gInfo = texture(uGuidedDepthTex, aUv);
   // Layer 0 (Background): smooth background envelope behind overhangs (gInfo.b).
-  // Layer 1 (Foreground): crisp RGB-guided full-relief depth (gInfo.r).
-  float rawDepth = (uLayerMode < 0.5) ? gInfo.b : gInfo.r;
+  // Layer 1 (Foreground): cliff-dilated foreground support plateau!
+  // Lifting background vertices within 1 mesh quad of a steep foreground overhang up to
+  // the adjacent foreground plateau keeps triangles straddling a person's outline flat at
+  // foreground depth (zero dotted zipper pinholes, zero triangular sawtooth comb cutouts),
+  // while smooth faces (diff < 0.05) remain 100% untouched. Exact silhouettes are then
+  // carved cleanly at full pixel resolution in SCREEN_FRAG via 1024x576 RGB-guided depth.
+  float rawDepth = gInfo.b;
+  if (uLayerMode > 0.5) {
+    rawDepth = gInfo.r;
+    vec2 gs = uGridStep * 1.15;
+    float maxNbrR = gInfo.r;
+    vec2 nOff[8] = vec2[8](
+      vec2(-gs.x, 0.0), vec2(gs.x, 0.0), vec2(0.0, -gs.y), vec2(0.0, gs.y),
+      vec2(-gs.x, -gs.y), vec2(gs.x, -gs.y), vec2(-gs.x, gs.y), vec2(gs.x, gs.y)
+    );
+    for (int i = 0; i < 8; i++) {
+      vec4 gn = texture(uGuidedDepthTex, clamp(aUv + nOff[i], 0.0, 1.0));
+      if (gn.a > 0.14) {
+        maxNbrR = max(maxNbrR, gn.r);
+      }
+    }
+    float cliffLift = smoothstep(0.05, 0.14, maxNbrR - gInfo.r);
+    rawDepth = mix(gInfo.r, maxNbrR, cliffLift);
+  }
 
   // 1. Strictly monotonic cubic S-curve contrast around midpoint 0.5:
   //    g(t) = c*t - 4*(c-1)*t^3 maps [0,1]->[0,1] with strictly positive slope
@@ -700,20 +731,23 @@ void main() {
 
   if (uLayerMode < 0.5) {
     // Layer 0 (Watertight Background Sheet): crisp native video everywhere except behind
-    // foreground overhangs (gPix.a > 0.25), where directional background inpainting fills
-    // occluded strips. Single-pass portal alpha eliminates double-blended border ghosts.
+    // foreground overhangs (gPix.a > 0.015), where side-coherent background inpainting
+    // replaces even the outermost 1px silhouette fringe cleanly with zero residual trace.
     vec3 nativeRgb = sampleSuperResColor(vTexUv);
     vec3 inpaintRgb = texture(uBgInpaintTex, vClampedUv).rgb;
-    vec3 bgRgb = mix(nativeRgb, inpaintRgb, smoothstep(0.22, 0.42, gPix.a));
+    vec3 bgRgb = mix(nativeRgb, inpaintRgb, smoothstep(0.015, 0.18, gPix.a));
     outColor = vec4(bgRgb, mask);
     return;
   }
 
-  // Layer 1 (Crisp Floating Foreground Cutout):
-  // Only draws pixels overhanging a recessed background (gPix.a > 0.01) and fades out
-  // cleanly across the outer portal feather so Layer 0 & Layer 1 NEVER double-blend on
-  // the screen perimeter (eliminating stereo border ghosting & cutting fill-rate ~45%).
-  float overhangSupport = smoothstep(0.02, 0.22, gPix.a) * smoothstep(0.25, 0.85, mask);
+  // Layer 1 (Seamless Full-Interior Foreground Sheet):
+  // Draws continuously across the entire interior of the screen (mask >= 0.95) so wide
+  // subjects (coats/torsos) NEVER suffer an interior Layer-1 -> Layer-0 handoff zipper seam,
+  // while outer portal feather pixels (mask < 0.95) stay overhang-gated to prevent double-blending.
+  float overhangSupport = max(
+    smoothstep(0.95, 0.999, mask),
+    smoothstep(0.02, 0.22, gPix.a) * smoothstep(0.25, 0.85, mask)
+  );
   if (overhangSupport < 0.02) {
     discard;
   }
@@ -1663,6 +1697,7 @@ export class SpatialRenderer {
   private readonly uGuidedDepthTexLoc: WebGLUniformLocation | null;
   private readonly uBgInpaintTexLoc: WebGLUniformLocation | null;
   private readonly uLayerMode: WebGLUniformLocation | null;
+  private readonly uGridStep: WebGLUniformLocation | null;
 
   private readonly uJbuColorTexLoc: WebGLUniformLocation | null;
   private readonly uJbuDepthTexLoc: WebGLUniformLocation | null;
@@ -1839,6 +1874,7 @@ export class SpatialRenderer {
     this.uGuidedDepthTexLoc = gl.getUniformLocation(this.screenProgram, 'uGuidedDepthTex');
     this.uBgInpaintTexLoc = gl.getUniformLocation(this.screenProgram, 'uBgInpaintTex');
     this.uLayerMode = gl.getUniformLocation(this.screenProgram, 'uLayerMode');
+    this.uGridStep = gl.getUniformLocation(this.screenProgram, 'uGridStep');
 
     this.uJbuColorTexLoc = gl.getUniformLocation(this.jbuProgram, 'uColorTex');
     this.uJbuDepthTexLoc = gl.getUniformLocation(this.jbuProgram, 'uDepthTex');
@@ -4087,6 +4123,7 @@ export class SpatialRenderer {
       headLocalPos ? headLocalPos.z : 0,
     );
     gl.uniform2f(this.uColorTexel, this.colorTexel[0], this.colorTexel[1]);
+    gl.uniform2f(this.uGridStep, 1 / this.gridCols, 1 / this.gridRows);
     const srSharpen =
       this.superResolution === 'off' ? 0 : this.superResolution === 'gpu' ? 0.42 : 0.25;
     gl.uniform1f(this.uSrSharpen, srSharpen);

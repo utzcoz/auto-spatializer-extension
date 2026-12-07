@@ -1,0 +1,164 @@
+{
+  "width": 960,
+  "height": 540,
+  "fps": 2,
+  "durationSec": 6.0,
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0.0,
+      "scene": "courtyard_walk",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.151,
+        0.0426,
+        0.4115,
+        0.9981
+      ],
+      "dxPx": -210
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "scene": "courtyard_walk",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.2135,
+        0.0519,
+        0.474,
+        0.9981
+      ],
+      "dxPx": -150
+    },
+    {
+      "index": 2,
+      "timeSec": 1.0,
+      "scene": "courtyard_walk",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.276,
+        0.0463,
+        0.5365,
+        0.9981
+      ],
+      "dxPx": -90
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "scene": "courtyard_walk",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.3385,
+        0.0352,
+        0.599,
+        0.9907
+      ],
+      "dxPx": -30
+    },
+    {
+      "index": 4,
+      "timeSec": 2.0,
+      "scene": "courtyard_walk",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.401,
+        0.037,
+        0.6615,
+        0.9926
+      ],
+      "dxPx": 30
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "scene": "courtyard_walk",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.4635,
+        0.0481,
+        0.724,
+        0.9981
+      ],
+      "dxPx": 90
+    },
+    {
+      "index": 6,
+      "timeSec": 3.0,
+      "scene": "courtyard_walk",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.526,
+        0.05,
+        0.7865,
+        0.9981
+      ],
+      "dxPx": 150
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "scene": "courtyard_walk",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.5885,
+        0.0389,
+        0.849,
+        0.9944
+      ],
+      "dxPx": 210
+    },
+    {
+      "index": 8,
+      "timeSec": 4.0,
+      "scene": "cafe_portrait",
+      "sceneCut": true,
+      "personBboxNorm": [
+        0.31,
+        0.13,
+        0.7,
+        0.99
+      ],
+      "dxPx": 0
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "scene": "cafe_portrait",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.31,
+        0.13,
+        0.7,
+        0.99
+      ],
+      "dxPx": 0
+    },
+    {
+      "index": 10,
+      "timeSec": 5.0,
+      "scene": "cafe_portrait",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.31,
+        0.13,
+        0.7,
+        0.99
+      ],
+      "dxPx": 0
+    },
+    {
+      "index": 11,
+      "timeSec": 5.5,
+      "scene": "cafe_portrait",
+      "sceneCut": false,
+      "personBboxNorm": [
+        0.31,
+        0.13,
+        0.7,
+        0.99
+      ],
+      "dxPx": 0
+    }
+  ]
+}

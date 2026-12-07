@@ -1,0 +1,8 @@
+tests/e2e/fixtures/*.png filter=lfs diff=lfs merge=lfs -text
+public/assets/*.jpg filter=lfs diff=lfs merge=lfs -text
+public/assets/*.hdr filter=lfs diff=lfs merge=lfs -text
+public/assets/*.exr filter=lfs diff=lfs merge=lfs -text
+*.mp4 filter=lfs diff=lfs merge=lfs -text
+*.webm filter=lfs diff=lfs merge=lfs -text
+*.mov filter=lfs diff=lfs merge=lfs -text
+tests/e2e/fixtures/*.jpg filter=lfs diff=lfs merge=lfs -text

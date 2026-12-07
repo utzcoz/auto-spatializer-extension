@@ -1,0 +1,1540 @@
+#!/usr/bin/env node
+/**
+ * Real Example-Media Per-Frame Spatializer & Super-Resolution E2E Evaluator
+ *
+ * Launches real Chrome with the built MV3 extension and evaluates realistic
+ * example images + a real multi-frame H.264 moving-person video (with hard
+ * editorial scene cut) frame-by-frame across BOTH spatialization and
+ * super-resolution (`off` vs `gpu`):
+ *
+ *   1. Portrait Person (`portrait_person.jpg`):
+ *      - Stereo SBS pop & foreground-vs-background depth separation
+ *      - Horizontal parallax orbit (`left` / `right`) exposing real disocclusions
+ *      - Silhouette anti-aliasing / sawtooth roughness & seam smoothness
+ *      - Super-Resolution acuity gain, anti-ringing safety, color fidelity & edge safety
+ *   2. High-Detail Architecture (`architecture_detail.jpg`):
+ *      - 3D depth separation (foreground olive tree / column vs distant archway)
+ *      - Super-Resolution fine-texture detail gain & zero overshoot ringing
+ *   3. Continuous Moving-Person Video (`moving_person.mp4`, all 12 frames):
+ *      - Played continuously (`playbackRate = 0.5`, zero `seeked` resets) so real
+ *        temporal EMA + GPU crossfade run live across every frame
+ *      - Per-frame foreground 3D stereo pop vs background
+ *      - Per-frame residual previous-frame outline / ghost detection in the newly
+ *        uncovered wake behind the walking person (frames 1..7)
+ *      - Frame-0 post-cut residual check on hard editorial cut (frame 8)
+ *      - Per-frame silhouette aliasing & live-video SR verification
+ *
+ * Set `EVAL_SAVE_DIR=/path/to/dir` (or `--save-dir <dir>`) to export full-res
+ * rendered screenshots and 2x zoomed silhouette crops for visual inspection.
+ */
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '../..');
+const distDir = path.join(rootDir, 'dist');
+const fixturesDir = path.join(__dirname, 'fixtures');
+const modelsDir = path.join(rootDir, 'models');
+
+function parseSaveDir() {
+  const idx = process.argv.indexOf('--save-dir');
+  if (idx >= 0 && process.argv[idx + 1]) {
+    return path.resolve(process.argv[idx + 1]);
+  }
+  return process.env.EVAL_SAVE_DIR ? path.resolve(process.env.EVAL_SAVE_DIR) : null;
+}
+
+const SAVE_DIR = parseSaveDir();
+if (SAVE_DIR) {
+  fs.mkdirSync(SAVE_DIR, { recursive: true });
+}
+
+function findChromeBinary() {
+  for (const candidate of [
+    process.env.CHROME_PATH,
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ]) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error('No Chrome/Chromium binary found (set CHROME_PATH)');
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function mean(arr) {
+  if (!arr.length) return 0;
+  let s = 0;
+  for (let i = 0; i < arr.length; i++) s += arr[i];
+  return s / arr.length;
+}
+
+function percentile(arr, p) {
+  if (!arr.length) return 0;
+  const sorted = [...arr].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(sorted.length * p)));
+  return sorted[idx];
+}
+
+function decodePngRgba(pngBuffer) {
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let colorType = 6;
+  const idat = [];
+  while (offset < pngBuffer.length) {
+    const len = pngBuffer.readUInt32BE(offset);
+    const type = pngBuffer.toString('ascii', offset + 4, offset + 8);
+    const data = pngBuffer.subarray(offset + 8, offset + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const unpacked = new Uint8Array(width * height * bpp);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const srcRow = y * (stride + 1) + 1;
+    const dstRow = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? unpacked[dstRow + x - bpp] : 0;
+      const b = y > 0 ? unpacked[dstRow - stride + x] : 0;
+      const c = x >= bpp && y > 0 ? unpacked[dstRow - stride + x - bpp] : 0;
+      let val = raw[srcRow + x];
+      if (filter === 1) val = (val + a) & 0xff;
+      else if (filter === 2) val = (val + b) & 0xff;
+      else if (filter === 3) val = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        val = (val + pr) & 0xff;
+      }
+      unpacked[dstRow + x] = val;
+    }
+  }
+  if (bpp === 4) {
+    return { width, height, rgba: unpacked };
+  }
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0, j = 0; i < unpacked.length; i += 3, j += 4) {
+    rgba[j] = unpacked[i];
+    rgba[j + 1] = unpacked[i + 1];
+    rgba[j + 2] = unpacked[i + 2];
+    rgba[j + 3] = 255;
+  }
+  return { width, height, rgba };
+}
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function encodePngRgba(width, height, rgba) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const raw = Buffer.alloc(height * (1 + width * 4));
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (1 + width * 4);
+    raw[rowStart] = 0;
+    const srcStart = y * width * 4;
+    raw.set(rgba.subarray(srcStart, srcStart + width * 4), rowStart + 1);
+  }
+  const idat = zlib.deflateSync(raw, { level: 6 });
+  return Buffer.concat([
+    sig,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function saveCropZoom(img, filename, rx0, ry0, rx1, ry1, scale = 2) {
+  if (!SAVE_DIR) return;
+  const x0 = clamp(Math.floor(img.width * rx0), 0, img.width - 1);
+  const y0 = clamp(Math.floor(img.height * ry0), 0, img.height - 1);
+  const x1 = clamp(Math.ceil(img.width * rx1), x0 + 1, img.width);
+  const y1 = clamp(Math.ceil(img.height * ry1), y0 + 1, img.height);
+  const cw = x1 - x0;
+  const ch = y1 - y0;
+  const outW = cw * scale;
+  const outH = ch * scale;
+  const out = new Uint8Array(outW * outH * 4);
+  for (let y = 0; y < outH; y++) {
+    const sy = y0 + Math.floor(y / scale);
+    for (let x = 0; x < outW; x++) {
+      const sx = x0 + Math.floor(x / scale);
+      const si = (sy * img.width + sx) * 4;
+      const di = (y * outW + x) * 4;
+      out[di] = img.rgba[si];
+      out[di + 1] = img.rgba[si + 1];
+      out[di + 2] = img.rgba[si + 2];
+      out[di + 3] = 255;
+    }
+  }
+  fs.writeFileSync(path.join(SAVE_DIR, filename), encodePngRgba(outW, outH, out));
+}
+
+function lumaAt(img, x, y) {
+  const i = (y * img.width + x) * 4;
+  return img.rgba[i] * 0.299 + img.rgba[i + 1] * 0.587 + img.rgba[i + 2] * 0.114;
+}
+
+/**
+ * Computes per-pixel SBS RGB disparity map `|L - R|` inside the left-eye half
+ * and returns region stats (`mean`, `p90`, `max`, `changedFrac`).
+ */
+function sbsRegionStats(img, ex0, ey0, ex1, ey1) {
+  const halfW = Math.floor(img.width / 2);
+  const x0 = clamp(Math.floor(halfW * ex0), 0, halfW - 1);
+  const x1 = clamp(Math.ceil(halfW * ex1), x0 + 1, halfW);
+  const y0 = clamp(Math.floor(img.height * ey0), 0, img.height - 1);
+  const y1 = clamp(Math.ceil(img.height * ey1), y0 + 1, img.height);
+  const vals = [];
+  let sum = 0;
+  let max = 0;
+  let changed = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const ia = (y * img.width + x) * 4;
+      const ib = (y * img.width + x + halfW) * 4;
+      const d =
+        (Math.abs(img.rgba[ia] - img.rgba[ib]) +
+          Math.abs(img.rgba[ia + 1] - img.rgba[ib + 1]) +
+          Math.abs(img.rgba[ia + 2] - img.rgba[ib + 2])) /
+        3;
+      vals.push(d);
+      sum += d;
+      if (d > max) max = d;
+      if (d > 8) changed++;
+    }
+  }
+  const n = Math.max(1, vals.length);
+  return {
+    mean: sum / n,
+    p90: percentile(vals, 0.9),
+    max,
+    changedFrac: changed / n,
+  };
+}
+
+/**
+ * Estimates true signed horizontal stereo shift (in pixels, positive = popped closer)
+ * via 1D horizontal block matching between Left and Right eyes of an SBS image.
+ */
+function estimateHorizontalStereoShiftPx(img, ex0, ey0, ex1, ey1, maxShift = 22) {
+  const halfW = Math.floor(img.width / 2);
+  const x0 = clamp(Math.floor(halfW * ex0), maxShift + 2, halfW - maxShift - 2);
+  const x1 = clamp(Math.ceil(halfW * ex1), x0 + 4, halfW - maxShift - 2);
+  const y0 = clamp(Math.floor(img.height * ey0), 2, img.height - 3);
+  const y1 = clamp(Math.ceil(img.height * ey1), y0 + 4, img.height - 3);
+  let bestShift = 0;
+  let bestErr = Number.POSITIVE_INFINITY;
+  for (let shift = -maxShift; shift <= maxShift; shift++) {
+    let err = 0;
+    let cnt = 0;
+    for (let y = y0; y < y1; y += 2) {
+      for (let x = x0; x < x1; x += 2) {
+        const ia = (y * img.width + x) * 4;
+        const rx = x + shift;
+        if (rx < 0 || rx >= halfW) continue;
+        const ib = (y * img.width + halfW + rx) * 4;
+        err +=
+          Math.abs(img.rgba[ia] - img.rgba[ib]) +
+          Math.abs(img.rgba[ia + 1] - img.rgba[ib + 1]) +
+          Math.abs(img.rgba[ia + 2] - img.rgba[ib + 2]);
+        cnt++;
+      }
+    }
+    const avg = err / Math.max(1, cnt);
+    if (avg < bestErr) {
+      bestErr = avg;
+      bestShift = shift;
+    }
+  }
+  return { shiftPx: bestShift, matchMae: bestErr / 3 };
+}
+
+/**
+ * Measures silhouette aliasing / jagged sawtooth energy along a rendered subject outline
+ * inside a stereo/parallax-shifted frame (`img` or left eye of SBS if `sbsEye=true`):
+ *   1. Locates the crispest foreground-to-background edge x(y) on each scanline along
+ *      both left and right sides of the subject bbox.
+ *   2. Computes 2nd-derivative contour jitter `|x(y+1) - 2*x(y) + x(y-1)|` (smooth curves
+ *      have near-zero 2nd derivative; jagged sawtooth triangle bites & stair-steps spike!).
+ *   3. Measures stair-step / diagonal-zipper pixel energy (`aliasExcessRatio`): compares
+ *      the ratio of high-frequency checkerboard/sawtooth Laplacian energy right on the
+ *      disoccluded outline (`orbitImg`) against the clean center-eye frame (`centerImg`).
+ *      If the spatializer adds jagged sawtooth cutouts or double-edge seams when viewed
+ *      from a stereo/parallax angle, `aliasExcessRatio` rises immediately!
+ */
+function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = false) {
+  const w = isSbs ? Math.floor(shiftedImg.width / 2) : shiftedImg.width;
+  const h = shiftedImg.height;
+  const cw = centerImg.width;
+  const ch = centerImg.height;
+  const [bx0, by0, bx1, by1] = bboxNorm;
+
+  // 1. Scanline contour 2nd-derivative roughness along left & right silhouette strips
+  const yStart = clamp(Math.floor(h * (by0 + 0.08)), 6, h - 7);
+  const yEnd = clamp(Math.floor(h * Math.min(0.92, by1 - 0.06)), yStart + 16, h - 6);
+
+  const measureSideContour = (xCenterFrac) => {
+    const xMin = clamp(Math.floor(w * (xCenterFrac - 0.06)), 4, w - 5);
+    const xMax = clamp(Math.ceil(w * (xCenterFrac + 0.06)), xMin + 8, w - 5);
+    const xs = [];
+    for (let y = yStart; y < yEnd; y++) {
+      let bestX = -1;
+      let bestGrad = 0;
+      for (let x = xMin; x <= xMax; x++) {
+        // Compute horizontal gradient across a 2px window for sub-pixel edge localization
+        const g = Math.abs(lumaAt(shiftedImg, x + 1, y) - lumaAt(shiftedImg, x - 1, y));
+        if (g > bestGrad) {
+          bestGrad = g;
+          bestX = x;
+        }
+      }
+      if (bestGrad >= 18 && bestX >= 0) {
+        // Parabolic sub-pixel peak refinement
+        const gL = Math.abs(lumaAt(shiftedImg, bestX, y) - lumaAt(shiftedImg, bestX - 2, y));
+        const gR = Math.abs(lumaAt(shiftedImg, bestX + 2, y) - lumaAt(shiftedImg, bestX, y));
+        const denom = 2 * (gL - 2 * bestGrad + gR);
+        const sub = Math.abs(denom) > 1e-3 ? clamp((gL - gR) / denom, -0.5, 0.5) : 0;
+        xs.push({ y, x: bestX + sub });
+      }
+    }
+    const curvs = [];
+    let spikeSteps = 0;
+    for (let i = 1; i < xs.length - 1; i++) {
+      if (xs[i].y === xs[i - 1].y + 1 && xs[i + 1].y === xs[i].y + 1) {
+        // Ignore genuine background jumps > 8px (e.g. hair gap onto bright window);
+        // focus on local 1.5..7px jagged sawtooth / staircase ripples on continuous contour.
+        const d1 = Math.abs(xs[i].x - xs[i - 1].x);
+        const d2 = Math.abs(xs[i + 1].x - xs[i].x);
+        if (d1 < 8 && d2 < 8) {
+          const curv = Math.abs(xs[i + 1].x - 2 * xs[i].x + xs[i - 1].x);
+          curvs.push(curv);
+          if (curv > 1.75) spikeSteps++;
+        }
+      }
+    }
+    return {
+      samples: curvs.length,
+      meanCurvPx: mean(curvs),
+      p90CurvPx: percentile(curvs, 0.9),
+      sawtoothFrac: curvs.length > 0 ? spikeSteps / curvs.length : 0,
+    };
+  };
+
+  const leftSide = measureSideContour(bx0);
+  const rightSide = measureSideContour(bx1);
+  const meanCurvPx = (leftSide.meanCurvPx + rightSide.meanCurvPx) / 2;
+  const sawtoothFrac = (leftSide.sawtoothFrac + rightSide.sawtoothFrac) / 2;
+
+  // 2. Compare high-frequency sawtooth/checkerboard Laplacian energy in the ±6% silhouette
+  //    bands of the shifted (stereo/orbit) view vs the clean center-eye frame.
+  const bandHighFreqEnergy = (im, widthLim, heightLim) => {
+    let sumHf = 0;
+    let cnt = 0;
+    const bands = [
+      [bx0 - 0.055, bx0 + 0.055],
+      [bx1 - 0.055, bx1 + 0.055],
+    ];
+    for (const [f0, f1] of bands) {
+      const xa = clamp(Math.floor(widthLim * f0), 2, widthLim - 3);
+      const xb = clamp(Math.ceil(widthLim * f1), xa + 2, widthLim - 3);
+      const ya = clamp(Math.floor(heightLim * (by0 + 0.05)), 2, heightLim - 3);
+      const yb = clamp(Math.floor(heightLim * Math.min(0.94, by1 - 0.04)), ya + 2, heightLim - 3);
+      for (let y = ya; y < yb; y++) {
+        for (let x = xa; x < xb; x++) {
+          // 2x2 diagonal/checkerboard high-pass filter sensitive to jagged staircase pixels
+          const c00 = lumaAt(im, x, y);
+          const c10 = lumaAt(im, x + 1, y);
+          const c01 = lumaAt(im, x, y + 1);
+          const c11 = lumaAt(im, x + 1, y + 1);
+          const diagAlias = Math.abs(c00 - c10 - c01 + c11);
+          sumHf += diagAlias;
+          cnt++;
+        }
+      }
+    }
+    return sumHf / Math.max(1, cnt);
+  };
+
+  const centerHf = bandHighFreqEnergy(centerImg, cw, ch);
+  const shiftedHf = bandHighFreqEnergy(shiftedImg, w, h);
+  const aliasExcessRatio = shiftedHf / Math.max(0.5, centerHf);
+
+  // 3. Dedicated Interior Zipper / Pinhole Detector:
+  //    In `shiftedImg`, bright background bleed dots or triangular sawtooth comb-teeth
+  //    inside the foreground person's dark hair/coat rim show up as sharp isolated high-luma
+  //    spikes (> +28 luma above their 5x5 local median/neighbors along the inner rim).
+  let pinholeCount = 0;
+  let rimPixels = 0;
+  const innerBands = [
+    [bx0 + 0.005, bx0 + 0.045],
+    [bx1 - 0.045, bx1 - 0.005],
+  ];
+  for (const [f0, f1] of innerBands) {
+    const xa = clamp(Math.floor(w * f0), 4, w - 5);
+    const xb = clamp(Math.ceil(w * f1), xa + 2, w - 5);
+    const ya = clamp(Math.floor(h * (by0 + 0.1)), 4, h - 5);
+    const yb = clamp(Math.floor(h * Math.min(0.92, by1 - 0.06)), ya + 2, h - 5);
+    for (let y = ya; y < yb; y++) {
+      for (let x = xa; x < xb; x++) {
+        const c = lumaAt(shiftedImg, x, y);
+        const l2 = lumaAt(shiftedImg, x - 2, y);
+        const r2 = lumaAt(shiftedImg, x + 2, y);
+        const u2 = lumaAt(shiftedImg, x, y - 2);
+        const d2 = lumaAt(shiftedImg, x, y + 2);
+        const nbrMax = Math.max(l2, r2, u2, d2);
+        const nbrMin = Math.min(l2, r2, u2, d2);
+        // Isolated bright/dark puncture spike strictly surrounded by opposite-tone coat/hair
+        if (c > nbrMax + 26 || c < nbrMin - 26) {
+          pinholeCount++;
+        }
+        rimPixels++;
+      }
+    }
+  }
+  const zipperPinholeFrac = pinholeCount / Math.max(1, rimPixels);
+
+  // Score 0..100: penalize contour sawtooth spikes, high 2nd-derivative jitter, elevated
+  // diagonal alias energy, and interior dotted zipper pinholes.
+  const curvPenalty = clamp((meanCurvPx - 0.55) * 28, 0, 35);
+  const sawPenalty = clamp((sawtoothFrac - 0.08) * 140, 0, 30);
+  const hfPenalty = clamp((aliasExcessRatio - 1.08) * 65, 0, 30);
+  const pinholePenalty = clamp((zipperPinholeFrac - 0.0015) * 4500, 0, 45);
+  const score = clamp(100 - curvPenalty - sawPenalty - hfPenalty - pinholePenalty, 0, 100);
+
+  return {
+    score: Number(score.toFixed(1)),
+    meanCurvPx: Number(meanCurvPx.toFixed(3)),
+    sawtoothFrac: Number(sawtoothFrac.toFixed(3)),
+    zipperPinholeFrac: Number(zipperPinholeFrac.toFixed(5)),
+    centerHf: Number(centerHf.toFixed(3)),
+    shiftedHf: Number(shiftedHf.toFixed(3)),
+    aliasExcessRatio: Number(aliasExcessRatio.toFixed(3)),
+    contourSamples: leftSide.samples + rightSide.samples,
+  };
+}
+
+/**
+ * Evaluates Super-Resolution (`srOn` vs `srOff`) on a rendered frame:
+ *   - Acuity gain: Tenengrad Sobel gradient energy ratio (`srOn / srOff`)
+ *   - Anti-ringing safety: fraction of pixels exceeding local 3x3 `srOff` [min, max]
+ *     envelope by > 6/255 (strict RCAS clamping must keep this near 0%)
+ *   - Color fidelity: mean luminance/RGB bias (`|mean(srOn) - mean(srOff)|`)
+ *   - Structural PSNR between `srOn` and `srOff`
+ */
+function evaluateSuperResolution(srOffImg, srOnImg, roiNorm = [0.12, 0.12, 0.88, 0.88]) {
+  const w = Math.min(srOffImg.width, srOnImg.width);
+  const h = Math.min(srOffImg.height, srOnImg.height);
+  const x0 = clamp(Math.floor(w * roiNorm[0]), 2, w - 3);
+  const x1 = clamp(Math.ceil(w * roiNorm[2]), x0 + 4, w - 3);
+  const y0 = clamp(Math.floor(h * roiNorm[1]), 2, h - 3);
+  const y1 = clamp(Math.ceil(h * roiNorm[3]), y0 + 4, h - 3);
+
+  let gradOffSum = 0;
+  let gradOnSum = 0;
+  let overshootCount = 0;
+  let mseSum = 0;
+  let lumOffSum = 0;
+  let lumOnSum = 0;
+  let pxCount = 0;
+
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      // Sobel Tenengrad energy
+      const gxOff =
+        -lumaAt(srOffImg, x - 1, y - 1) +
+        lumaAt(srOffImg, x + 1, y - 1) -
+        2 * lumaAt(srOffImg, x - 1, y) +
+        2 * lumaAt(srOffImg, x + 1, y) -
+        lumaAt(srOffImg, x - 1, y + 1) +
+        lumaAt(srOffImg, x + 1, y + 1);
+      const gyOff =
+        -lumaAt(srOffImg, x - 1, y - 1) -
+        2 * lumaAt(srOffImg, x, y - 1) -
+        lumaAt(srOffImg, x + 1, y - 1) +
+        lumaAt(srOffImg, x - 1, y + 1) +
+        2 * lumaAt(srOffImg, x, y + 1) +
+        lumaAt(srOffImg, x + 1, y + 1);
+      const gxOn =
+        -lumaAt(srOnImg, x - 1, y - 1) +
+        lumaAt(srOnImg, x + 1, y - 1) -
+        2 * lumaAt(srOnImg, x - 1, y) +
+        2 * lumaAt(srOnImg, x + 1, y) -
+        lumaAt(srOnImg, x - 1, y + 1) +
+        lumaAt(srOnImg, x + 1, y + 1);
+      const gyOn =
+        -lumaAt(srOnImg, x - 1, y - 1) -
+        2 * lumaAt(srOnImg, x, y - 1) -
+        lumaAt(srOnImg, x + 1, y - 1) +
+        lumaAt(srOnImg, x - 1, y + 1) +
+        2 * lumaAt(srOnImg, x, y + 1) +
+        lumaAt(srOnImg, x + 1, y + 1);
+      gradOffSum += Math.hypot(gxOff, gyOff);
+      gradOnSum += Math.hypot(gxOn, gyOn);
+
+      // Local 3x3 envelope anti-ringing check (luma)
+      let minL = 255;
+      let maxL = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const l = lumaAt(srOffImg, x + dx, y + dy);
+          if (l < minL) minL = l;
+          if (l > maxL) maxL = l;
+        }
+      }
+      const lOn = lumaAt(srOnImg, x, y);
+      const lOff = lumaAt(srOffImg, x, y);
+      if (lOn < minL - 6 || lOn > maxL + 6) {
+        overshootCount++;
+      }
+      lumOffSum += lOff;
+      lumOnSum += lOn;
+
+      const ia = (y * srOffImg.width + x) * 4;
+      const ib = (y * srOnImg.width + x) * 4;
+      const dr = srOnImg.rgba[ib] - srOffImg.rgba[ia];
+      const dg = srOnImg.rgba[ib + 1] - srOffImg.rgba[ia + 1];
+      const db = srOnImg.rgba[ib + 2] - srOffImg.rgba[ia + 2];
+      mseSum += (dr * dr + dg * dg + db * db) / 3;
+      pxCount++;
+    }
+  }
+
+  const acuityGain = gradOnSum / Math.max(1e-3, gradOffSum);
+  const ringingFrac = overshootCount / Math.max(1, pxCount);
+  const colorBias = Math.abs(lumOnSum - lumOffSum) / Math.max(1, pxCount);
+  const mse = mseSum / Math.max(1, pxCount);
+  const psnrDb = mse <= 1e-6 ? 60 : 10 * Math.log10((255 * 255) / mse);
+
+  // Ideal acuity gain is 1.04..1.40; ringingFrac < 0.005; colorBias < 1.2
+  let acuityScore = 100;
+  if (acuityGain < 1.02) acuityScore = clamp((acuityGain - 0.95) * 1400, 0, 95);
+  else if (acuityGain > 1.55) acuityScore = clamp(100 - (acuityGain - 1.55) * 120, 0, 100);
+  const ringPenalty = clamp(ringingFrac * 4000, 0, 50);
+  const biasPenalty = clamp(Math.max(0, colorBias - 0.8) * 20, 0, 25);
+  const score = clamp(acuityScore - ringPenalty - biasPenalty, 0, 100);
+
+  return {
+    score: Number(score.toFixed(1)),
+    acuityGain: Number(acuityGain.toFixed(4)),
+    ringingFrac: Number(ringingFrac.toFixed(5)),
+    colorBias: Number(colorBias.toFixed(3)),
+    psnrDb: Number(psnrDb.toFixed(2)),
+  };
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.id = 1;
+    this.pending = new Map();
+    this.listeners = [];
+    this.ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id) {
+        const p = this.pending.get(msg.id);
+        if (p) {
+          this.pending.delete(msg.id);
+          if (msg.error) p.reject(new Error(`${p.method}: ${msg.error.message}`));
+          else p.resolve(msg.result);
+        }
+      } else if (msg.method) {
+        for (const fn of this.listeners) fn(msg);
+      }
+    });
+  }
+  ready() {
+    return new Promise((res, rej) => {
+      this.ws.addEventListener('open', res, { once: true });
+      this.ws.addEventListener('error', rej, { once: true });
+    });
+  }
+  onEvent(fn) {
+    this.listeners.push(fn);
+  }
+  send(method, params = {}, sessionId) {
+    const id = this.id++;
+    const body = { id, method, params };
+    if (sessionId) body.sessionId = sessionId;
+    this.ws.send(JSON.stringify(body));
+    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject, method }));
+  }
+  close() {
+    this.ws.close();
+  }
+}
+
+function makeFixturePageHtml(kind) {
+  const mediaTag =
+    kind === 'portrait'
+      ? `<img id="eval-target" src="/fixtures/portrait_person.jpg" width="960" height="540" alt="Portrait Person" />`
+      : kind === 'architecture'
+        ? `<img id="eval-target" src="/fixtures/architecture_detail.jpg" width="960" height="540" alt="Architecture Detail" />`
+        : `<video id="eval-target" src="/fixtures/moving_person.mp4" width="960" height="540" muted playsinline preload="auto"></video>`;
+  return `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Auto-Spatializer Visual Quality & SR Eval (${kind})</title>
+  <style>
+    html, body { margin: 0; padding: 0; overflow: hidden; background: #090d16; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+    img, video { width: 960px; height: 540px; object-fit: cover; display: block; background: #000; }
+  </style>
+</head>
+<body>${mediaTag}</body>
+</html>`;
+}
+
+async function run() {
+  assert(
+    fs.existsSync(path.join(distDir, 'manifest.json')),
+    'dist/ missing — run npm run build first',
+  );
+  for (const fn of [
+    'portrait_person.jpg',
+    'architecture_detail.jpg',
+    'moving_person.mp4',
+    'moving_person_meta.json',
+  ]) {
+    assert(fs.existsSync(path.join(fixturesDir, fn)), `Missing fixture: tests/e2e/fixtures/${fn}`);
+  }
+  const videoMeta = JSON.parse(
+    fs.readFileSync(path.join(fixturesDir, 'moving_person_meta.json'), 'utf8'),
+  );
+  const chromeBin = findChromeBinary();
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = (req.url || '/').split('?')[0];
+    if (reqUrl.startsWith('/models/')) {
+      const file = path.join(modelsDir, path.basename(reqUrl));
+      if (fs.existsSync(file)) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        fs.createReadStream(file).pipe(res);
+        return;
+      }
+    }
+    if (reqUrl.startsWith('/fixtures/')) {
+      const file = path.join(fixturesDir, path.basename(reqUrl));
+      if (fs.existsSync(file)) {
+        const ext = path.extname(file).toLowerCase();
+        const mime =
+          ext === '.jpg'
+            ? 'image/jpeg'
+            : ext === '.mp4'
+              ? 'video/mp4'
+              : ext === '.json'
+                ? 'application/json'
+                : 'application/octet-stream';
+        const stat = fs.statSync(file);
+        const range = req.headers.range;
+        if (range) {
+          const m = range.match(/bytes=(\d+)-(\d*)/);
+          const start = m ? Number(m[1]) : 0;
+          const end = m?.[2] ? Number(m[2]) : stat.size - 1;
+          res.writeHead(206, {
+            'Content-Type': mime,
+            'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': end - start + 1,
+          });
+          fs.createReadStream(file, { start, end }).pipe(res);
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': stat.size,
+        });
+        fs.createReadStream(file).pipe(res);
+        return;
+      }
+    }
+    const kind =
+      reqUrl === '/architecture' ? 'architecture' : reqUrl === '/video' ? 'video' : 'portrait';
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(makeFixturePageHtml(kind));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-visual-eval-'));
+  const chrome = spawn(
+    chromeBin,
+    [
+      `--user-data-dir=${userDataDir}`,
+      '--remote-debugging-port=0',
+      '--enable-unsafe-extension-debugging',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--window-size=1280,820',
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-unsafe-swiftshader',
+      '--ignore-gpu-blocklist',
+      '--headless=new',
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+
+  let wsUrl = '';
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error('Timed out waiting for Chrome DevTools')),
+      15000,
+    );
+    chrome.stderr.on('data', (chunk) => {
+      const m = chunk.toString().match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) {
+        wsUrl = m[1];
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  });
+
+  const cdp = new CdpClient(wsUrl);
+  await cdp.ready();
+
+  try {
+    const loaded = await cdp.send('Extensions.loadUnpacked', { path: distDir });
+    const extId = loaded.id;
+
+    // Configure local cached Depth Anything V2 Q4 model + default settings
+    if (fs.existsSync(path.join(modelsDir, 'model_q4.onnx'))) {
+      const popupTarget = await cdp.send('Target.createTarget', {
+        url: `chrome-extension://${extId}/popup.html`,
+      });
+      const { sessionId: popupSession } = await cdp.send('Target.attachToTarget', {
+        targetId: popupTarget.targetId,
+        flatten: true,
+      });
+      await sleep(350);
+      await cdp.send(
+        'Runtime.evaluate',
+        {
+          expression: `chrome.storage.local.set({
+            settingsVersion: 10,
+            depthModel: 'v2-small-q4',
+            modelBaseUrl: ${JSON.stringify(`${baseUrl}/models`)},
+            superResolution: 'gpu',
+            comfortMode: false,
+            temporalMultiFrame: false
+          })`,
+          awaitPromise: true,
+        },
+        popupSession,
+      );
+      await cdp.send('Target.closeTarget', { targetId: popupTarget.targetId });
+    }
+
+    const pageTarget = await cdp.send('Target.createTarget', { url: `${baseUrl}/portrait` });
+    const { sessionId } = await cdp.send('Target.attachToTarget', {
+      targetId: pageTarget.targetId,
+      flatten: true,
+    });
+
+    const runtimeErrors = [];
+    cdp.onEvent((msg) => {
+      if (msg.sessionId === sessionId && msg.method === 'Runtime.exceptionThrown') {
+        runtimeErrors.push(msg.params.exceptionDetails?.text || 'exception');
+      }
+    });
+
+    await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('DOM.enable', {}, sessionId);
+    await cdp.send('Runtime.enable', {}, sessionId);
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width: 1280, height: 820, deviceScaleFactor: 1, mobile: false },
+      sessionId,
+    );
+
+    async function navigateAndWaitMedia(route) {
+      await cdp.send('Page.navigate', { url: `${baseUrl}${route}` }, sessionId);
+      await sleep(350);
+      await cdp.send(
+        'Runtime.evaluate',
+        {
+          expression: `new Promise((resolve) => {
+            const check = () => {
+              const el = document.getElementById('eval-target');
+              if (!el) return false;
+              if (el.tagName === 'IMG') return el.complete && el.naturalWidth > 0;
+              if (el.tagName === 'VIDEO') return el.readyState >= 2 && el.videoWidth > 0;
+              return false;
+            };
+            if (check()) return resolve(true);
+            const iv = setInterval(() => { if (check()) { clearInterval(iv); resolve(true); } }, 80);
+          })`,
+          awaitPromise: true,
+        },
+        sessionId,
+      );
+      await sleep(900);
+    }
+
+    await navigateAndWaitMedia('/portrait');
+
+    async function inspect() {
+      const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, sessionId);
+      const out = { buttons: [], overlay: null };
+      const attrs = (n) => {
+        const m = {};
+        const a = n.attributes || [];
+        for (let i = 0; i < a.length; i += 2) m[a[i]] = a[i + 1];
+        return m;
+      };
+      const textOf = (n) => {
+        if (n.nodeType === 3) return n.nodeValue || '';
+        return (n.children || []).map(textOf).join('');
+      };
+      const walkOverlay = (n, info) => {
+        const m = attrs(n);
+        if (m['data-role'] === 'status') info.status = textOf(n).trim();
+        if (m['data-role'] === 'preview-mode') info.previewId = n.nodeId;
+        if (m['data-role'] === 'sr-mode') info.srModeId = n.nodeId;
+        if (m['data-role'] === 'comfort') info.comfortId = n.nodeId;
+        if (m['data-role'] === 'canvas') info.canvasId = n.nodeId;
+        if (m['data-role'] === 'exit') info.exitId = n.nodeId;
+        for (const c of n.children || []) walkOverlay(c, info);
+      };
+      const walk = (n) => {
+        const m = attrs(n);
+        if (m['data-auto-spatializer-host'] && n.shadowRoots?.[0]) {
+          const walkHost = (hn) => {
+            if (hn.nodeName === 'BUTTON') out.buttons.push(hn.nodeId);
+            for (const c of hn.children || []) walkHost(c);
+          };
+          walkHost(n.shadowRoots[0]);
+        }
+        if (m['data-auto-spatializer-overlay'] && n.shadowRoots?.[0]) {
+          out.overlay = {};
+          walkOverlay(n.shadowRoots[0], out.overlay);
+        }
+        for (const c of n.children || []) walk(c);
+        for (const sr of n.shadowRoots || []) walk(sr);
+      };
+      walk(root);
+      return out;
+    }
+
+    async function scrollElementIntoView(selector) {
+      await cdp.send(
+        'Runtime.evaluate',
+        {
+          expression: `document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: 'center', behavior: 'instant' })`,
+        },
+        sessionId,
+      );
+      await sleep(350);
+    }
+
+    async function clickButtonForElement(selector) {
+      await scrollElementIntoView(selector);
+      const rectRes = await cdp.send(
+        'Runtime.evaluate',
+        {
+          expression: `(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; })()`,
+          returnByValue: true,
+        },
+        sessionId,
+      );
+      const targetRect = rectRes.result.value;
+      const st = await inspect();
+      let bestBtn = null;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const btnId of st.buttons) {
+        try {
+          const box = await cdp.send('DOM.getBoxModel', { nodeId: btnId }, sessionId);
+          const q = box.model.content;
+          const bx = (q[0] + q[4]) / 2;
+          const by = (q[1] + q[5]) / 2;
+          const inside =
+            bx >= targetRect.left - 20 &&
+            bx <= targetRect.right + 20 &&
+            by >= targetRect.top - 20 &&
+            by <= targetRect.bottom + 20;
+          const d = Math.hypot(bx - targetRect.right, by - targetRect.top);
+          if (inside && d < bestDist) {
+            bestDist = d;
+            bestBtn = { bx, by };
+          }
+        } catch {
+          // Ignore detached button
+        }
+      }
+      assert(bestBtn, `No 3D button found for ${selector}`);
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mousePressed', x: bestBtn.bx, y: bestBtn.by, button: 'left', clickCount: 1 },
+        sessionId,
+      );
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseReleased', x: bestBtn.bx, y: bestBtn.by, button: 'left', clickCount: 1 },
+        sessionId,
+      );
+    }
+
+    async function waitForDepthReady() {
+      let lastStatus = '(no overlay)';
+      for (let i = 0; i < 80; i++) {
+        const st = await inspect();
+        if (st.overlay?.status) lastStatus = st.overlay.status;
+        if (st.overlay?.status?.includes('Depth Anything') && st.overlay.status.includes('ms)')) {
+          return st.overlay;
+        }
+        await sleep(250);
+      }
+      throw new Error(
+        `Timed out waiting for Depth Anything inference (last status: ${lastStatus})`,
+      );
+    }
+
+    async function setVal(nodeId, value, evName) {
+      const { object } = await cdp.send('DOM.resolveNode', { nodeId }, sessionId);
+      await cdp.send(
+        'Runtime.callFunctionOn',
+        {
+          objectId: object.objectId,
+          functionDeclaration: `function(v, ev) {
+            if (this.type === 'checkbox') this.checked = Boolean(v);
+            else this.value = String(v);
+            this.dispatchEvent(new Event(ev, { bubbles: true }));
+          }`,
+          arguments: [{ value }, { value: evName }],
+        },
+        sessionId,
+      );
+    }
+
+    async function clickNode(nodeId) {
+      const box = await cdp.send('DOM.getBoxModel', { nodeId }, sessionId);
+      const q = box.model.content;
+      const x = (q[0] + q[4]) / 2;
+      const y = (q[1] + q[5]) / 2;
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mousePressed', x, y, button: 'left', clickCount: 1 },
+        sessionId,
+      );
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 },
+        sessionId,
+      );
+    }
+
+    async function orbitCanvas(canvasId, dxPx) {
+      const box = await cdp.send('DOM.getBoxModel', { nodeId: canvasId }, sessionId);
+      const q = box.model.content;
+      const cx = (q[0] + q[4]) / 2;
+      const cy = (q[1] + q[5]) / 2;
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 },
+        sessionId,
+      );
+      const steps = 6;
+      for (let s = 1; s <= steps; s++) {
+        await cdp.send(
+          'Input.dispatchMouseEvent',
+          {
+            type: 'mouseMoved',
+            x: cx + (dxPx * s) / steps,
+            y: cy,
+            button: 'left',
+            buttons: 1,
+          },
+          sessionId,
+        );
+        await sleep(30);
+      }
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseReleased', x: cx + dxPx, y: cy, button: 'left', clickCount: 1 },
+        sessionId,
+      );
+      await sleep(300);
+    }
+
+    async function captureCanvas(canvasId, saveName) {
+      const box = await cdp.send('DOM.getBoxModel', { nodeId: canvasId }, sessionId);
+      const q = box.model.content;
+      const { data } = await cdp.send(
+        'Page.captureScreenshot',
+        {
+          format: 'png',
+          clip: {
+            x: q[0],
+            y: q[1],
+            width: Math.max(16, q[4] - q[0]),
+            height: Math.max(16, q[5] - q[1]),
+            scale: 1,
+          },
+        },
+        sessionId,
+      );
+      const buf = Buffer.from(data, 'base64');
+      if (SAVE_DIR && saveName) {
+        fs.writeFileSync(path.join(SAVE_DIR, saveName), buf);
+      }
+      return decodePngRgba(buf);
+    }
+
+    // =========================================================================
+    // CASE 1: Photorealistic Portrait Person (`portrait_person.jpg`)
+    // =========================================================================
+    console.log('\n--- Case 1: Portrait Person (3D Pop, Silhouette Anti-Aliasing & SR) ---');
+    await clickButtonForElement('#eval-target');
+    const ovPortrait = await waitForDepthReady();
+    await setVal(ovPortrait.previewId, 'parallax', 'change');
+    await sleep(650);
+
+    // Center-eye SR OFF vs SR GPU
+    await setVal(ovPortrait.srModeId, 'off', 'change');
+    await sleep(250);
+    const portraitMonoOff = await captureCanvas(ovPortrait.canvasId, '01_portrait_mono_sr_off.png');
+
+    await setVal(ovPortrait.srModeId, 'gpu', 'change');
+    await sleep(250);
+    const portraitMonoGpu = await captureCanvas(ovPortrait.canvasId, '02_portrait_mono_sr_gpu.png');
+
+    // Orbit left & right (+160px / -160px) to expose real disocclusion along hair & shoulders
+    await orbitCanvas(ovPortrait.canvasId, 160);
+    const portraitOrbitR = await captureCanvas(ovPortrait.canvasId, '03_portrait_orbit_right.png');
+    await orbitCanvas(ovPortrait.canvasId, -320);
+    const portraitOrbitL = await captureCanvas(ovPortrait.canvasId, '04_portrait_orbit_left.png');
+    await orbitCanvas(ovPortrait.canvasId, 160);
+
+    // SBS stereo (SR OFF & SR GPU)
+    await setVal(ovPortrait.previewId, 'sbs', 'change');
+    await setVal(ovPortrait.srModeId, 'off', 'change');
+    await sleep(300);
+    const portraitSbsOff = await captureCanvas(ovPortrait.canvasId, '05_portrait_sbs_sr_off.png');
+    await setVal(ovPortrait.srModeId, 'gpu', 'change');
+    await sleep(300);
+    const portraitSbsGpu = await captureCanvas(ovPortrait.canvasId, '06_portrait_sbs_sr_gpu.png');
+
+    // Export 2x zoomed crops of the person's shoulder & hair silhouette for visual inspection
+    saveCropZoom(portraitOrbitR, 'zoom_portrait_orbitR_shoulder.png', 0.25, 0.14, 0.72, 0.76, 2);
+    saveCropZoom(portraitSbsGpu, 'zoom_portrait_sbsL_shoulder.png', 0.12, 0.14, 0.37, 0.76, 2);
+
+    const portraitBbox = [0.32, 0.14, 0.68, 0.96];
+    const portraitFgSbs = sbsRegionStats(portraitSbsGpu, 0.36, 0.2, 0.64, 0.85);
+    const portraitBgSbs = sbsRegionStats(portraitSbsGpu, 0.08, 0.14, 0.24, 0.7);
+    const portraitShiftFg = estimateHorizontalStereoShiftPx(portraitSbsGpu, 0.4, 0.25, 0.6, 0.72);
+    const portraitShiftBg = estimateHorizontalStereoShiftPx(portraitSbsGpu, 0.08, 0.16, 0.25, 0.65);
+
+    const portraitAliasOrbitR = measureSilhouetteAliasing(
+      portraitMonoGpu,
+      portraitOrbitR,
+      portraitBbox,
+      false,
+    );
+    const portraitAliasOrbitL = measureSilhouetteAliasing(
+      portraitMonoGpu,
+      portraitOrbitL,
+      portraitBbox,
+      false,
+    );
+    const portraitAliasSbsOff = measureSilhouetteAliasing(
+      portraitMonoOff,
+      portraitSbsOff,
+      portraitBbox,
+      true,
+    );
+    const portraitAliasSbsGpu = measureSilhouetteAliasing(
+      portraitMonoGpu,
+      portraitSbsGpu,
+      portraitBbox,
+      true,
+    );
+    const portraitSrEval = evaluateSuperResolution(
+      portraitMonoOff,
+      portraitMonoGpu,
+      [0.28, 0.14, 0.72, 0.88],
+    );
+
+    const portraitReport = {
+      status: ovPortrait.status,
+      stereoFgDispMean: Number(portraitFgSbs.mean.toFixed(2)),
+      stereoFgDispP90: Number(portraitFgSbs.p90.toFixed(2)),
+      stereoBgDispMean: Number(portraitBgSbs.mean.toFixed(2)),
+      stereoShiftFgPx: portraitShiftFg.shiftPx,
+      stereoShiftBgPx: portraitShiftBg.shiftPx,
+      aliasOrbitR: portraitAliasOrbitR,
+      aliasOrbitL: portraitAliasOrbitL,
+      aliasSbsOff: portraitAliasSbsOff,
+      aliasSbsGpu: portraitAliasSbsGpu,
+      superResolution: portraitSrEval,
+    };
+    console.log(JSON.stringify(portraitReport, null, 2));
+
+    await clickNode(ovPortrait.exitId);
+    await sleep(250);
+
+    // =========================================================================
+    // CASE 2: High-Detail Architecture (`architecture_detail.jpg`)
+    // =========================================================================
+    console.log('\n--- Case 2: High-Detail Architecture (3D Depth & Super-Resolution) ---');
+    await navigateAndWaitMedia('/architecture');
+    await clickButtonForElement('#eval-target');
+    const ovArch = await waitForDepthReady();
+    await setVal(ovArch.previewId, 'parallax', 'change');
+    await sleep(650);
+
+    await setVal(ovArch.srModeId, 'off', 'change');
+    await sleep(250);
+    const archMonoOff = await captureCanvas(ovArch.canvasId, '07_arch_mono_sr_off.png');
+
+    await setVal(ovArch.srModeId, 'gpu', 'change');
+    await sleep(250);
+    const archMonoGpu = await captureCanvas(ovArch.canvasId, '08_arch_mono_sr_gpu.png');
+
+    await setVal(ovArch.previewId, 'sbs', 'change');
+    await sleep(300);
+    const archSbsGpu = await captureCanvas(ovArch.canvasId, '09_arch_sbs_sr_gpu.png');
+
+    const archFgTreeSbs = sbsRegionStats(archSbsGpu, 0.08, 0.25, 0.32, 0.88);
+    const archFgColSbs = sbsRegionStats(archSbsGpu, 0.74, 0.14, 0.88, 0.88);
+    const archBgArchSbs = sbsRegionStats(archSbsGpu, 0.44, 0.28, 0.6, 0.62);
+    const archSrEval = evaluateSuperResolution(archMonoOff, archMonoGpu, [0.1, 0.12, 0.9, 0.88]);
+
+    const archReport = {
+      status: ovArch.status,
+      fgTreeDispMean: Number(archFgTreeSbs.mean.toFixed(2)),
+      fgColumnDispMean: Number(archFgColSbs.mean.toFixed(2)),
+      bgArchwayDispMean: Number(archBgArchSbs.mean.toFixed(2)),
+      superResolution: archSrEval,
+    };
+    console.log(JSON.stringify(archReport, null, 2));
+
+    await clickNode(ovArch.exitId);
+    await sleep(250);
+
+    // =========================================================================
+    // CASE 3: Real Moving-Person Video (`moving_person.mp4`, ALL 12 frames)
+    // =========================================================================
+    console.log('\n--- Case 3: Moving-Person Video (Every-Frame Spatial, Ghost & SR Eval) ---');
+    await navigateAndWaitMedia('/video');
+    // Kick hardware/software decoder so frame 0 is guaranteed painted before entering 3D
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
+          const v = document.getElementById('eval-target');
+          v.loop = false;
+          v.muted = true;
+          v.playbackRate = 0.25;
+          await v.play();
+          await new Promise((r) => setTimeout(r, 120));
+          v.pause();
+          v.currentTime = 0.02;
+          await new Promise((r) => setTimeout(r, 120));
+        })()`,
+        awaitPromise: true,
+      },
+      sessionId,
+    );
+    await clickButtonForElement('#eval-target');
+    const ovVideo = await waitForDepthReady();
+    // Keep paused at frame 0 to measure clean mono SR OFF vs GPU on frame 0
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        expression: `(() => { const v = document.getElementById('eval-target'); v.pause(); v.currentTime = 0.02; })()`,
+      },
+      sessionId,
+    );
+    await setVal(ovVideo.previewId, 'parallax', 'change');
+    await setVal(ovVideo.srModeId, 'off', 'change');
+    await sleep(650);
+    const vidF0MonoOff = await captureCanvas(ovVideo.canvasId, '10_video_f0_mono_sr_off.png');
+    await setVal(ovVideo.srModeId, 'gpu', 'change');
+    await sleep(300);
+    const vidF0MonoGpu = await captureCanvas(ovVideo.canvasId, '11_video_f0_mono_sr_gpu.png');
+    const videoSrEval = evaluateSuperResolution(
+      vidF0MonoOff,
+      vidF0MonoGpu,
+      [0.14, 0.14, 0.86, 0.86],
+    );
+
+    // Switch to SBS and start continuous playback from t=0 across ALL 12 frames (0..11)
+    // with ZERO seeked events so live temporal EMA + GPU crossfade run realistically.
+    // Capture raw PNGs live without blocking on CPU analysis, then evaluate every frame!
+    await setVal(ovVideo.previewId, 'sbs', 'change');
+    await sleep(350);
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        expression: `(() => {
+          const v = document.getElementById('eval-target');
+          v.playbackRate = 0.28; // ~1.78s per 0.5s frame -> fresh WASM depth on every single frame!
+          return v.play();
+        })()`,
+        awaitPromise: true,
+      },
+      sessionId,
+    );
+
+    const capturedFrames = [];
+    let lastCapturedFrameIdx = -1;
+    const totalFrames = videoMeta.frames.length;
+    const deadline = Date.now() + 60_000;
+
+    while (capturedFrames.length < totalFrames && Date.now() < deadline) {
+      const timeRes = await cdp.send(
+        'Runtime.evaluate',
+        {
+          expression: `(() => {
+            const v = document.getElementById('eval-target');
+            return { t: v.currentTime, ended: v.ended, paused: v.paused };
+          })()`,
+          returnByValue: true,
+        },
+        sessionId,
+      );
+      const { t, ended } = timeRes.result.value;
+      const frameIdx = clamp(Math.floor(t * videoMeta.fps + 0.02), 0, totalFrames - 1);
+
+      if (frameIdx > lastCapturedFrameIdx) {
+        // Wait ~650ms inside this 1.78s frame window so continuous WASM inference finishes for this frame,
+        // then pause ONLY during PNG screenshot readback (zero seeked events, 100% live EMA!) so all
+        // 12/12 frames—including the exact scene-cut frame 8—are captured deterministically.
+        await sleep(650);
+        await cdp.send(
+          'Runtime.evaluate',
+          { expression: `document.getElementById('eval-target').pause()` },
+          sessionId,
+        );
+        const sbsFrame = await captureCanvas(
+          ovVideo.canvasId,
+          `video_frame_${String(frameIdx).padStart(2, '0')}_sbs.png`,
+        );
+        capturedFrames.push({ frameIdx, sbsFrame });
+        lastCapturedFrameIdx = frameIdx;
+        if (frameIdx < totalFrames - 1 && !ended) {
+          await cdp.send(
+            'Runtime.evaluate',
+            { expression: `document.getElementById('eval-target').play()`, awaitPromise: true },
+            sessionId,
+          );
+        }
+      }
+
+      if (ended && capturedFrames.length >= totalFrames - 1) {
+        break;
+      }
+      await sleep(50);
+    }
+
+    await clickNode(ovVideo.exitId);
+
+    // Now evaluate every captured frame cleanly offline (zero playback timing skew)
+    const perFrameResults = [];
+    for (const { frameIdx, sbsFrame } of capturedFrames) {
+      const fMeta = videoMeta.frames[frameIdx];
+      const [bx0, by0, bx1, by1] = fMeta.personBboxNorm;
+      const fgStats = sbsRegionStats(
+        sbsFrame,
+        clamp(bx0 + 0.03, 0.05, 0.9),
+        clamp(by0 + 0.08, 0.08, 0.85),
+        clamp(bx1 - 0.03, 0.1, 0.95),
+        clamp(by1 - 0.08, 0.15, 0.94),
+      );
+      const bgX0 = bx0 > 0.42 ? 0.08 : 0.78;
+      const bgX1 = bx0 > 0.42 ? 0.22 : 0.92;
+      const bgStats = sbsRegionStats(sbsFrame, bgX0, 0.16, bgX1, 0.65);
+
+      let wakeDispMean = null;
+      let wakeGhostRatio = null;
+      if (frameIdx >= 1 && frameIdx <= 7) {
+        const prevBox = videoMeta.frames[frameIdx - 1].personBboxNorm;
+        const wakeX0 = clamp(prevBox[0] + 0.005, 0.04, 0.9);
+        const wakeX1 = clamp(bx0 - 0.008, wakeX0 + 0.02, 0.94);
+        if (wakeX1 > wakeX0 + 0.015) {
+          const wakeStats = sbsRegionStats(sbsFrame, wakeX0, 0.16, wakeX1, 0.82);
+          wakeDispMean = Number(wakeStats.mean.toFixed(2));
+          const excess = Math.max(0, wakeStats.mean - bgStats.mean);
+          wakeGhostRatio = Number((excess / Math.max(1.5, fgStats.mean)).toFixed(3));
+        }
+        if (frameIdx === 4) {
+          saveCropZoom(sbsFrame, 'zoom_video_f04_sbsL_person.png', 0.12, 0.05, 0.44, 0.9, 2);
+        }
+      }
+
+      let postCutGhostRatio = null;
+      if (fMeta.sceneCut) {
+        const oldBox = videoMeta.frames[frameIdx - 1].personBboxNorm;
+        const oldRightStats = sbsRegionStats(
+          sbsFrame,
+          clamp(oldBox[0] + 0.02, 0.65, 0.9),
+          0.16,
+          clamp(oldBox[2] - 0.02, 0.72, 0.94),
+          0.78,
+        );
+        postCutGhostRatio = Number(
+          (Math.max(0, oldRightStats.mean - bgStats.mean) / Math.max(1.5, fgStats.mean)).toFixed(3),
+        );
+      }
+
+      const frameAlias = measureSilhouetteAliasing(
+        vidF0MonoGpu,
+        sbsFrame,
+        fMeta.personBboxNorm,
+        true,
+      );
+
+      perFrameResults.push({
+        frame: frameIdx,
+        scene: fMeta.scene,
+        sceneCut: fMeta.sceneCut,
+        fgDispMean: Number(fgStats.mean.toFixed(2)),
+        fgDispP90: Number(fgStats.p90.toFixed(2)),
+        bgDispMean: Number(bgStats.mean.toFixed(2)),
+        wakeDispMean,
+        wakeGhostRatio,
+        postCutGhostRatio,
+        aliasScore: frameAlias.score,
+        meanCurvPx: frameAlias.meanCurvPx,
+        sawtoothFrac: frameAlias.sawtoothFrac,
+      });
+    }
+
+    // =========================================================================
+    // AGGREGATE REAL SCORES (0..100) & REGRESSION GATES
+    // =========================================================================
+    const wakeRatios = perFrameResults
+      .map((r) => r.wakeGhostRatio)
+      .filter((v) => typeof v === 'number');
+    const maxWakeGhostRatio = wakeRatios.length ? Math.max(...wakeRatios) : 0;
+    const meanWakeGhostRatio = mean(wakeRatios);
+    const cutFrame = perFrameResults.find((r) => r.sceneCut);
+    const postCutGhostRatio = cutFrame?.postCutGhostRatio ?? 0;
+
+    // 1. Stereo Pop & 3D Depth Fidelity (20%)
+    // Note: in SBS stereo, closer foreground objects shift LEFT in the right eye (x_R < x_L),
+    // so positive 3D pop-out corresponds to `stereoShiftFgPx < stereoShiftBgPx`!
+    const stereoFgChecks = [
+      portraitFgSbs.mean,
+      archFgTreeSbs.mean,
+      ...perFrameResults.map((r) => r.fgDispMean),
+    ];
+    const minFgDisp = Math.min(...stereoFgChecks);
+    const stereoScore = clamp(
+      100 -
+        clamp((2.2 - portraitFgSbs.mean) * 20, 0, 35) -
+        clamp((1.8 - minFgDisp) * 25, 0, 35) -
+        (portraitShiftFg.shiftPx >= portraitShiftBg.shiftPx ? 25 : 0),
+      0,
+      100,
+    );
+
+    // 2. Silhouette Anti-Aliasing & Seam Smoothness (25%)
+    const videoAliasMean = mean(perFrameResults.map((r) => r.aliasScore));
+    const silhouetteScore = clamp(
+      portraitAliasOrbitR.score * 0.3 +
+        portraitAliasOrbitL.score * 0.3 +
+        portraitAliasSbsGpu.score * 0.2 +
+        videoAliasMean * 0.2,
+      0,
+      100,
+    );
+
+    // 3. Per-Frame Moving-Video Residual Ghost & Scene-Cut Cleanliness (25%)
+    const ghostScore = clamp(
+      100 -
+        clamp((meanWakeGhostRatio - 0.15) * 110, 0, 45) -
+        clamp((maxWakeGhostRatio - 0.35) * 80, 0, 30) -
+        clamp((postCutGhostRatio - 0.2) * 100, 0, 30),
+      0,
+      100,
+    );
+
+    // 4. Super-Resolution Real Quality Score (20%)
+    const srAliasDelta = Math.max(0, portraitAliasSbsOff.score - portraitAliasSbsGpu.score);
+    const srScore = clamp(
+      portraitSrEval.score * 0.35 +
+        archSrEval.score * 0.4 +
+        videoSrEval.score * 0.25 -
+        clamp((srAliasDelta - 4) * 3, 0, 20),
+      0,
+      100,
+    );
+
+    // 5. Runtime Stability & Frame Coverage (10%)
+    const coverageRatio = perFrameResults.length / totalFrames;
+    const stabilityScore = clamp(
+      (runtimeErrors.length === 0 ? 100 : 0) - clamp((1 - coverageRatio) * 100, 0, 50),
+      0,
+      100,
+    );
+
+    const overallScore = Number(
+      (
+        stereoScore * 0.2 +
+        silhouetteScore * 0.25 +
+        ghostScore * 0.25 +
+        srScore * 0.2 +
+        stabilityScore * 0.1
+      ).toFixed(1),
+    );
+    const grade =
+      overallScore >= 95
+        ? 'A+'
+        : overallScore >= 90
+          ? 'A'
+          : overallScore >= 85
+            ? 'B+'
+            : overallScore >= 80
+              ? 'B'
+              : overallScore >= 70
+                ? 'C'
+                : 'F';
+
+    console.log('\n--- Per-Frame Moving-Person Video Breakdown ---');
+    console.table(perFrameResults);
+
+    const finalReport = {
+      overallScore,
+      grade,
+      savedDir: SAVE_DIR,
+      dimensions: {
+        stereoPopFidelity: Number(stereoScore.toFixed(1)),
+        silhouetteAntiAliasing: Number(silhouetteScore.toFixed(1)),
+        movingGhostAndCutCleanliness: Number(ghostScore.toFixed(1)),
+        superResolutionQuality: Number(srScore.toFixed(1)),
+        runtimeStability: Number(stabilityScore.toFixed(1)),
+      },
+      summaryMetrics: {
+        framesEvaluated: `${perFrameResults.length}/${totalFrames}`,
+        runtimeErrors: runtimeErrors.length,
+        portraitSrAcuityGain: portraitSrEval.acuityGain,
+        archSrAcuityGain: archSrEval.acuityGain,
+        videoSrAcuityGain: videoSrEval.acuityGain,
+        maxSrRingingFrac: Math.max(
+          portraitSrEval.ringingFrac,
+          archSrEval.ringingFrac,
+          videoSrEval.ringingFrac,
+        ),
+        portraitOrbitMeanCurvPx: Number(
+          ((portraitAliasOrbitR.meanCurvPx + portraitAliasOrbitL.meanCurvPx) / 2).toFixed(3),
+        ),
+        portraitOrbitSawtoothFrac: Number(
+          ((portraitAliasOrbitR.sawtoothFrac + portraitAliasOrbitL.sawtoothFrac) / 2).toFixed(3),
+        ),
+        portraitOrbitAliasExcessRatio: Number(
+          (
+            (portraitAliasOrbitR.aliasExcessRatio + portraitAliasOrbitL.aliasExcessRatio) /
+            2
+          ).toFixed(3),
+        ),
+        meanWakeGhostRatio: Number(meanWakeGhostRatio.toFixed(3)),
+        maxWakeGhostRatio: Number(maxWakeGhostRatio.toFixed(3)),
+        postCutGhostRatio: Number(postCutGhostRatio.toFixed(3)),
+      },
+    };
+
+    console.log('\n=== REAL EXAMPLE-MEDIA PER-FRAME VISUAL QUALITY & SR SCORE ===');
+    console.log(JSON.stringify(finalReport, null, 2));
+
+    // Hard Regression Gates
+    assert.equal(runtimeErrors.length, 0, `Runtime errors: ${runtimeErrors.join('; ')}`);
+    assert(
+      perFrameResults.length >= Math.floor(totalFrames * 0.85),
+      `Too few video frames evaluated: ${perFrameResults.length}/${totalFrames}`,
+    );
+    assert(
+      portraitFgSbs.mean >= 1.5 && archFgTreeSbs.mean >= 1.5,
+      `Stereo 3D pop too weak (portrait=${portraitFgSbs.mean.toFixed(2)}, arch=${archFgTreeSbs.mean.toFixed(2)})`,
+    );
+    assert(
+      portraitSrEval.acuityGain >= 1.02 &&
+        archSrEval.acuityGain >= 1.05 &&
+        videoSrEval.acuityGain >= 1.04,
+      `Super-Resolution failed to sharpen details (portrait=${portraitSrEval.acuityGain}, arch=${archSrEval.acuityGain}, video=${videoSrEval.acuityGain})`,
+    );
+    assert(
+      Math.max(portraitSrEval.ringingFrac, archSrEval.ringingFrac, videoSrEval.ringingFrac) < 0.01,
+      'Super-Resolution exceeded 1% anti-ringing overshoot limit',
+    );
+    assert(
+      silhouetteScore >= 75,
+      `Silhouette anti-aliasing score too low (${silhouetteScore.toFixed(1)} < 75)`,
+    );
+    assert(
+      ghostScore >= 75,
+      `Moving-video residual ghost score too low (${ghostScore.toFixed(1)} < 75)`,
+    );
+    assert(overallScore >= 82, `Overall visual quality score ${overallScore} < 82`);
+
+    console.log(`[VISUAL QUALITY & SR EVAL PASSED: ${overallScore}/100 (${grade})]`);
+  } finally {
+    cdp.close();
+    chrome.kill('SIGTERM');
+    await new Promise((r) => chrome.once('exit', r));
+    server.close();
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp cleanup race
+    }
+  }
+}
+
+run().catch((err) => {
+  console.error('[VISUAL QUALITY & SR EVAL FAILED]', err);
+  process.exit(1);
+});
