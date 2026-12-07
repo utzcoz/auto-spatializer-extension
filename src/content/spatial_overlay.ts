@@ -117,6 +117,7 @@ export class SpatialOverlay {
   private wasVideoPlayingBeforeXr = false;
   private xrAutoResumeGuardUntilMs = 0;
   private xrResumeRecheckTimer: number | null = null;
+  private depthEpoch = 0;
 
   constructor(
     target: FrameSourceInput,
@@ -1265,6 +1266,20 @@ export class SpatialOverlay {
     }
   };
 
+  private onWatchedVideoSeeked = (): void => {
+    if (this.disposed || !this.frameSource.isVideo) {
+      return;
+    }
+    this.depthEpoch++;
+    this.clearAiSuperResTexture();
+    this.renderer.resetDepthState();
+    void chrome.runtime
+      .sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId })
+      .catch(() => {});
+    this.lastDepthSentAt = 0;
+    this.inFlight = false;
+  };
+
   private detachWatchedVideoListeners(): void {
     if (!this.watchedVideoEl) {
       return;
@@ -1275,6 +1290,7 @@ export class SpatialOverlay {
     this.watchedVideoEl.removeEventListener('ended', this.onWatchedVideoEnded);
     this.watchedVideoEl.removeEventListener('play', this.onWatchedVideoPlay);
     this.watchedVideoEl.removeEventListener('pause', this.onWatchedVideoPause);
+    this.watchedVideoEl.removeEventListener('seeked', this.onWatchedVideoSeeked);
     this.watchedVideoEl = null;
   }
 
@@ -1288,11 +1304,14 @@ export class SpatialOverlay {
     video.addEventListener('ended', this.onWatchedVideoEnded);
     video.addEventListener('play', this.onWatchedVideoPlay);
     video.addEventListener('pause', this.onWatchedVideoPause);
+    video.addEventListener('seeked', this.onWatchedVideoSeeked);
   }
 
   private handleInPlaceVideoSrcChange(video: HTMLVideoElement, nextSrc: string): void {
+    this.depthEpoch++;
     this.trackedVideoSrc = nextSrc;
     this.clearAiSuperResTexture();
+    this.renderer.resetDepthState();
     this.frameSource.rebindVideo(video);
     this.spatialAudio.attach(video);
     void chrome.runtime
@@ -1363,7 +1382,9 @@ export class SpatialOverlay {
     }
     this.cancelVideoFrameLoop();
 
+    this.depthEpoch++;
     this.clearAiSuperResTexture();
+    this.renderer.resetDepthState();
     this.frameSource.rebindVideo(nextVideo);
     this.bindWatchedVideoListeners(nextVideo);
     this.videoController.setVideo(nextVideo);
@@ -1507,6 +1528,7 @@ export class SpatialOverlay {
       return;
     }
     this.inFlight = true;
+    const reqEpoch = this.depthEpoch;
     try {
       let capture =
         !isVideo &&
@@ -1565,7 +1587,7 @@ export class SpatialOverlay {
           : undefined,
       );
 
-      if (!result || result.dropped || this.disposed) {
+      if (!result || result.dropped || this.disposed || reqEpoch !== this.depthEpoch) {
         return;
       }
       if (result.error) {

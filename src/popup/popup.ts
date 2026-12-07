@@ -147,7 +147,7 @@ async function init(): Promise<void> {
       convergence: Number(convEl.value),
       screenDistance: Number(distanceEl.value),
       comfortMode: comfortEl.checked,
-      temporalMultiFrame: temporalMultiFrameEl?.checked ?? true,
+      temporalMultiFrame: temporalMultiFrameEl?.checked ?? false,
       gemmaAutoTune: gemmaEl.checked,
       ollamaEndpoint: ollamaUrlEl.value.trim(),
       ollamaModel: ollamaModelEl.value.trim() || 'gemma3:4b',

@@ -246,15 +246,16 @@ export function computeContinuousTransitionStart16(
 
 /**
  * Computes adaptive GPU depth crossfade duration for live video updates:
- * snaps instantly (`0ms`) on hard RGB/depth scene cuts, tracks briskly (`85–125ms`)
- * on fast WebGPU inference, and smooths cleanly (`<= 165ms`) on slower WASM updates.
+ * snaps instantly (`0ms`) on hard RGB/depth scene cuts, tracks briskly (`45–80ms`)
+ * on fast WebGPU inference, and stays responsive (`<= 110ms`) on slower WASM updates
+ * so moving objects never drag visible previous-frame depth residuals.
  */
 export function computeAdaptiveVideoTransitionMs(inferenceMs: number, sceneCut?: boolean): number {
   if (sceneCut) {
     return 0;
   }
-  const safeMs = Number.isFinite(inferenceMs) && inferenceMs > 0 ? inferenceMs : 80;
-  return Math.round(Math.max(85, Math.min(165, safeMs * 1.35 + 35)));
+  const safeMs = Number.isFinite(inferenceMs) && inferenceMs > 0 ? inferenceMs : 60;
+  return Math.round(Math.max(45, Math.min(110, safeMs * 0.95 + 20)));
 }
 
 /**
@@ -2395,7 +2396,7 @@ export class SpatialRenderer {
         diffN++;
       }
       const mad = diffN > 0 ? diffSum / diffN : 0;
-      useTransition = mad <= 48;
+      useTransition = mad <= 30;
     }
 
     if (useTransition && this.lastDepthBytes) {
@@ -2438,6 +2439,7 @@ export class SpatialRenderer {
       this.depthTransitionDurationMs = transitionMs;
     } else {
       this.depthTransitionDurationMs = 0;
+      this.lastGuidedLerp = -1;
       if (!this.prevDepthBytes || this.prevDepthBytes.length !== depth.length) {
         this.prevDepthBytes = new Uint8Array(depth);
       } else {
@@ -2481,6 +2483,41 @@ export class SpatialRenderer {
         ['is16Bit', is16Bit],
       ]);
     }
+  }
+
+  /**
+   * Immediately clears cached depth textures & crossfade state back to neutral (`0.5`)
+   * on video switches or timeline seeks so previous-video/timestamp silhouettes never
+   * linger as residual 3D ghosts while the next depth frame computes.
+   */
+  public resetDepthState(): void {
+    if (this.disposed) {
+      return;
+    }
+    const gl = this.gl;
+    const neutral = new Uint8Array([128, 128, 128, 128]);
+    for (const [unit, tex] of [
+      [1, this.depthTex],
+      [3, this.prevDepthTex],
+    ] as const) {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 2, 2, 0, gl.RED, gl.UNSIGNED_BYTE, neutral);
+    }
+    this.depthTexW = 2;
+    this.depthTexH = 2;
+    this.depthTexIs16Bit = false;
+    this.prevDepthTexW = 2;
+    this.prevDepthTexH = 2;
+    this.prevDepthTexIs16Bit = false;
+    this.prevDepthBytes = null;
+    this.lastDepthBytes = null;
+    this.lastDepthW = 0;
+    this.lastDepthH = 0;
+    this.depthTransitionDurationMs = 0;
+    this.lastGuidedLerp = -1;
+    this.guidedBuffersDirty = true;
   }
 
   public setParams(params: {

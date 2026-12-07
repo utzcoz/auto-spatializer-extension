@@ -1,10 +1,10 @@
 import * as ort from 'onnxruntime-web';
 import {
   base64ToUint8,
-  computeLumaSceneDiff,
   computeModelDimensions,
+  computeRgbSceneStats,
   convertLinearDepthToDisparity,
-  extractLumaU8,
+  extractRgbU8,
   type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
@@ -69,7 +69,7 @@ let srOutCanvas: OffscreenCanvas | null = null;
 let srOutCtx: OffscreenCanvasRenderingContext2D | null = null;
 let reusableInputBuf: Float32Array | null = null;
 let reusableMultiFrameBuf: Float32Array | null = null;
-let reusableLumaBuf: Uint8Array | null = null;
+let reusableRgbBuf: Uint8Array | null = null;
 let reusableSrInputBuf: Float32Array | null = null;
 
 let loadedDepthKey: string | null = null;
@@ -362,12 +362,13 @@ async function runDepthInference(
       // inference ("SR-sharpen before depth") for steadier, crisper 3D silhouettes.
       preSharpenRgbaInPlace(rgba, width, height, 0.28);
       const pixelCount = width * height;
-      let curLuma: Uint8Array | undefined;
+      let curRgb: Uint8Array | undefined;
       if (isVideo) {
-        if (!reusableLumaBuf || reusableLumaBuf.length !== pixelCount) {
-          reusableLumaBuf = new Uint8Array(pixelCount);
+        const rgbLen = pixelCount * 3;
+        if (!reusableRgbBuf || reusableRgbBuf.length !== rgbLen) {
+          reusableRgbBuf = new Uint8Array(rgbLen);
         }
-        curLuma = extractLumaU8(rgba, width, height, reusableLumaBuf);
+        curRgb = extractRgbU8(rgba, width, height, reusableRgbBuf);
       }
       traceEnd(decodeSpan);
 
@@ -381,23 +382,26 @@ async function runDepthInference(
 
       const spec = getDepthModelSpec(modelId);
       const prevState = isVideo ? temporalStates.get(sessionId) : null;
-      const rgbPreDiff =
-        isVideo && curLuma && prevState?.luma && prevState.luma.length === pixelCount
-          ? computeLumaSceneDiff(curLuma, prevState.luma)
-          : 0;
-      const hardRgbCut = rgbPreDiff > 0.19;
+      const rgbStats =
+        isVideo && curRgb && prevState?.rgb && prevState.rgb.length === pixelCount * 3
+          ? computeRgbSceneStats(curRgb, prevState.rgb)
+          : { meanDiff: 0, changedFrac: 0 };
+      const hardRgbCut = rgbStats.meanDiff > 0.14 || rgbStats.changedFrac > 0.32;
 
-      // Batch 3: Native Depth Anything V3 S=2 cross-frame temporal attention ([1, 2, 3, H, W])
-      // on fast WebGPU adapters when consecutive video frames share a scene (no hard cut).
+      // Optional experimental Depth Anything V3 S=2 cross-frame attention ([1, 2, 3, H, W]):
+      // strictly opt-in (`temporalMultiFrame === true`) and restricted to low-motion shots
+      // (`meanDiff < 0.045 && changedFrac < 0.08`) so DA3 cross-view attention never projects
+      // residual previous-frame silhouettes onto moving video subjects.
       const prevMf = isVideo ? multiFrameStates.get(sessionId) : undefined;
       const canTryMultiFrame = Boolean(
         isVideo &&
           activeBackend === 'webgpu' &&
           spec.inputRank === 5 &&
-          payload.temporalMultiFrame !== false &&
+          payload.temporalMultiFrame === true &&
           !multiFrameUnsupportedModels.has(spec.id) &&
           !hardRgbCut &&
-          rgbPreDiff < 0.16 &&
+          rgbStats.meanDiff < 0.045 &&
+          rgbStats.changedFrac < 0.08 &&
           prevMf &&
           !prevMf.disabledForSession &&
           prevMf.fastSingleCount >= 1 &&
@@ -513,7 +517,7 @@ async function runDepthInference(
           enhanceSubjects: true,
           motionAdaptive: isVideo,
           spatialSmooth: isVideo,
-          luma: curLuma,
+          rgb: curRgb,
           floorZ: floorState.outFloorZ,
         });
         traceEnd(normSpan);

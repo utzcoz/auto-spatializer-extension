@@ -24,6 +24,64 @@ export interface LinearDepthFloorState {
   outFloorZ?: number;
 }
 
+export interface RgbSceneStats {
+  meanDiff: number;
+  changedFrac: number;
+}
+
+/**
+ * Extracts compact 3-channel RGB (`0..255`, length = `3 * width * height`) from an RGBA frame
+ * for hue-aware per-pixel motion gating and editorial scene-cut detection.
+ */
+export function extractRgbU8(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+  out?: Uint8Array,
+): Uint8Array {
+  const count = width * height;
+  const needed = count * 3;
+  const dst = out && out.length === needed ? out : new Uint8Array(needed);
+  for (let i = 0, s = 0, d = 0; i < count; i++, s += 4, d += 3) {
+    dst[d] = rgba[s];
+    dst[d + 1] = rgba[s + 1];
+    dst[d + 2] = rgba[s + 2];
+  }
+  return dst;
+}
+
+/**
+ * Computes strided max-channel RGB difference stats (`meanDiff` in `0..1` and `changedFrac`
+ * = fraction of pixels with `max(|ΔR|,|ΔG|,|ΔB|) > 28`) to catch hard editorial cuts and
+ * rapid pans reliably even when luma stays similar across different hues.
+ */
+export function computeRgbSceneStats(curRgb: Uint8Array, prevRgb: Uint8Array): RgbSceneStats {
+  const pixelCount = Math.floor(Math.min(curRgb.length, prevRgb.length) / 3);
+  if (pixelCount <= 0) {
+    return { meanDiff: 0, changedFrac: 0 };
+  }
+  const stride = Math.max(1, (pixelCount / 1024) | 0);
+  let sum = 0;
+  let changed = 0;
+  let n = 0;
+  for (let i = 0; i < pixelCount; i += stride) {
+    const o = i * 3;
+    const dr = Math.abs(curRgb[o] - prevRgb[o]);
+    const dg = Math.abs(curRgb[o + 1] - prevRgb[o + 1]);
+    const db = Math.abs(curRgb[o + 2] - prevRgb[o + 2]);
+    const maxCh = Math.max(dr, dg, db);
+    sum += maxCh;
+    if (maxCh > 28) {
+      changed++;
+    }
+    n++;
+  }
+  return {
+    meanDiff: n > 0 ? sum / (n * 255) : 0,
+    changedFrac: n > 0 ? changed / n : 0,
+  };
+}
+
 /**
  * Extracts fast integer BT.601 luma (`0..255`) from an RGBA frame for RGB-guided
  * temporal EMA stabilization and true editorial scene-cut detection (< 0.1ms).
@@ -223,6 +281,7 @@ export interface TemporalDepthState {
   medNorm?: number;
   floorZ?: number;
   luma?: Uint8Array;
+  rgb?: Uint8Array;
 }
 
 export function computeModelDimensions(
@@ -275,8 +334,10 @@ export interface DepthNormalizeOptions {
   enhanceSubjects?: boolean;
   motionAdaptive?: boolean;
   spatialSmooth?: boolean;
-  /** Optional current-frame luma (`0..255`, length = width*height) for RGB-guided EMA & cut detection. */
+  /** Optional current-frame luma (`0..255`, length = width*height) for legacy luma-guided EMA. */
   luma?: Uint8Array;
+  /** Optional current-frame packed RGB (`0..255`, length = 3*width*height) for hue-aware zero-ghost EMA. */
+  rgb?: Uint8Array;
   /** Optional stabilized V3 linear depth floorZ to persist in nextState. */
   floorZ?: number;
 }
@@ -382,9 +443,14 @@ export function normalizeDepthMap(
   const enhanceSubjects = Boolean(options?.enhanceSubjects);
   const motionAdaptive = Boolean(options?.motionAdaptive);
   const spatialSmooth = Boolean(options?.spatialSmooth);
+  const curRgb = options?.rgb && options.rgb.length === count * 3 ? options.rgb : undefined;
+  const prevRgb =
+    useEma && curRgb && prevState?.rgb && prevState.rgb.length === count * 3
+      ? prevState.rgb
+      : undefined;
   const curLuma = options?.luma && options.luma.length === count ? options.luma : undefined;
   const prevLuma =
-    useEma && curLuma && prevState?.luma && prevState.luma.length === count
+    useEma && !curRgb && curLuma && prevState?.luma && prevState.luma.length === count
       ? prevState.luma
       : undefined;
 
@@ -422,8 +488,16 @@ export function normalizeDepthMap(
       diffN++;
     }
     const sceneDiff = diffN > 0 ? diffSum / diffN : 0;
-    const rgbDiff = prevLuma && curLuma ? computeLumaSceneDiff(curLuma, prevLuma) : 0;
-    if (sceneDiff > 0.26 || rgbDiff > 0.19 || (rgbDiff > 0.12 && sceneDiff > 0.14)) {
+    const rgbStats = prevRgb && curRgb ? computeRgbSceneStats(curRgb, prevRgb) : null;
+    const lumaDiff = !rgbStats && prevLuma && curLuma ? computeLumaSceneDiff(curLuma, prevLuma) : 0;
+    const visualDiff = rgbStats ? rgbStats.meanDiff : lumaDiff;
+    const visualChangedFrac = rgbStats ? rgbStats.changedFrac : 0;
+    if (
+      sceneDiff > 0.22 ||
+      visualDiff > 0.14 ||
+      visualChangedFrac > 0.32 ||
+      (visualDiff > 0.085 && sceneDiff > 0.11)
+    ) {
       useEma = false;
       sceneCut = true;
     } else if (prevState.lo !== undefined && prevState.hi !== undefined) {
@@ -444,6 +518,7 @@ export function normalizeDepthMap(
   const range = hi - lo;
   const keep = 1 - emaAlpha;
   const prevSmoothed = useEma ? prevState!.smoothed : null;
+  const activePrevRgb = useEma ? prevRgb : undefined;
   const activePrevLuma = useEma ? prevLuma : undefined;
 
   if (range <= 1e-6) {
@@ -496,15 +571,31 @@ export function normalizeDepthMap(
           } else {
             alpha = Math.min(0.62, emaAlpha + (delta - 0.035) * 1.4);
           }
-          // RGB-guided motion override: lock static pixels tighter to suppress ViT noise,
-          // and snap moving pixels rapidly to eliminate trailing "gelatin" depth ghosts.
-          if (activePrevLuma && curLuma) {
+          // Hue-aware RGB motion override: immediately snap moving/changed pixels up to 1.0
+          // (zero residual previous-frame depth ghosting) while keeping truly static pixels calm.
+          if (activePrevRgb && curRgb) {
+            const o = i * 3;
+            const dr = Math.abs(curRgb[o] - activePrevRgb[o]);
+            const dg = Math.abs(curRgb[o + 1] - activePrevRgb[o + 1]);
+            const db = Math.abs(curRgb[o + 2] - activePrevRgb[o + 2]);
+            const rgbDelta = Math.max(dr, dg, db);
+            if (rgbDelta >= 34) {
+              alpha = 1.0;
+            } else if (rgbDelta >= 14) {
+              const motionT = (rgbDelta - 14) / 20;
+              alpha = Math.max(alpha, 0.68 + motionT * 0.32);
+            } else if (rgbDelta <= 6 && delta <= 0.035) {
+              alpha = Math.max(0.1, emaAlpha * 0.45);
+            }
+          } else if (activePrevLuma && curLuma) {
             const lumaDelta = Math.abs(curLuma[i] - activePrevLuma[i]);
-            if (lumaDelta <= 8 && delta <= 0.045) {
-              alpha = Math.max(0.06, emaAlpha * 0.35);
-            } else if (lumaDelta >= 18) {
-              const motionT = Math.min(1, (lumaDelta - 18) / 36);
-              alpha = Math.max(alpha, 0.56 + motionT * 0.36);
+            if (lumaDelta >= 34) {
+              alpha = 1.0;
+            } else if (lumaDelta >= 14) {
+              const motionT = (lumaDelta - 14) / 20;
+              alpha = Math.max(alpha, 0.68 + motionT * 0.32);
+            } else if (lumaDelta <= 6 && delta <= 0.035) {
+              alpha = Math.max(0.1, emaAlpha * 0.45);
             }
           }
         }
@@ -540,6 +631,7 @@ export function normalizeDepthMap(
       medNorm,
       floorZ: options?.floorZ ?? prevState?.floorZ,
       luma: curLuma ? new Uint8Array(curLuma) : undefined,
+      rgb: curRgb ? new Uint8Array(curRgb) : undefined,
     },
   };
 }

@@ -3,8 +3,10 @@ import {
   base64ToUint8,
   computeLumaSceneDiff,
   computeModelDimensions,
+  computeRgbSceneStats,
   convertLinearDepthToDisparity,
   extractLumaU8,
+  extractRgbU8,
   type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
@@ -236,9 +238,57 @@ describe('RGB-guided temporal EMA, scene cuts, and 16-bit depth packing', () => 
       luma: luma2,
     });
     expect(r2.sceneCut).toBe(false);
-    // Moving RGB pixel snaps fast (> 80% toward foreground) while static pixel stays locked (< 0.01 drift).
-    expect(r2.nextState.smoothed[1]).toBeGreaterThan(0.8);
+    // Moving RGB pixel snaps immediately to 1.0 (zero residual ghost) while static pixel stays locked (< 0.01 drift).
+    expect(r2.nextState.smoothed[1]).toBeCloseTo(1.0, 4);
     expect(Math.abs(r2.nextState.smoothed[0] - r1.nextState.smoothed[0])).toBeLessThan(0.01);
+  });
+
+  it('eliminates residual previous-frame depth on hue-only changes (same luma) via full 3-channel RGB', () => {
+    const w = 10;
+    const h = 10;
+    const n = w * h;
+    const depth1 = new Float32Array(n);
+    for (let i = 0; i < n; i++) depth1[i] = i < 50 ? 20 : 100;
+    // Pixel 1: red (200, 50, 50) -> blue (50, 80, 220) — nearly identical luma (~95) but huge RGB change!
+    const rgba1 = new Uint8ClampedArray(n * 4);
+    const rgba2 = new Uint8ClampedArray(n * 4);
+    for (let i = 0; i < n; i++) {
+      rgba1[i * 4] = 100;
+      rgba1[i * 4 + 1] = 100;
+      rgba1[i * 4 + 2] = 100;
+      rgba1[i * 4 + 3] = 255;
+      rgba2[i * 4] = 100;
+      rgba2[i * 4 + 1] = 100;
+      rgba2[i * 4 + 2] = 100;
+      rgba2[i * 4 + 3] = 255;
+    }
+    rgba1[4] = 200;
+    rgba1[5] = 50;
+    rgba1[6] = 50;
+    rgba2[4] = 50;
+    rgba2[5] = 80;
+    rgba2[6] = 220;
+
+    const rgb1 = extractRgbU8(rgba1, w, h);
+    const rgb2 = extractRgbU8(rgba2, w, h);
+    const stats = computeRgbSceneStats(rgb2, rgb1);
+    expect(stats.changedFrac).toBeLessThan(0.1);
+
+    const r1 = normalizeDepthMap(depth1, w, h, null, 0.2, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      rgb: rgb1,
+    });
+    const depth2 = new Float32Array(depth1);
+    depth2[1] = 100;
+    const r2 = normalizeDepthMap(depth2, w, h, r1.nextState, 0.2, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      rgb: rgb2,
+    });
+    expect(r2.sceneCut).toBe(false);
+    // Zero previous-frame residual depth survives at hue-changed pixel 1 (alpha = 1.0).
+    expect(r2.nextState.smoothed[1]).toBeCloseTo(1.0, 5);
   });
 
   it('detects hard editorial RGB scene cuts and outputs exact 16-bit depth round-trip', () => {

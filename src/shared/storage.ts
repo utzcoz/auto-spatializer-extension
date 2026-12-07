@@ -6,7 +6,7 @@ import {
 } from './model_cache';
 import type { ExtensionSettings } from './types';
 
-export const CURRENT_SETTINGS_VERSION = 9;
+export const CURRENT_SETTINGS_VERSION = 10;
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: CURRENT_SETTINGS_VERSION,
@@ -23,7 +23,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   convergence: 0.54,
   videoResolution: 'quality',
   previewMode: 'parallax',
-  temporalMultiFrame: true,
+  temporalMultiFrame: false,
   gemmaAutoTune: true,
   ollamaEndpoint: '',
   ollamaModel: 'gemma3:4b',
@@ -38,9 +38,10 @@ export async function getSettings(): Promise<ExtensionSettings> {
     ...DEFAULT_SETTINGS,
     ...raw,
   };
+  const savedVer = raw.settingsVersion ?? 0;
   // Automatically migrate pre-v9 persisted settings to the clinical zero-dizziness tune
   // (2.7m / 68°x48° FOV, ~0.84° total vergence span, ~0.03 D foreground VAC, true stereo floor).
-  if ((raw.settingsVersion ?? 0) < CURRENT_SETTINGS_VERSION) {
+  if (savedVer < 9) {
     const migrated: ExtensionSettings = {
       ...merged,
       settingsVersion: CURRENT_SETTINGS_VERSION,
@@ -53,6 +54,18 @@ export async function getSettings(): Promise<ExtensionSettings> {
       srModel: DEFAULT_SETTINGS.srModel,
       vrEnvironment: DEFAULT_SETTINGS.vrEnvironment,
       videoResolution: DEFAULT_SETTINGS.videoResolution,
+      temporalMultiFrame: false,
+    };
+    void chrome.storage.local.set(migrated).catch(() => {});
+    return migrated;
+  }
+  // v9 -> v10: turn off experimental S=2 multi-frame by default (prevents DA3 cross-view
+  // residual ghosts on dynamic video) while preserving user model & comfort settings.
+  if (savedVer < CURRENT_SETTINGS_VERSION) {
+    const migrated: ExtensionSettings = {
+      ...merged,
+      settingsVersion: CURRENT_SETTINGS_VERSION,
+      temporalMultiFrame: false,
     };
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;
