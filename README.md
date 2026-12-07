@@ -147,13 +147,14 @@ Auto Spatializer includes opt-in cross-process Perfetto instrumentation (`blink.
 
 | Check | Command | What It Verifies |
 | --- | --- | --- |
-| **Lint, Typecheck, Build & Unit Tests** | `npm run lint && npm run typecheck && npm test && npm run build` | Runs Biome lint/format check, `tsc --noEmit`, esbuild production bundle into `dist/`, and **15 Vitest suites (65 tests)**: depth & SR preprocessing, cache/Incognito fallback, scene tuning, VR comfort & depth presets, media patterns, platform compat, security, audio isolation, HRTF spatial audio, world-locked IBL ray math, video controller, WebXR stereo/max-res/3s auto-hide HUD & button fitting, Perfetto tracing, and the **6-category Objective Spatializer Evaluation (97.9/100 Grade A+)**. |
+| **Lint, Typecheck, Build & Unit Tests** | `npm run lint && npm run typecheck && npm test && npm run build` | Runs Biome lint/format check, `tsc --noEmit`, esbuild production bundle into `dist/`, and **15 Vitest suites**: depth & SR preprocessing, cache/Incognito fallback, scene tuning, VR comfort & depth presets, media patterns, platform compat, security, audio isolation, HRTF spatial audio, world-locked IBL ray math, video controller, WebXR stereo/max-res/recenter/3s auto-hide HUD & button fitting, Perfetto tracing, and the **8-category Objective Spatializer Evaluation** (including Silhouette Anti-Aliasing and 480p -> 720p/1080p Upscaling Quality). |
 | **Objective Live Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Runs Chrome WebGL2 + Depth Anything on a synthetic portrait + straight-grid reference scene to verify sub-pixel center-eye straight-line non-waving linearity, foreground SBS stereo disparity, edge feathering, and comfort reduction. |
 | **Local ONNX Model Check** | `npm run download-model && npm run verify-model` | Downloads a local Depth Anything ONNX model into `models/` and validates real ONNX tensor output. |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | Runs [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (Suites 1–4: all media patterns, pixel SBS disparity, parallax orbit, anaglyph separation, stereo-window edge feathering, portal vignette, direct WebXR entry/exit & `RECENTER`/`EXIT` laser panels, mobile `390x844` layout) and [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (Suites A–G: nav/forms, modal/tabs/accordions, popup live toggle, audio isolation, split Incognito, and cross-page video Next/Prev auto-resume). |
 | **Perfetto Cross-Process Trace E2E** | `node tests/e2e/perfetto_trace_e2e.mjs` | Asserts real `blink.user_timing` `AS:*` spans across Renderer (`AS:dom.*`, `AS:gl.*`, `AS:depth.*`), Service Worker (`AS:sw.*`), and Offscreen ORT (`AS:ort.*`) via CDP. |
 | **CPU & Chrome Benchmarks** | `node tests/bench/spatializer_bench.mjs` | Measures CPU hot-path micro-benchmarks (NCHW LUTs, normalize/EMA, Base64) plus real Chrome MV3/WebGL2/ORT media latencies (`--out <json>`). |
 | **Commercial Depth Model VR Benchmark** | `npm run bench:models:setup && npm run bench:models` | Downloads commercial-licensed (Apache-2.0 / MIT) ONNX depth models into `.benchmark-models/` (gitignored) and evaluates physical VR depth experience across real portrait, architecture, 4K 360° panorama, and 12-frame moving-person video fixtures. |
+| **Commercial 480p -> 720p/1080p SR Benchmark** | `npm run bench:sr:setup && npm run bench:sr` | Downloads commercial-licensed (Apache-2.0 / BSD-3-Clause) ONNX super-resolution models into `.benchmark-models/sr/` (gitignored) and benchmarks H.264 CRF-26 480p -> 720p/1080p fidelity (`PSNR`, `SSIM`), edge acuity, anti-ringing, deblocking, temporal flicker, and full-frame `854×480` latency. |
 
 ### Commercial Depth Model VR Experience Benchmark
 
@@ -182,6 +183,35 @@ Measured on `onnxruntime-web` (4-thread WASM at `336×196`, `distill-small` at f
 - **Best live VR video default (`Apache-2.0`):** **DA-V2 Small (`FP16` on WebGPU `shader-f16` / `Q4` on WASM)** scores **86.8–87.3/100** at **~190–200 ms** and **28–51 MB**, delivering **5.1×** portrait separation, rich **13.9–17.4 cm** non-cardboard 3D face roundness, clean 360° sky depth ordering, and **2× lower wall breathing** than DA-V3 Small.
 - **Best temporal stability & anti-halo (`MIT`):** **MoGe-2 ViT-S** scores **88.2–89.5/100** with explicit sky masking, **0.7 cm** wall breathing, **0.3 cm** jitter, and **0.009** halo bleed (best for WebGPU / desktop / high-quality scenes; 4–8× slower on WASM CPU).
 - **Sharpest still-photo silhouettes (`MIT/Apache-2.0`):** **Distill-Any-Depth Small** achieves **88.2%** RGB-edge alignment and **19.0 cm** sculptural face volume (fixed `518×518` input, best for still images).
+
+### Commercial 480p → 720p / 1080p Video Upscaling Benchmark
+
+To evaluate commercial-licensed upscalers (**MIT** / **Apache-2.0** / **BSD-3-Clause**) on realistic H.264 CRF-26 compressed `480p` video inputs against exact integer-aligned `720p` and `1080p` ground truth (from `venice_sunrise_ibl.jpg`, `portrait_person.jpg`, `architecture_detail.jpg`, and 4 consecutive compressed frames of `moving_person.mp4`), run:
+
+```bash
+npm run bench:sr:setup       # Downloads commercial ONNX SR models into .benchmark-models/sr/ (gitignored)
+npm run bench:sr             # Runs 480p -> 720p/1080p quality & 854x480 latency benchmark locally
+```
+
+Measured locally (`onnxruntime-web` 4-thread WASM for ONNX models vs. real-time WebGL2 shader math reference):
+
+| Method | License | Size | PSNR 720p | SSIM 720p | PSNR 1080p | SSIM 1080p | Acuity Gain | Ringing ↓ | Deblock | Flicker ↓ | 480p Tiles | 854×480 WASM Time | Live 30fps? | **Quality Score** |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| **Swin2SR RealWorld 4×** | Apache-2.0 | 28.28 MB | **26.79 dB** | **0.8556** | **25.47 dB** | **0.7846** | 1.024× | 1.52% | 42.8% | 0.01 | 24 | 178,595 ms | No (WASM) | **54.2** |
+| **ESPCN 3× (Luma Y)** | Apache-2.0 | **0.24 MB** | 25.81 dB | 0.8328 | 24.56 dB | 0.7523 | 1.049× | 1.32% | **81.9%** | 0.00 | 15 | 631 ms | No (WASM) | **51.8** |
+| **Swin2SR Light 2× Q4** | Apache-2.0 | 5.68 MB | 25.99 dB | 0.8464 | 24.74 dB | 0.7712 | 1.211× | 3.16% | 0.0% | 0.00 | 24 | 26,723 ms | No (WASM) | **50.5** |
+| **GPU EASU + RCAS (Live)** | MIT | **0 MB** | 26.21 dB | 0.8469 | 24.89 dB | 0.7686 | 1.058× | **0.00%** | 0.0% | **0.00** | 1 | **< 0.5 ms (GPU)** | **Yes (90fps)** | **50.1** |
+| **Bicubic Baseline** | Built-in | 0 MB | 26.26 dB | 0.8445 | 24.92 dB | 0.7666 | 1.000× | 0.00% | 0.0% | 0.00 | 1 | < 0.2 ms (GPU) | Yes (90fps) | 48.8 |
+| **GPU Deblock+EASU+RCAS** | MIT | 0 MB | 26.27 dB | 0.8416 | 24.93 dB | 0.7627 | 0.958× | 0.00% | 11.2% | 0.00 | 1 | < 0.7 ms (GPU) | Yes (90fps) | 48.4 |
+| **Real-ESRGAN 2× FP16** | BSD-3-Clause | 36.15 MB | 25.42 dB | 0.8244 | 24.40 dB | 0.7554 | 1.220× | 7.24% | 49.7% | 0.28 | 24 | 35,636 ms | No (WASM) | 48.0 |
+| **Real-ESRGAN General 4×v3** | BSD-3-Clause | 4.87 MB | 23.30 dB | 0.8085 | 22.52 dB | 0.7411 | **1.369×** | 15.94% | 46.4% | 0.00 | 24 | 10,454 ms | No (WASM) | 37.4 |
+| **Swin2SR Light 2× FP16** | Apache-2.0 | 7.52 MB | — | — | — | — | — | — | — | — | — | *ORT crash* | Broken | — |
+
+**Key findings & real performance issues:**
+- **Live 30–90fps 480p → 720p/1080p playback:** Only the zero-copy WebGL2 shader (**GPU EASU + RCAS**) hits real-time VR frame budgets (`< 0.5 ms` GPU, **0.00% ringing**, **0.00 flicker**, `+0.0020` SSIM and `+5.8%` acuity over bicubic). Even the tiniest 240 KB CNN (**ESPCN 3×**) takes **631 ms/frame** (~1.6 fps, **19× slower than 30fps**) on 4-thread WASM CPU across 15 tiles; **Real-ESRGAN General 4×v3** takes **10.5 s/frame** and **Swin2SR RealWorld 4×** takes **178.6 s/frame** on WASM CPU.
+- **Best paused-frame / still-image AI restoration:** **Swin2SR RealWorld 4× (BSRGAN-PSNR, Apache-2.0)** achieves the highest true `720p` (`26.79 dB / 0.8556 SSIM`) and `1080p` (`25.47 dB / 0.7846 SSIM`) reconstruction with `42.8%` H.264 deblocking and low `1.52%` ringing — making it ideal for still images and paused frames, while live playback stays on GPU EASU+RCAS.
+- **GAN hallucination vs. fidelity trade-off:** **Real-ESRGAN General 4×v3** boosts apparent edge sharpness (`1.369×` acuity) but introduces **15.94% overshoot ringing**, dropping 1080p PSNR by `-2.4 dB` below bicubic; **Real-ESRGAN 2× FP16** also introduces `0.28 u8` frame-to-frame temporal flicker across moving video.
+- **Upstream ONNX compatibility bug:** `Xenova/swin2SR-lightweight-x2-64/onnx/model_fp16.onnx` crashes ORT WASM with `Shape mismatch attempting to re-use buffer {1,3,160,288} != {1,3,320,576}` due to shared symbolic dim names across 1× input and 2× output; the extension catalog uses the verified working `model_q4.onnx` (`5.7 MB`) instead.
 
 ---
 

@@ -195,13 +195,13 @@ export const SR_MODEL_CATALOG: Record<SrModelId, SrModelSpec> = {
   },
   'swin2sr-light-2x': {
     id: 'swin2sr-light-2x',
-    label: 'Swin2SR Lightweight 2x (Apache-2.0 · Fast · ~7.2 MB)',
+    label: 'Swin2SR Lightweight 2x (Apache-2.0 · Q4 · ~5.7 MB)',
     shortLabel: 'Swin2SR Lite',
     baseUrl: 'https://huggingface.co/Xenova/swin2SR-lightweight-x2-64/resolve/main/onnx',
-    file: 'model_fp16.onnx',
+    file: 'model_q4.onnx',
     scale: 2,
     padMultiple: 8,
-    approxMB: 7.2,
+    approxMB: 5.7,
     license: 'Apache-2.0',
   },
 };

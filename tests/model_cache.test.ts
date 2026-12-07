@@ -153,6 +153,9 @@ describe('model_cache', () => {
       'swin2SR-realworld-sr-x4-64-bsrgan-psnr-ONNX/resolve/main/onnx/model_fp16.onnx',
     );
     expect(SR_MODEL_CATALOG['swin2sr-realworld-4x'].scale).toBe(4);
+    expect(getSrModelUrl(undefined, 'swin2sr-light-2x')).toContain(
+      'Xenova/swin2SR-lightweight-x2-64/resolve/main/onnx/model_q4.onnx',
+    );
 
     // Custom mirror that only hosts model_q4 should automatically fall back on HTTP 404.
     const fetchMock = vi.fn(async (url: string) => {
