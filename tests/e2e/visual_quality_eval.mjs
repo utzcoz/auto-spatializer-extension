@@ -40,6 +40,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '../..');
 const distDir = path.join(rootDir, 'dist');
 const fixturesDir = path.join(__dirname, 'fixtures');
+const publicAssetsDir = path.join(rootDir, 'public', 'assets');
 const modelsDir = path.join(rootDir, 'models');
 
 function parseSaveDir() {
@@ -619,7 +620,9 @@ function makeFixturePageHtml(kind) {
       ? `<img id="eval-target" src="/fixtures/portrait_person.jpg" width="960" height="540" alt="Portrait Person" />`
       : kind === 'architecture'
         ? `<img id="eval-target" src="/fixtures/architecture_detail.jpg" width="960" height="540" alt="Architecture Detail" />`
-        : `<video id="eval-target" src="/fixtures/moving_person.mp4" width="960" height="540" muted playsinline preload="auto"></video>`;
+        : kind === 'panorama360'
+          ? `<img id="eval-target" src="/fixtures/panorama_360.jpg" width="960" height="480" style="width:960px;height:480px;" alt="360 Equirectangular Panorama" />`
+          : `<video id="eval-target" src="/fixtures/moving_person.mp4" width="960" height="540" muted playsinline preload="auto"></video>`;
   return `<!DOCTYPE html>
 <html>
 <head>
@@ -647,6 +650,10 @@ async function run() {
   ]) {
     assert(fs.existsSync(path.join(fixturesDir, fn)), `Missing fixture: tests/e2e/fixtures/${fn}`);
   }
+  assert(
+    fs.existsSync(path.join(publicAssetsDir, 'venice_sunrise_ibl.jpg')),
+    'Missing 4K 360° fixture: public/assets/venice_sunrise_ibl.jpg',
+  );
   const videoMeta = JSON.parse(
     fs.readFileSync(path.join(fixturesDir, 'moving_person_meta.json'), 'utf8'),
   );
@@ -663,7 +670,11 @@ async function run() {
       }
     }
     if (reqUrl.startsWith('/fixtures/')) {
-      const file = path.join(fixturesDir, path.basename(reqUrl));
+      const base = path.basename(reqUrl);
+      const file =
+        base === 'panorama_360.jpg'
+          ? path.join(publicAssetsDir, 'venice_sunrise_ibl.jpg')
+          : path.join(fixturesDir, base);
       if (fs.existsSync(file)) {
         const ext = path.extname(file).toLowerCase();
         const mime =
@@ -699,7 +710,13 @@ async function run() {
       }
     }
     const kind =
-      reqUrl === '/architecture' ? 'architecture' : reqUrl === '/video' ? 'video' : 'portrait';
+      reqUrl === '/architecture'
+        ? 'architecture'
+        : reqUrl === '/panorama360'
+          ? 'panorama360'
+          : reqUrl === '/video'
+            ? 'video'
+            : 'portrait';
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(makeFixturePageHtml(kind));
   });
@@ -1165,9 +1182,86 @@ async function run() {
     await sleep(250);
 
     // =========================================================================
-    // CASE 3: Real Moving-Person Video (`moving_person.mp4`, ALL 12 frames)
+    // CASE 3: 4K 360° Equirectangular Image (`venice_sunrise_ibl.jpg`, 4096x2048 2:1)
     // =========================================================================
-    console.log('\n--- Case 3: Moving-Person Video (Every-Frame Spatial, Ghost & SR Eval) ---');
+    console.log(
+      '\n--- Case 3: 4K 360° Equirectangular Image (2:1 Framing, 3D Depth, Orbit & SR) ---',
+    );
+    await navigateAndWaitMedia('/panorama360');
+    await clickButtonForElement('#eval-target');
+    const ovPano360 = await waitForDepthReady();
+    await setVal(ovPano360.previewId, 'parallax', 'change');
+    await sleep(650);
+
+    await setVal(ovPano360.srModeId, 'off', 'change');
+    await sleep(250);
+    const panoMonoOff = await captureCanvas(ovPano360.canvasId, '09a_pano360_mono_sr_off.png');
+
+    await setVal(ovPano360.srModeId, 'gpu', 'change');
+    await sleep(250);
+    const panoMonoGpu = await captureCanvas(ovPano360.canvasId, '09b_pano360_mono_sr_gpu.png');
+
+    // Orbit right/left across the 2:1 panoramic landmark (Doge's Palace & column vs sunrise sky)
+    await orbitCanvas(ovPano360.canvasId, 160);
+    const panoOrbitR = await captureCanvas(ovPano360.canvasId, '09c_pano360_orbit_right.png');
+    await orbitCanvas(ovPano360.canvasId, -320);
+    const panoOrbitL = await captureCanvas(ovPano360.canvasId, '09d_pano360_orbit_left.png');
+    await orbitCanvas(ovPano360.canvasId, 160);
+
+    await setVal(ovPano360.previewId, 'sbs', 'change');
+    await sleep(300);
+    const panoSbsGpu = await captureCanvas(ovPano360.canvasId, '09e_pano360_sbs_sr_gpu.png');
+    saveCropZoom(panoOrbitR, 'zoom_pano360_orbitR_palace.png', 0.12, 0.22, 0.56, 0.68, 2);
+
+    // Measure 3D depth separation: foreground cobblestone ground & Doge's Palace vs distant sunrise sky
+    const panoGroundSbs = sbsRegionStats(panoSbsGpu, 0.16, 0.58, 0.84, 0.78);
+    const panoPalaceSbs = sbsRegionStats(panoSbsGpu, 0.2, 0.32, 0.44, 0.54);
+    const panoSkySbs = sbsRegionStats(panoSbsGpu, 0.52, 0.22, 0.78, 0.36);
+    const panoShiftGround = estimateHorizontalStereoShiftPx(panoSbsGpu, 0.25, 0.58, 0.75, 0.76);
+    const panoShiftPalace = estimateHorizontalStereoShiftPx(panoSbsGpu, 0.22, 0.34, 0.43, 0.52);
+    const panoShiftSky = estimateHorizontalStereoShiftPx(panoSbsGpu, 0.52, 0.24, 0.78, 0.38);
+
+    // Measure orbit parallax pixel difference between left & right orbit angles
+    let panoOrbitDiffSum = 0;
+    let panoOrbitDiffCnt = 0;
+    const poX0 = Math.floor(panoOrbitR.width * 0.15);
+    const poX1 = Math.ceil(panoOrbitR.width * 0.85);
+    const poY0 = Math.floor(panoOrbitR.height * 0.28);
+    const poY1 = Math.ceil(panoOrbitR.height * 0.74);
+    for (let y = poY0; y < poY1; y += 2) {
+      for (let x = poX0; x < poX1; x += 2) {
+        const idx = (y * panoOrbitR.width + x) * 4;
+        panoOrbitDiffSum +=
+          (Math.abs(panoOrbitR.rgba[idx] - panoOrbitL.rgba[idx]) +
+            Math.abs(panoOrbitR.rgba[idx + 1] - panoOrbitL.rgba[idx + 1]) +
+            Math.abs(panoOrbitR.rgba[idx + 2] - panoOrbitL.rgba[idx + 2])) /
+          3;
+        panoOrbitDiffCnt++;
+      }
+    }
+    const panoOrbitMae = panoOrbitDiffSum / Math.max(1, panoOrbitDiffCnt);
+    const panoSrEval = evaluateSuperResolution(panoMonoOff, panoMonoGpu, [0.14, 0.28, 0.86, 0.76]);
+
+    const pano360Report = {
+      status: ovPano360.status,
+      groundDispMean: Number(panoGroundSbs.mean.toFixed(2)),
+      palaceDispMean: Number(panoPalaceSbs.mean.toFixed(2)),
+      skyDispMean: Number(panoSkySbs.mean.toFixed(2)),
+      shiftGroundPx: panoShiftGround.shiftPx,
+      shiftPalacePx: panoShiftPalace.shiftPx,
+      shiftSkyPx: panoShiftSky.shiftPx,
+      orbitParallaxMae: Number(panoOrbitMae.toFixed(2)),
+      superResolution: panoSrEval,
+    };
+    console.log(JSON.stringify(pano360Report, null, 2));
+
+    await clickNode(ovPano360.exitId);
+    await sleep(250);
+
+    // =========================================================================
+    // CASE 4: Real Moving-Person Video (`moving_person.mp4`, ALL 12 frames)
+    // =========================================================================
+    console.log('\n--- Case 4: Moving-Person Video (Every-Frame Spatial, Ghost & SR Eval) ---');
     await navigateAndWaitMedia('/video');
     // Kick hardware/software decoder so frame 0 is guaranteed painted before entering 3D
     await cdp.send(
@@ -1370,6 +1464,7 @@ async function run() {
     const stereoFgChecks = [
       portraitFgSbs.mean,
       archFgTreeSbs.mean,
+      panoPalaceSbs.mean,
       ...perFrameResults.map((r) => r.fgDispMean),
     ];
     const minFgDisp = Math.min(...stereoFgChecks);
@@ -1377,7 +1472,9 @@ async function run() {
       100 -
         clamp((2.2 - portraitFgSbs.mean) * 20, 0, 35) -
         clamp((1.8 - minFgDisp) * 25, 0, 35) -
-        (portraitShiftFg.shiftPx >= portraitShiftBg.shiftPx ? 25 : 0),
+        (portraitShiftFg.shiftPx >= portraitShiftBg.shiftPx ? 25 : 0) -
+        (panoShiftGround.shiftPx > panoShiftSky.shiftPx ? 15 : 0) -
+        (panoOrbitMae < 3.5 ? 15 : 0),
       0,
       100,
     );
@@ -1406,9 +1503,10 @@ async function run() {
     // 4. Super-Resolution Real Quality Score (20%)
     const srAliasDelta = Math.max(0, portraitAliasSbsOff.score - portraitAliasSbsGpu.score);
     const srScore = clamp(
-      portraitSrEval.score * 0.35 +
-        archSrEval.score * 0.4 +
-        videoSrEval.score * 0.25 -
+      portraitSrEval.score * 0.25 +
+        archSrEval.score * 0.3 +
+        panoSrEval.score * 0.25 +
+        videoSrEval.score * 0.2 -
         clamp((srAliasDelta - 4) * 3, 0, 20),
       0,
       100,
@@ -1463,10 +1561,14 @@ async function run() {
         runtimeErrors: runtimeErrors.length,
         portraitSrAcuityGain: portraitSrEval.acuityGain,
         archSrAcuityGain: archSrEval.acuityGain,
+        pano360SrAcuityGain: panoSrEval.acuityGain,
+        pano360OrbitParallaxMae: Number(panoOrbitMae.toFixed(2)),
+        pano360PalaceDispMean: Number(panoPalaceSbs.mean.toFixed(2)),
         videoSrAcuityGain: videoSrEval.acuityGain,
         maxSrRingingFrac: Math.max(
           portraitSrEval.ringingFrac,
           archSrEval.ringingFrac,
+          panoSrEval.ringingFrac,
           videoSrEval.ringingFrac,
         ),
         portraitOrbitMeanCurvPx: Number(
@@ -1497,17 +1599,27 @@ async function run() {
       `Too few video frames evaluated: ${perFrameResults.length}/${totalFrames}`,
     );
     assert(
-      portraitFgSbs.mean >= 1.5 && archFgTreeSbs.mean >= 1.5,
-      `Stereo 3D pop too weak (portrait=${portraitFgSbs.mean.toFixed(2)}, arch=${archFgTreeSbs.mean.toFixed(2)})`,
+      portraitFgSbs.mean >= 1.5 && archFgTreeSbs.mean >= 1.5 && panoPalaceSbs.mean >= 1.5,
+      `Stereo 3D pop too weak (portrait=${portraitFgSbs.mean.toFixed(2)}, arch=${archFgTreeSbs.mean.toFixed(2)}, pano360=${panoPalaceSbs.mean.toFixed(2)})`,
+    );
+    assert(
+      panoOrbitMae >= 3.5,
+      `360° panorama orbit parallax too weak (mae=${panoOrbitMae.toFixed(2)} < 3.5)`,
     );
     assert(
       portraitSrEval.acuityGain >= 1.02 &&
         archSrEval.acuityGain >= 1.05 &&
+        panoSrEval.acuityGain >= 1.03 &&
         videoSrEval.acuityGain >= 1.04,
-      `Super-Resolution failed to sharpen details (portrait=${portraitSrEval.acuityGain}, arch=${archSrEval.acuityGain}, video=${videoSrEval.acuityGain})`,
+      `Super-Resolution failed to sharpen details (portrait=${portraitSrEval.acuityGain}, arch=${archSrEval.acuityGain}, pano360=${panoSrEval.acuityGain}, video=${videoSrEval.acuityGain})`,
     );
     assert(
-      Math.max(portraitSrEval.ringingFrac, archSrEval.ringingFrac, videoSrEval.ringingFrac) < 0.01,
+      Math.max(
+        portraitSrEval.ringingFrac,
+        archSrEval.ringingFrac,
+        panoSrEval.ringingFrac,
+        videoSrEval.ringingFrac,
+      ) < 0.01,
       'Super-Resolution exceeded 1% anti-ringing overshoot limit',
     );
     assert(

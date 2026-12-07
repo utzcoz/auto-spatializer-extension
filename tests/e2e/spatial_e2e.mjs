@@ -1111,6 +1111,86 @@ async function run() {
       '  [PASS] 3E Direct WebXR entry on 3D button click (immersive-ar) + direct exit verified',
     );
 
+    // Check 3F: 360° Equirectangular Venice Sky Dome (vrEnvironment='venice') full 360° yaw sweep
+    const popupTarget360 = await cdp.send('Target.createTarget', {
+      url: `chrome-extension://${extId}/popup.html`,
+    });
+    const { sessionId: popupSession360 } = await cdp.send('Target.attachToTarget', {
+      targetId: popupTarget360.targetId,
+      flatten: true,
+    });
+    await sleep(300);
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        expression: `chrome.storage.local.set({ vrEnvironment: 'venice' })`,
+        awaitPromise: true,
+      },
+      popupSession360,
+    );
+    await cdp.send('Target.closeTarget', { targetId: popupTarget360.targetId });
+
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: extCtxId,
+        expression: buildWebXrMockScript({ 'immersive-vr': true, 'immersive-ar': false }),
+        returnByValue: true,
+      },
+      pageSession,
+    );
+    const reImgBtn360 = (await inspectDomState()).topDetectorButtons.find((b) =>
+      b.title.includes('Spatialize img '),
+    );
+    await clickNode(reImgBtn360.nodeId);
+    let veniceOv = null;
+    for (let i = 0; i < 30; i++) {
+      veniceOv = (await inspectDomState()).overlays[0] ?? null;
+      if (veniceOv && veniceOv.xrText === 'Exit WebXR') break;
+      await sleep(100);
+    }
+    assert(veniceOv, 'Expected 360° Venice WebXR overlay active');
+    // Sweep headYaw through 0°, 90°, 180° (across ±180° equirectangular wrap seam), and 270°
+    for (const yawRad of [0, Math.PI / 2, Math.PI, (3 * Math.PI) / 2]) {
+      await cdp.send(
+        'Runtime.evaluate',
+        { contextId: extCtxId, expression: `window.__XR_TEST_STATE__.headYaw = ${yawRad};` },
+        pageSession,
+      );
+      await sleep(120);
+    }
+    const veniceStats = await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: extCtxId,
+        expression: `({ frames: window.__XR_TEST_STATE__.framesRendered, eyes: window.__XR_TEST_STATE__.eyesRendered })`,
+        returnByValue: true,
+      },
+      pageSession,
+    );
+    assert(
+      veniceStats.result.value.frames >= 4,
+      `Expected stereo WebXR frames across full 360° sky dome sweep, got ${veniceStats.result.value.frames}`,
+    );
+    assert.equal(veniceStats.result.value.eyes, veniceStats.result.value.frames * 2);
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: extCtxId,
+        expression: 'void window.__XR_TEST_STATE__.sessions.at(-1).end()',
+      },
+      pageSession,
+    );
+    await sleep(300);
+    assert.equal(
+      (await inspectDomState()).overlays.length,
+      0,
+      'Exiting 360° Venice WebXR session must close overlay cleanly',
+    );
+    console.log(
+      `  [PASS] 3F 360° equirectangular Venice IBL sky dome verified across 0°/90°/180°/270° yaw sweep (${veniceStats.result.value.frames} stereo frames)`,
+    );
+
     // =========================================================================
     // SUITE 4: Android Mobile Viewport Compatibility
     // =========================================================================

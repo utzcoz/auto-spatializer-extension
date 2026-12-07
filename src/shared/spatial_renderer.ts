@@ -679,7 +679,13 @@ vec3 sampleSuperResColor(vec2 uv) {
   if (uSrSharpen <= 0.01) {
     return c;
   }
-  vec2 d = uColorTexel;
+  // Match RCAS tap spacing to the larger of native texel size or active screen-space mip
+  // footprint so 4K 360° panoramas & 4K videos receive crisp sharpening without sub-texel no-op.
+  vec2 screenFootprint = vec2(
+    length(vec2(dFdx(uv.x), dFdy(uv.x))),
+    length(vec2(dFdx(uv.y), dFdy(uv.y)))
+  );
+  vec2 d = max(uColorTexel, screenFootprint * 0.75);
   vec3 n = texture(uColorTex, uv + vec2(0.0, -d.y)).rgb;
   vec3 s = texture(uColorTex, uv + vec2(0.0,  d.y)).rgb;
   vec3 w = texture(uColorTex, uv + vec2(-d.x, 0.0)).rgb;
