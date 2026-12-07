@@ -6,17 +6,21 @@ real-time 3D WebXR views locally across Linux/SteamOS, Windows, and Android.
 
 **Key Design Principles**
 - **Non-invasive DOM:** Host DOM nodes stay untouched and media streams are never intercepted.
-- **100% local AI:** Depth (`Depth Anything V3 Small FP32` default ~101 MB, plus V3 Base and
-  V2 Large/Base/Small variants) and optional Super-Resolution (`Swin2SR 4x RealWorld` default
-  ~27 MB, plus `APISR 2x` and `Swin2SR 2x` variants) download on demand into `CacheStorage`
-  (with an in-memory fallback for restricted Incognito sessions).
-- **Clinical zero-dizziness stereo geometry:** Two-layer RGB-guided JBU + directional
-  background disocclusion inpainting, cyclopean 6DoF ray alignment (`0.000°` ray error),
-  `2.7 m` relaxed theater distance (`68° × 48°` FOV), `0.84°` total vergence span, and
-  `0.023 D` foreground VAC centered near the VR optical focal plane.
-- **Flicker-free 90Hz WebXR:** Dedicated texture units (`TEXTURE0..9`), C0-continuous
-  `170 ms` GPU dual-depth crossfade, `requestVideoFrameCallback`-gated uploads, off-main-thread
-  video frame encoding, true 6DoF binocular stereo floor, and maximum native XR resolution.
+- **100% local AI:** Depth (`Depth Anything V3 Small` FP32 default ~101 MB, plus single-file
+  `V3 Small FP16` ~51 MB, `V3 Small INT8` ~28 MB, `V3 Base`, and V2 Large/Base/Small variants)
+  and optional Super-Resolution (`Swin2SR 4x RealWorld` default ~27 MB, plus `APISR 2x` and
+  `Swin2SR 2x` variants) download on demand into `CacheStorage` (with an in-memory fallback
+  for restricted Incognito sessions).
+- **Clinical zero-dizziness stereo geometry:** Two-layer RGB-guided JBU + coherent-side
+  directional background disocclusion inpainting, **16-bit `R16F` depth precision**,
+  cyclopean 6DoF ray alignment (`0.000°` ray error), `2.7 m` relaxed theater distance
+  (`68° × 48°` FOV), `0.84°` total vergence span, and `0.023 D` foreground VAC centered near
+  the VR optical focal plane.
+- **Flicker-free 90Hz WebXR:** Dedicated texture units (`TEXTURE0..9`), RGB-guided temporal
+  EMA + native V3 `S=2` multi-frame attention on fast WebGPU, adaptive C0-continuous GPU
+  depth crossfade (`0 ms` cut snap / `85–165 ms` smooth), `requestVideoFrameCallback`-gated
+  uploads, off-main-thread video frame encoding, true 6DoF binocular stereo floor, and maximum
+  native XR resolution.
 
 ---
 
@@ -164,15 +168,21 @@ sequenceDiagram
 - **Adaptive WASM latency control (`inference.ts`):** WebGPU runs at full requested
   resolution (default `336px` quality for video, `392px` for images); WASM video adapts
   within `154..224px` (14px steps) using a 4-frame rolling window and a `10s` cooldown.
-- **Anti-waving depth stabilization (`depth_preprocess.ts`):**
-  - Converts Depth Anything V3 metric depth (`z`) to inverse disparity (`1/z`) with percentile
-    clipping.
-  - Detects hard camera cuts (`sceneDiff > 0.24`) and snaps immediately without ghosting.
-  - Temporally stabilizes `lo` / `hi` / `medNorm` normalization bounds (`alpha = 0.14`)
-    to eliminate global Z-pumping.
-  - Runs separable 3-tap edge-preserving spatial smoothing (`spatialSmooth`) to suppress
-    14×14 ViT patch ripples while keeping silhouettes crisp.
-  - Applies foreground relief shaping and deadzone-gated `motionAdaptive` EMA.
+- **Anti-waving & anti-ghosting temporal depth (`depth_preprocess.ts` + `inference.ts`):**
+  - Supports native Depth Anything V3 **`S=2` multi-frame temporal attention** (`[1, 2, 3, H, W]`)
+    on fast WebGPU adapters (auto-disables gracefully on slow GPUs, scene cuts, or fixed-`S=1`
+    exports).
+  - Converts Depth Anything V3 metric depth (`z`) to inverse disparity (`1/z`) with
+    asymmetric temporally damped `floorZ` to eliminate room-breathing when near objects enter
+    frame corners.
+  - Detects hard editorial cuts via **RGB luma diff + depth diff** (`sceneCut: true`) and
+    snaps both CPU EMA and GPU `uDepthLerp` (`0 ms`) immediately without smear.
+  - Applies **RGB-guided per-pixel motion-adaptive EMA** (locks static pixels tightly at
+    `alpha >= 0.06` while snapping moving RGB silhouettes up to `0.92` to eliminate trailing
+    depth ghosts), temporally stabilized percentile bounds (`alpha = 0.14`), and 3-tap
+    edge-preserving spatial smoothing (`spatialSmooth`).
+  - Packs output at **16-bit precision** (`depth16Base64` -> WebGL2 hardware-filtered
+    `R16F`) to eliminate 8-bit contour banding on smooth faces and walls.
 - **Hybrid Super-Resolution:**
   - `gpu` mode (default): Real-time zero-blur **AMD FSR 1.0 RCAS** 5-tap edge-adaptive
     sharpening in WebGL2 with `NaN`-safe white clamping and local color-envelope anti-ringing.
@@ -187,7 +197,9 @@ sequenceDiagram
     outputting crisp guided foreground depth (`r`), depth gradient (`g`), smooth background
     envelope (`b`), and overhang support mask (`a`).
   - Pass B1/B2 (`inpaintProgram` -> `bgInpaintTexA/B`, `TEXTURE6..7`): 2-step ping-pong
-    directional background fill propagates background pixels behind foreground overhangs.
+    coherent-side directional background fill weights samples by horizontal background slope
+    and color coherence to the nearest background anchor, preventing contrasting left/right
+    backgrounds from bleeding into grey halos behind foreground overhangs.
   - Main Eye Pass (`screenProgram`): draws Layer 0 (watertight background sheet with
     polygon offset + inpainted occluded strips) followed by Layer 1 (crisp overhanging
     foreground cutout that discards steep stretched cliff triangles), eliminating
@@ -210,9 +222,9 @@ sequenceDiagram
 | Unit | Texture | Purpose |
 | --- | --- | --- |
 | `TEXTURE0` | `colorTex` | Mipmapped, 8x-anisotropic live video / image color texture. |
-| `TEXTURE1` | `depthTex` | Current `R8` depth map (`UNPACK_ALIGNMENT = 1`). |
+| `TEXTURE1` | `depthTex` | Current `R16F` (16-bit, `R8` fallback) depth map. |
 | `TEXTURE2` | HUD panel textures | Mipmapped, 8x-anisotropic Canvas 2D buttons & reticle. |
-| `TEXTURE3` | `prevDepthTex` | Previous `R8` depth map for C0-continuous `170 ms` GPU crossfade. |
+| `TEXTURE3` | `prevDepthTex` | Previous `R16F` depth map for adaptive C0-continuous GPU crossfade (`0 ms` cut snap / `85–165 ms` smooth). |
 | `TEXTURE4` | `envTex` | Packaged CC0 `venice_sunrise_ibl.jpg` equirectangular panorama. |
 | `TEXTURE5` | `guidedDepthTex` | 512×288 RGB-guided JBU depth, gradient, background envelope, overhang mask. |
 | `TEXTURE6..7` | `bgInpaintTexA/B` | 512×288 ping-pong directional background disocclusion inpainting targets. |

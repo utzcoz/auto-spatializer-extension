@@ -3,6 +3,8 @@ export type PreviewMode = 'parallax' | 'sbs' | 'anaglyph';
 export type DepthPreset = 'subtle' | 'cinema' | 'portrait' | 'popout' | 'extreme';
 export type DepthModelId =
   | 'v3-small'
+  | 'v3-small-fp16'
+  | 'v3-small-q8'
   | 'v3-base'
   | 'v2-small-q4'
   | 'v2-small-fp16'
@@ -32,6 +34,7 @@ export interface ExtensionSettings {
   convergence: number;
   videoResolution: VideoResolutionPreset;
   previewMode: PreviewMode;
+  temporalMultiFrame: boolean;
   gemmaAutoTune: boolean;
   ollamaEndpoint: string;
   ollamaModel: string;
@@ -74,6 +77,7 @@ export interface DepthEstimatePayload {
   maxDim: number;
   isVideo: boolean;
   comfortMode?: boolean;
+  temporalMultiFrame?: boolean;
 }
 
 export interface DepthEstimateResult {
@@ -82,6 +86,12 @@ export interface DepthEstimateResult {
   width: number;
   height: number;
   depthBase64: string;
+  /** Optional 16-bit big-endian packed depth (2 bytes/px) for banding-free R16F upload. */
+  depth16Base64?: string;
+  /** True when RGB/depth scene-cut detection reset temporal EMA (renderer snaps immediately). */
+  sceneCut?: boolean;
+  /** True when Depth Anything V3 executed with native S=2 cross-frame temporal attention. */
+  multiFrame?: boolean;
   inferenceMs: number;
   backend: 'webgpu' | 'wasm';
   dropped?: boolean;

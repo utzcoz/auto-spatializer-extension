@@ -1,7 +1,7 @@
 import { base64ToUint8, computeModelDimensions } from '../shared/depth_preprocess';
 import { formatModelStatusLabel, getDepthModelSpec } from '../shared/model_cache';
 import { initPerfTracingFromStorage, setPerfTracingEnabled } from '../shared/perf_trace';
-import { SpatialRenderer } from '../shared/spatial_renderer';
+import { computeAdaptiveVideoTransitionMs, SpatialRenderer } from '../shared/spatial_renderer';
 import { getSettings, saveSettings } from '../shared/storage';
 import {
   type CaptureSessionInfo,
@@ -354,6 +354,7 @@ async function init(): Promise<void> {
             maxDim,
             isVideo: true,
             comfortMode: settings.comfortMode,
+            temporalMultiFrame: settings.temporalMultiFrame,
           },
         })) as DepthEstimateResult;
 
@@ -364,14 +365,16 @@ async function init(): Promise<void> {
             statusPollTimer = null;
           }
           renderer?.updateDepthMap(
-            base64ToUint8(result.depthBase64),
+            base64ToUint8(result.depth16Base64 ?? result.depthBase64),
             result.width,
             result.height,
-            170,
+            computeAdaptiveVideoTransitionMs(result.inferenceMs, result.sceneCut),
+            { sceneCut: result.sceneCut },
           );
           const backend = result.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+          const mfTag = result.multiFrame ? ' · 2F' : '';
           const modelFamily = getDepthModelSpec(settings.depthModel).familyLabel;
-          statusEl.textContent = `${modelFamily} (${backend} · ${result.inferenceMs}ms)`;
+          statusEl.textContent = `${modelFamily} (${backend}${mfTag} · ${result.inferenceMs}ms)`;
 
           if (!hasTuned && settings.gemmaAutoTune) {
             hasTuned = true;

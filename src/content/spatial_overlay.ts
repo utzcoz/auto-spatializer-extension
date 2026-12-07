@@ -3,6 +3,7 @@ import { formatModelStatusLabel, getDepthModelSpec } from '../shared/model_cache
 import { traceEnd, traceStart } from '../shared/perf_trace';
 import type { XrSessionMode } from '../shared/platform_compat';
 import {
+  computeAdaptiveVideoTransitionMs,
   type PreRequestedXrSession,
   SpatialRenderer,
   type XrDepthChangePatch,
@@ -1551,6 +1552,7 @@ export class SpatialOverlay {
           maxDim,
           isVideo,
           comfortMode: this.settings.comfortMode,
+          temporalMultiFrame: this.settings.temporalMultiFrame,
         },
       })) as DepthEstimateResult;
       traceEnd(
@@ -1571,14 +1573,20 @@ export class SpatialOverlay {
         return;
       }
 
-      const depthU8 = base64ToUint8(result.depthBase64);
+      const depthBytes = base64ToUint8(result.depth16Base64 ?? result.depthBase64);
       this.hasDepthResult = true;
       this.lastDepthInferenceMs = result.inferenceMs;
       this.stopStatusPolling();
-      this.renderer.updateDepthMap(depthU8, result.width, result.height, isVideo ? 170 : 0);
+      const transitionMs = isVideo
+        ? computeAdaptiveVideoTransitionMs(result.inferenceMs, result.sceneCut)
+        : 0;
+      this.renderer.updateDepthMap(depthBytes, result.width, result.height, transitionMs, {
+        sceneCut: result.sceneCut,
+      });
       const backendLabel = result.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+      const mfTag = result.multiFrame ? ' · 2F' : '';
       const modelFamily = getDepthModelSpec(this.settings.depthModel).familyLabel;
-      this.statusPill.textContent = `${modelFamily} (${backendLabel} · ${result.inferenceMs}ms)`;
+      this.statusPill.textContent = `${modelFamily} (${backendLabel}${mfTag} · ${result.inferenceMs}ms)`;
       if (
         this.settings.superResolution === 'ai' &&
         (!isVideo || this.videoController.getState().paused)

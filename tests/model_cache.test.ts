@@ -162,4 +162,32 @@ describe('model_cache', () => {
     expect(Array.from(res.modelBytes)).toEqual([9, 8, 7]);
     expect(Array.from(res.externalDataBytes)).toEqual([6, 5, 4, 3]);
   });
+
+  it('supports single-file Depth Anything V3 FP16 and INT8 models with one network fetch', async () => {
+    installMockCaches();
+    expect(DEPTH_MODEL_CATALOG['v3-small-fp16'].inputRank).toBe(5);
+    expect(DEPTH_MODEL_CATALOG['v3-small-fp16'].outputKind).toBe('depth');
+    expect(DEPTH_MODEL_CATALOG['v3-small-fp16'].requiresWebGpuF16).toBe(true);
+    expect(getModelUrls(undefined, 'v3-small-fp16').dataUrl).toBe('');
+    expect(getModelUrls(undefined, 'v3-small-q8').dataUrl).toBe('');
+
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(new Uint8Array([11, 22, 33, 44]), { headers: { 'Content-Length': '4' } }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(await isModelCached(undefined, 'v3-small-fp16')).toBe(false);
+    const loaded = await loadDepthModelFiles(undefined, undefined, 'v3-small-fp16');
+    expect(loaded.fromCache).toBe(false);
+    expect(loaded.externalDataName).toBe('');
+    expect(loaded.externalDataBytes.byteLength).toBe(0);
+    expect(Array.from(loaded.modelBytes)).toEqual([11, 22, 33, 44]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await isModelCached(undefined, 'v3-small-fp16')).toBe(true);
+
+    const cached = await loadDepthModelFiles(undefined, undefined, 'v3-small-fp16');
+    expect(cached.fromCache).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

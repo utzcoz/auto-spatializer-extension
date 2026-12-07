@@ -23,6 +23,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   convergence: 0.54,
   videoResolution: 'quality',
   previewMode: 'parallax',
+  temporalMultiFrame: true,
   gemmaAutoTune: true,
   ollamaEndpoint: '',
   ollamaModel: 'gemma3:4b',

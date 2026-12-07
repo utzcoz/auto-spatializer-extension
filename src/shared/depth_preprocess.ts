@@ -18,17 +18,62 @@ let frameScratch = new Float32Array(0);
 let sharpenScratch = new Uint8ClampedArray(0);
 let disparityScratch = new Float32Array(0);
 
+export interface LinearDepthFloorState {
+  prevFloorZ?: number;
+  skipDamping?: boolean;
+  outFloorZ?: number;
+}
+
+/**
+ * Extracts fast integer BT.601 luma (`0..255`) from an RGBA frame for RGB-guided
+ * temporal EMA stabilization and true editorial scene-cut detection (< 0.1ms).
+ */
+export function extractLumaU8(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+  out?: Uint8Array,
+): Uint8Array {
+  const count = width * height;
+  const dst = out && out.length === count ? out : new Uint8Array(count);
+  for (let i = 0, p = 0; i < count; i++, p += 4) {
+    dst[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+  }
+  return dst;
+}
+
+/**
+ * Computes strided mean absolute normalized luma difference (`0..1`) between two
+ * matching frames to detect hard editorial video cuts even when geometry stays similar.
+ */
+export function computeLumaSceneDiff(curLuma: Uint8Array, prevLuma: Uint8Array): number {
+  const count = Math.min(curLuma.length, prevLuma.length);
+  if (count <= 0) {
+    return 0;
+  }
+  const stride = Math.max(1, (count / 1024) | 0);
+  let sum = 0;
+  let n = 0;
+  for (let i = 0; i < count; i += stride) {
+    sum += Math.abs(curLuma[i] - prevLuma[i]);
+    n++;
+  }
+  return n > 0 ? sum / (n * 255) : 0;
+}
+
 /**
  * Converts positive linear ray depth `z` (smaller = closer, larger = farther, as predicted
  * by Depth Anything V3) into physically proportional optical disparity `1 / max(z, floorZ)`
  * (larger = closer, smaller = farther) for stereo projection.
- * Uses a robust 1st-percentile positive depth floor (`0.25 * p01`, min `1e-3`) so rare
- * near-zero outlier pixels cannot explode `1/z` and squash the rest of the scene.
+ * Uses a robust 1st-percentile positive depth floor (`0.25 * p01`, min `1e-3`) with optional
+ * asymmetric temporal damping (`floorState`) so brief near-corner intrusions cannot make the
+ * whole room "breathe" in disparity space.
  */
 export function convertLinearDepthToDisparity(
   rawDepth: Float32Array | number[],
   count = rawDepth.length,
   out?: Float32Array,
+  floorState?: LinearDepthFloorState,
 ): Float32Array {
   const dst =
     out && out.length >= count
@@ -64,11 +109,44 @@ export function convertLinearDepthToDisparity(
     const p01 = view[(posN * 0.01) | 0] ?? view[0];
     floorZ = Math.max(1e-3, p01 * 0.25);
   }
+  if (
+    floorState &&
+    !floorState.skipDamping &&
+    floorState.prevFloorZ !== undefined &&
+    floorState.prevFloorZ > 0
+  ) {
+    // Asymmetric damping: resist sudden downward spikes (a hand briefly entering a corner)
+    // more strongly (0.12) while recovering smoothly back to steady state (0.22).
+    const alpha = floorZ < floorState.prevFloorZ ? 0.12 : 0.22;
+    floorZ = floorState.prevFloorZ + (floorZ - floorState.prevFloorZ) * alpha;
+  }
+  if (floorState) {
+    floorState.outFloorZ = floorZ;
+  }
   const fallbackZ = floorZ * 40;
   for (let i = 0; i < count; i++) {
     const v = rawDepth[i];
     const safeZ = Number.isFinite(v) && v > 0 ? Math.max(floorZ, v) : fallbackZ;
     dst[i] = 1 / safeZ;
+  }
+  return dst;
+}
+
+/**
+ * Unpacks big-endian 16-bit depth (`hi, lo` bytes per pixel) into normalized `[0, 1]`
+ * `Float32Array` suitable for hardware-filtered WebGL2 `R16F` textures.
+ */
+export function unpackDepth16ToFloat32(depth16: Uint8Array, out?: Float32Array): Float32Array {
+  const pixelCount = depth16.length >> 1;
+  const dst =
+    out && out.length >= pixelCount
+      ? out.length === pixelCount
+        ? out
+        : out.subarray(0, pixelCount)
+      : new Float32Array(pixelCount);
+  const inv65535 = 1 / 65535;
+  for (let i = 0, b = 0; i < pixelCount; i++, b += 2) {
+    dst[i] = ((depth16[b] << 8) | depth16[b + 1]) * inv65535;
   }
   return dst;
 }
@@ -143,6 +221,8 @@ export interface TemporalDepthState {
   lo?: number;
   hi?: number;
   medNorm?: number;
+  floorZ?: number;
+  luma?: Uint8Array;
 }
 
 export function computeModelDimensions(
@@ -195,6 +275,10 @@ export interface DepthNormalizeOptions {
   enhanceSubjects?: boolean;
   motionAdaptive?: boolean;
   spatialSmooth?: boolean;
+  /** Optional current-frame luma (`0..255`, length = width*height) for RGB-guided EMA & cut detection. */
+  luma?: Uint8Array;
+  /** Optional stabilized V3 linear depth floorZ to persist in nextState. */
+  floorZ?: number;
 }
 
 /**
@@ -253,7 +337,12 @@ export function normalizeDepthMap(
   prevState?: TemporalDepthState | null,
   emaAlpha = 0.35,
   options?: DepthNormalizeOptions,
-): { depthU8: Uint8Array; nextState: TemporalDepthState } {
+): {
+  depthU8: Uint8Array;
+  depth16: Uint8Array;
+  sceneCut: boolean;
+  nextState: TemporalDepthState;
+} {
   const count = width * height;
   if (rawDepth.length < count) {
     throw new Error(`Expected ${count} depth samples, got ${rawDepth.length}`);
@@ -281,6 +370,7 @@ export function normalizeDepthMap(
 
   const smoothed = new Float32Array(count);
   const depthU8 = new Uint8Array(count);
+  const depth16 = new Uint8Array(count * 2);
   let useEma = Boolean(
     prevState &&
       prevState.width === width &&
@@ -288,9 +378,15 @@ export function normalizeDepthMap(
       emaAlpha > 0 &&
       emaAlpha < 1,
   );
+  let sceneCut = false;
   const enhanceSubjects = Boolean(options?.enhanceSubjects);
   const motionAdaptive = Boolean(options?.motionAdaptive);
   const spatialSmooth = Boolean(options?.spatialSmooth);
+  const curLuma = options?.luma && options.luma.length === count ? options.luma : undefined;
+  const prevLuma =
+    useEma && curLuma && prevState?.luma && prevState.luma.length === count
+      ? prevState.luma
+      : undefined;
 
   const shapeValue = (norm: number, activeMedNorm: number): number => {
     if (!enhanceSubjects) {
@@ -326,8 +422,10 @@ export function normalizeDepthMap(
       diffN++;
     }
     const sceneDiff = diffN > 0 ? diffSum / diffN : 0;
-    if (sceneDiff > 0.26) {
+    const rgbDiff = prevLuma && curLuma ? computeLumaSceneDiff(curLuma, prevLuma) : 0;
+    if (sceneDiff > 0.26 || rgbDiff > 0.19 || (rgbDiff > 0.12 && sceneDiff > 0.14)) {
       useEma = false;
+      sceneCut = true;
     } else if (prevState.lo !== undefined && prevState.hi !== undefined) {
       const boundsAlpha = 0.14;
       const candLo = prevState.lo + (curLo - prevState.lo) * boundsAlpha;
@@ -346,6 +444,7 @@ export function normalizeDepthMap(
   const range = hi - lo;
   const keep = 1 - emaAlpha;
   const prevSmoothed = useEma ? prevState!.smoothed : null;
+  const activePrevLuma = useEma ? prevLuma : undefined;
 
   if (range <= 1e-6) {
     if (prevSmoothed) {
@@ -353,11 +452,18 @@ export function normalizeDepthMap(
       for (let i = 0; i < count; i++) {
         const v = flatNew + keep * prevSmoothed[i];
         smoothed[i] = v;
-        depthU8[i] = (v <= 0 ? 0 : v >= 1 ? 255 : v * 255 + 0.5) | 0;
+        const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
+        depthU8[i] = q16 >> 8;
+        depth16[i * 2] = q16 >> 8;
+        depth16[i * 2 + 1] = q16 & 0xff;
       }
     } else {
       smoothed.fill(0.5);
       depthU8.fill(128);
+      for (let i = 0; i < count; i++) {
+        depth16[i * 2] = 128;
+        depth16[i * 2 + 1] = 0;
+      }
     }
   } else {
     const invRange = 1 / range;
@@ -390,23 +496,51 @@ export function normalizeDepthMap(
           } else {
             alpha = Math.min(0.62, emaAlpha + (delta - 0.035) * 1.4);
           }
+          // RGB-guided motion override: lock static pixels tighter to suppress ViT noise,
+          // and snap moving pixels rapidly to eliminate trailing "gelatin" depth ghosts.
+          if (activePrevLuma && curLuma) {
+            const lumaDelta = Math.abs(curLuma[i] - activePrevLuma[i]);
+            if (lumaDelta <= 8 && delta <= 0.045) {
+              alpha = Math.max(0.06, emaAlpha * 0.35);
+            } else if (lumaDelta >= 18) {
+              const motionT = Math.min(1, (lumaDelta - 18) / 36);
+              alpha = Math.max(alpha, 0.56 + motionT * 0.36);
+            }
+          }
         }
         const blended = alpha * shaped + (1 - alpha) * prevSmoothed[i];
         smoothed[i] = blended;
-        depthU8[i] = (blended <= 0 ? 0 : blended >= 1 ? 255 : blended * 255 + 0.5) | 0;
+        const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
+        depthU8[i] = q16 >> 8;
+        depth16[i * 2] = q16 >> 8;
+        depth16[i * 2 + 1] = q16 & 0xff;
       }
     } else {
       for (let i = 0; i < count; i++) {
         const shaped = frameBuf[i];
         smoothed[i] = shaped;
-        depthU8[i] = (shaped <= 0 ? 0 : shaped >= 1 ? 255 : shaped * 255 + 0.5) | 0;
+        const q16 = shaped <= 0 ? 0 : shaped >= 1 ? 65535 : (shaped * 65535 + 0.5) | 0;
+        depthU8[i] = q16 >> 8;
+        depth16[i * 2] = q16 >> 8;
+        depth16[i * 2 + 1] = q16 & 0xff;
       }
     }
   }
 
   return {
     depthU8,
-    nextState: { width, height, smoothed, lo, hi, medNorm },
+    depth16,
+    sceneCut,
+    nextState: {
+      width,
+      height,
+      smoothed,
+      lo,
+      hi,
+      medNorm,
+      floorZ: options?.floorZ ?? prevState?.floorZ,
+      luma: curLuma ? new Uint8Array(curLuma) : undefined,
+    },
   };
 }
 

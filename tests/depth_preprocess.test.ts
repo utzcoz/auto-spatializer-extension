@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   base64ToUint8,
+  computeLumaSceneDiff,
   computeModelDimensions,
   convertLinearDepthToDisparity,
+  extractLumaU8,
+  type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
   rgbaToNchwFloat32,
   uint8ToBase64,
+  unpackDepth16ToFloat32,
 } from '../src/shared/depth_preprocess';
 
 describe('computeModelDimensions', () => {
@@ -182,6 +186,99 @@ describe('convertLinearDepthToDisparity', () => {
     expect(Number.isFinite(disp[4])).toBe(true);
     // Physically proportional inverse relationship: 1/0.5 = 2.0 vs 1/2.5 = 0.4 (5x ratio)
     expect(disp[0] / disp[2]).toBeCloseTo(5.0, 4);
+  });
+
+  it('asynchronously damps V3 floorZ against brief near-corner spikes and snaps on scene cuts', () => {
+    const steady = new Float32Array(200).fill(2.0);
+    const state1: LinearDepthFloorState = {};
+    convertLinearDepthToDisparity(steady, steady.length, undefined, state1);
+    expect(state1.outFloorZ).toBeCloseTo(0.5, 4);
+
+    // Sudden near-corner hand intrusion (0.1m) must be damped (not drop instantly to 0.025m)
+    const spike = new Float32Array(200).fill(2.0);
+    for (let i = 0; i < 6; i++) spike[i] = 0.1;
+    const state2: LinearDepthFloorState = { prevFloorZ: state1.outFloorZ };
+    convertLinearDepthToDisparity(spike, spike.length, undefined, state2);
+    expect(state2.outFloorZ!).toBeGreaterThan(0.4);
+    expect(state2.outFloorZ!).toBeLessThan(state1.outFloorZ!);
+
+    // On a hard scene cut (`skipDamping: true`), floorZ snaps immediately to the new shot.
+    const stateCut: LinearDepthFloorState = { prevFloorZ: state1.outFloorZ, skipDamping: true };
+    convertLinearDepthToDisparity(spike, spike.length, undefined, stateCut);
+    expect(stateCut.outFloorZ!).toBeCloseTo(0.025, 4);
+  });
+});
+
+describe('RGB-guided temporal EMA, scene cuts, and 16-bit depth packing', () => {
+  it('locks static RGB pixels tighter while snapping moving RGB pixels rapidly', () => {
+    const w = 10;
+    const h = 10;
+    const n = w * h;
+    const depth1 = new Float32Array(n);
+    for (let i = 0; i < n; i++) depth1[i] = i < 50 ? 20 : 100;
+    const luma1 = new Uint8Array(n).fill(100);
+    const r1 = normalizeDepthMap(depth1, w, h, null, 0.2, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      luma: luma1,
+    });
+
+    // Pixel 0 stays RGB-static with tiny depth noise; pixel 1 has strong RGB + depth motion.
+    const depth2 = new Float32Array(depth1);
+    depth2[0] = 23; // small ViT noise (delta ~ 0.0375)
+    depth2[1] = 100; // moving foreground enters pixel 1
+    const luma2 = new Uint8Array(n).fill(100);
+    luma2[1] = 210; // strong RGB motion at pixel 1 (|Δluma| = 110)
+
+    const r2 = normalizeDepthMap(depth2, w, h, r1.nextState, 0.2, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      luma: luma2,
+    });
+    expect(r2.sceneCut).toBe(false);
+    // Moving RGB pixel snaps fast (> 80% toward foreground) while static pixel stays locked (< 0.01 drift).
+    expect(r2.nextState.smoothed[1]).toBeGreaterThan(0.8);
+    expect(Math.abs(r2.nextState.smoothed[0] - r1.nextState.smoothed[0])).toBeLessThan(0.01);
+  });
+
+  it('detects hard editorial RGB scene cuts and outputs exact 16-bit depth round-trip', () => {
+    const w = 16;
+    const h = 16;
+    const n = w * h;
+    const rgba1 = new Uint8ClampedArray(n * 4);
+    const rgba2 = new Uint8ClampedArray(n * 4);
+    for (let i = 0; i < n; i++) {
+      rgba1[i * 4] = 30;
+      rgba1[i * 4 + 1] = 30;
+      rgba1[i * 4 + 2] = 30;
+      rgba1[i * 4 + 3] = 255;
+      rgba2[i * 4] = 210;
+      rgba2[i * 4 + 1] = 200;
+      rgba2[i * 4 + 2] = 190;
+      rgba2[i * 4 + 3] = 255;
+    }
+    const luma1 = extractLumaU8(rgba1, w, h);
+    const luma2 = extractLumaU8(rgba2, w, h);
+    expect(computeLumaSceneDiff(luma2, luma1)).toBeGreaterThan(0.5);
+
+    const d1 = new Float32Array(n);
+    const d2 = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      d1[i] = i;
+      d2[i] = i; // Identical depth geometry, totally different editorial shot RGB!
+    }
+    const r1 = normalizeDepthMap(d1, w, h, null, 0.2, { motionAdaptive: true, luma: luma1 });
+    const r2 = normalizeDepthMap(d2, w, h, r1.nextState, 0.2, {
+      motionAdaptive: true,
+      luma: luma2,
+    });
+    expect(r2.sceneCut).toBe(true);
+
+    // 16-bit packing preserves sub-8-bit precision cleanly through unpackDepth16ToFloat32.
+    expect(r2.depth16.length).toBe(n * 2);
+    const unpacked = unpackDepth16ToFloat32(r2.depth16);
+    expect(unpacked.length).toBe(n);
+    expect(Math.abs(unpacked[128] - r2.nextState.smoothed[128])).toBeLessThan(1e-4);
   });
 });
 

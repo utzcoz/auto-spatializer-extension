@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  computeAdaptiveVideoTransitionMs,
+  computeContinuousTransitionStart16,
   computePanelCanvasSize,
   computeTwoLayerStretchAlpha,
   fitButtonLayout,
@@ -41,6 +43,7 @@ class MockWebGL2 {
   public readonly UNPACK_ALIGNMENT = 0x0cf5;
   public readonly RGBA = 0x1908;
   public readonly R8 = 0x8229;
+  public readonly R16F = 0x822d;
   public readonly RED = 0x1903;
   public readonly UNSIGNED_BYTE = 0x1401;
   public readonly ARRAY_BUFFER = 0x8892;
@@ -1225,6 +1228,57 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     await renderer.enterXr('immersive-vr', pre);
     expect(requestCalls).toBe(1);
     expect(renderer.isInXr).toBe(true);
+    renderer.dispose();
+  });
+
+  it('supports 16-bit R16F depth textures, byte-boundary C0 interpolation, and instant sceneCut snaps', () => {
+    // 1. Verify 16-bit C0 interpolation crosses 256-step byte boundaries smoothly without wrap snaps.
+    const prev16 = new Uint8Array([127, 250, 10, 0]);
+    const next16 = new Uint8Array([128, 6, 20, 0]);
+    const mid16 = computeContinuousTransitionStart16(prev16, next16, 0.5);
+    const val0 = (mid16[0] << 8) | mid16[1];
+    expect(val0).toBe(Math.round((127 * 256 + 250 + (128 * 256 + 6)) * 0.5));
+    expect(mid16[0]).toBe(128);
+    expect(mid16[1]).toBe(0);
+
+    // 2. Verify adaptive video transition timing: 0ms on cut, brisk on fast WebGPU, <= 165ms on slow WASM.
+    expect(computeAdaptiveVideoTransitionMs(40, true)).toBe(0);
+    expect(computeAdaptiveVideoTransitionMs(40, false)).toBe(89);
+    expect(computeAdaptiveVideoTransitionMs(200, false)).toBe(165);
+
+    // 3. Verify SpatialRenderer uploads 16-bit depth to R16F and skips prevDepthTex on sceneCut=true.
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.28,
+      curvature: 0.1,
+      convergence: 0.54,
+    });
+    gl.textureUploads = [];
+    const frameA = new Uint8Array(16 * 16 * 2);
+    const frameB = new Uint8Array(16 * 16 * 2);
+    for (let i = 0; i < 16 * 16; i++) {
+      frameA[i * 2] = 100;
+      frameB[i * 2] = 105;
+    }
+    renderer.updateDepthMap(frameA, 16, 16, 120);
+    renderer.updateDepthMap(frameB, 16, 16, 120, { sceneCut: true });
+    // sceneCut=true must skip prevDepthTex crossfade upload on unit 3
+    expect(gl.textureUploads.filter((u) => u.unit === 3)).toHaveLength(0);
+    // Smooth update without sceneCut uploads prevDepthTex on unit 3
+    renderer.updateDepthMap(frameA, 16, 16, 120, { sceneCut: false });
+    expect(gl.textureUploads.filter((u) => u.unit === 3)).toHaveLength(1);
     renderer.dispose();
   });
 });

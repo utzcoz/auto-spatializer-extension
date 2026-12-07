@@ -1,4 +1,5 @@
 import { computeXrAudioPose, type XrAudioPose } from '../content/spatial_audio';
+import { unpackDepth16ToFloat32 } from './depth_preprocess';
 import { generateFallbackIblRgba, loadPackagedIblImage, writeSkyRayMatrixInto } from './ibl_env';
 import { traceEnd, traceStart } from './perf_trace';
 import {
@@ -215,6 +216,48 @@ export function computeContinuousTransitionStart(
 }
 
 /**
+ * 16-bit big-endian (`hi, lo` per pixel) counterpart to `computeContinuousTransitionStart`.
+ * Interpolates full 16-bit integer depth values so overlapping GPU crossfades remain
+ * C0-continuous across byte boundaries without quantization snaps.
+ */
+export function computeContinuousTransitionStart16(
+  prevBytes: Uint8Array | null,
+  targetBytes: Uint8Array,
+  currentLerp: number,
+  out?: Uint8Array,
+): Uint8Array {
+  const len = targetBytes.length;
+  const dst = out && out.length === len ? out : new Uint8Array(len);
+  if (!prevBytes || prevBytes.length !== len || currentLerp >= 0.999) {
+    dst.set(targetBytes);
+    return dst;
+  }
+  const t = Math.max(0, Math.min(1, currentLerp));
+  const inv = 1 - t;
+  for (let i = 0; i + 1 < len; i += 2) {
+    const p = (prevBytes[i] << 8) | prevBytes[i + 1];
+    const q = (targetBytes[i] << 8) | targetBytes[i + 1];
+    const v = Math.round(p * inv + q * t);
+    dst[i] = (v >> 8) & 0xff;
+    dst[i + 1] = v & 0xff;
+  }
+  return dst;
+}
+
+/**
+ * Computes adaptive GPU depth crossfade duration for live video updates:
+ * snaps instantly (`0ms`) on hard RGB/depth scene cuts, tracks briskly (`85–125ms`)
+ * on fast WebGPU inference, and smooths cleanly (`<= 165ms`) on slower WASM updates.
+ */
+export function computeAdaptiveVideoTransitionMs(inferenceMs: number, sceneCut?: boolean): number {
+  if (sceneCut) {
+    return 0;
+  }
+  const safeMs = Number.isFinite(inferenceMs) && inferenceMs > 0 ? inferenceMs : 80;
+  return Math.round(Math.max(85, Math.min(165, safeMs * 1.35 + 35)));
+}
+
+/**
  * Exact TypeScript mirror of `SCREEN_FRAG`'s Layer-1 stretched rubber-wall rejection
  * alpha. Returns `1.0` on smooth faces/surfaces so curved 3D volume stays 100% solid,
  * and drops smoothly to `0.0` on triangles stretching across steep foreground-to-background
@@ -396,6 +439,13 @@ void main() {
   }
 
   float bgDepth = g.b;
+  // Determine which horizontal side has closer genuine background so left/right stereo
+  // disocclusion strips inherit coherent background color from their own side instead of
+  // blending opposite sides of a thin subject into a muddy halo.
+  float dLeft = texture(uGuidedDepthTex, clamp(uv - vec2(uTexel.x * 4.0, 0.0), 0.0, 1.0)).r;
+  float dRight = texture(uGuidedDepthTex, clamp(uv + vec2(uTexel.x * 4.0, 0.0), 0.0, 1.0)).r;
+  float sideBias = clamp((dRight - dLeft) * 8.0, -1.0, 1.0);
+
   // Pass 0 searches near genuine background (3.5 & 8.0 texels); Pass 1 propagates clean
   // filled background deeper behind wider overhangs (7.5 & 17.0 texels -> ~26 texel total reach,
   // covering >5% horizontal screen width for bold +1.0m pop-out + 6DoF head parallax).
@@ -410,11 +460,28 @@ void main() {
     vec2(0.0, -1.0), vec2(0.0, 1.0)
   );
 
+  // Pick a zero-register-array coherent background anchor on the nearer background side
+  // before the 20-tap gather so contrasting left/right backgrounds never blend into grey.
+  float prefDir = (sideBias < 0.0) ? -1.0 : 1.0;
+  vec2 uvAnchor1 = clamp(uv + vec2(prefDir * rA * uTexel.x, 0.0), 0.0, 1.0);
+  vec2 uvAnchor2 = clamp(uv + vec2(prefDir * rB * uTexel.x, 0.0), 0.0, 1.0);
+  vec4 gA1 = texture(uGuidedDepthTex, uvAnchor1);
+  vec4 gA2 = texture(uGuidedDepthTex, uvAnchor2);
+  vec4 sA1 = sampleSrc(uvAnchor1);
+  vec4 sA2 = sampleSrc(uvAnchor2);
+  float scoreA1 = exp(-max(0.0, gA1.r - bgDepth) * 32.0) * mix(1.0 - gA1.a * 0.85, max(0.05, sA1.a), uPassIndex);
+  float scoreA2 = exp(-max(0.0, gA2.r - bgDepth) * 32.0) * mix(1.0 - gA2.a * 0.85, max(0.05, sA2.a), uPassIndex);
+  bool hasAnchor = max(scoreA1, scoreA2) > 0.05;
+  vec3 anchorRgb = (scoreA1 >= scoreA2) ? sA1.rgb : sA2.rgb;
+
   vec3 colSum = vec3(0.0);
   float wSum = 0.0;
 
   for (int i = 0; i < 10; i++) {
     vec2 dir = dirs[i];
+    // Favor the side where background is closer (sideBias < 0 prefers left, > 0 prefers right).
+    float dirSign = (dir.x < -0.01) ? -1.0 : ((dir.x > 0.01) ? 1.0 : 0.0);
+    float wSide = mix(0.45, 1.0, 0.5 + 0.5 * (dirSign * sideBias));
     for (int ring = 0; ring < 2; ring++) {
       float rad = (ring == 0) ? rA : rB;
       vec2 nuv = clamp(uv + dir * rad * uTexel, 0.0, 1.0);
@@ -425,7 +492,9 @@ void main() {
       float wDepth = exp(-depthExcess * 32.0);
       float wConf = mix(1.0 - gn.a * 0.85, max(0.05, sn.a), uPassIndex);
       float wDist = 1.0 / (0.6 + rad * 0.22);
-      float w = wDepth * wConf * wDist;
+      vec3 dc = sn.rgb - anchorRgb;
+      float wCohere = hasAnchor ? exp(-dot(dc, dc) * 16.0) : 1.0;
+      float w = wDepth * wConf * wDist * wSide * wCohere;
       colSum += sn.rgb * w;
       wSum += w;
     }
@@ -1556,10 +1625,14 @@ export class SpatialRenderer {
   private colorTexH = 0;
   private depthTexW = 0;
   private depthTexH = 0;
+  private depthTexIs16Bit = false;
   private prevDepthTexW = 0;
   private prevDepthTexH = 0;
+  private prevDepthTexIs16Bit = false;
   private prevDepthBytes: Uint8Array | null = null;
   private lastDepthBytes: Uint8Array | null = null;
+  private depthFloatScratch: Float32Array | null = null;
+  private prevDepthFloatScratch: Float32Array | null = null;
   private lastDepthW = 0;
   private lastDepthH = 0;
   private depthTransitionStartMs = 0;
@@ -2252,26 +2325,72 @@ export class SpatialRenderer {
     }
   }
 
-  public updateDepthMap(depth: Uint8Array, width: number, height: number, transitionMs = 0): void {
+  public updateDepthMap(
+    depth: Uint8Array,
+    width: number,
+    height: number,
+    transitionMs = 0,
+    options?: { sceneCut?: boolean },
+  ): void {
     if (this.disposed || width <= 0 || height <= 0) {
       return;
     }
     const depthSpan = traceStart('AS:gl.updateDepthMap', 'AutoSpatializer: Renderer');
     const gl = this.gl;
+    const pixelCount = width * height;
+    const is16Bit = depth.length === pixelCount * 2 && typeof gl.R16F === 'number';
+    const uploadDepthTex = (
+      unit: number,
+      tex: WebGLTexture,
+      bytes: Uint8Array,
+      existingW: number,
+      existingH: number,
+      existing16Bit: boolean,
+      scratch: Float32Array | null,
+    ): { subImage: boolean; nextScratch: Float32Array | null } => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      const canSub = existingW === width && existingH === height && existing16Bit === is16Bit;
+      if (is16Bit) {
+        const f32 =
+          scratch && scratch.length >= pixelCount
+            ? scratch.subarray(0, pixelCount)
+            : new Float32Array(pixelCount);
+        unpackDepth16ToFloat32(bytes, f32);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        if (canSub) {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.FLOAT, f32);
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, width, height, 0, gl.RED, gl.FLOAT, f32);
+        }
+        return {
+          subImage: canSub,
+          nextScratch: scratch && scratch.length >= pixelCount ? scratch : f32,
+        };
+      }
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      if (canSub) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, bytes);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, bytes);
+      }
+      return { subImage: canSub, nextScratch: scratch };
+    };
 
     let useTransition = false;
     if (
+      !options?.sceneCut &&
       transitionMs > 0 &&
       this.lastDepthBytes &&
       this.lastDepthW === width &&
       this.lastDepthH === height &&
       this.lastDepthBytes.length === depth.length
     ) {
-      const len = depth.length;
-      const stride = Math.max(1, (len / 256) | 0);
+      const byteStep = is16Bit ? 2 : 1;
+      const stride = Math.max(1, (pixelCount / 256) | 0) * byteStep;
       let diffSum = 0;
       let diffN = 0;
-      for (let i = 0; i < len; i += stride) {
+      for (let i = 0; i < depth.length; i += stride) {
         diffSum += Math.abs(depth[i] - this.lastDepthBytes[i]);
         diffN++;
       }
@@ -2289,42 +2408,32 @@ export class SpatialRenderer {
         const inv = 1 - t;
         activeLerp = 1 - inv * inv * inv;
       }
-      this.prevDepthBytes = computeContinuousTransitionStart(
+      this.prevDepthBytes = is16Bit
+        ? computeContinuousTransitionStart16(
+            this.prevDepthBytes,
+            this.lastDepthBytes,
+            activeLerp,
+            this.prevDepthBytes ?? undefined,
+          )
+        : computeContinuousTransitionStart(
+            this.prevDepthBytes,
+            this.lastDepthBytes,
+            activeLerp,
+            this.prevDepthBytes ?? undefined,
+          );
+      const prevUp = uploadDepthTex(
+        3,
+        this.prevDepthTex,
         this.prevDepthBytes,
-        this.lastDepthBytes,
-        activeLerp,
-        this.prevDepthBytes ?? undefined,
+        this.prevDepthTexW,
+        this.prevDepthTexH,
+        this.prevDepthTexIs16Bit,
+        this.prevDepthFloatScratch,
       );
-      gl.activeTexture(gl.TEXTURE0 + 3);
-      gl.bindTexture(gl.TEXTURE_2D, this.prevDepthTex);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      if (this.prevDepthTexW === width && this.prevDepthTexH === height) {
-        gl.texSubImage2D(
-          gl.TEXTURE_2D,
-          0,
-          0,
-          0,
-          width,
-          height,
-          gl.RED,
-          gl.UNSIGNED_BYTE,
-          this.prevDepthBytes,
-        );
-      } else {
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          gl.R8,
-          width,
-          height,
-          0,
-          gl.RED,
-          gl.UNSIGNED_BYTE,
-          this.prevDepthBytes,
-        );
-        this.prevDepthTexW = width;
-        this.prevDepthTexH = height;
-      }
+      this.prevDepthFloatScratch = prevUp.nextScratch;
+      this.prevDepthTexW = width;
+      this.prevDepthTexH = height;
+      this.prevDepthTexIs16Bit = is16Bit;
       this.depthTransitionStartMs = performance.now();
       this.depthTransitionDurationMs = transitionMs;
     } else {
@@ -2336,17 +2445,21 @@ export class SpatialRenderer {
       }
     }
 
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    const subImage = this.depthTexW === width && this.depthTexH === height;
-    if (subImage) {
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, depth);
-    } else {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, depth);
-      this.depthTexW = width;
-      this.depthTexH = height;
-    }
+    const curUp = uploadDepthTex(
+      1,
+      this.depthTex,
+      depth,
+      this.depthTexW,
+      this.depthTexH,
+      this.depthTexIs16Bit,
+      this.depthFloatScratch,
+    );
+    this.depthFloatScratch = curUp.nextScratch;
+    this.depthTexW = width;
+    this.depthTexH = height;
+    this.depthTexIs16Bit = is16Bit;
+    const subImage = curUp.subImage;
+
     if (!this.lastDepthBytes || this.lastDepthBytes.length !== depth.length) {
       this.lastDepthBytes = new Uint8Array(depth);
     } else {
@@ -2365,6 +2478,7 @@ export class SpatialRenderer {
         ['width', width],
         ['height', height],
         ['subImage', subImage],
+        ['is16Bit', is16Bit],
       ]);
     }
   }

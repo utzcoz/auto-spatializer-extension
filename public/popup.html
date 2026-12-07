@@ -156,8 +156,12 @@
         <label for="comfort"><strong>VR Comfort Mode</strong></label>
         <input type="checkbox" id="comfort" />
       </div>
+      <div class="row">
+        <label for="temporal-multi-frame"><strong>V3 Multi-Frame Temporal (WebGPU)</strong></label>
+        <input type="checkbox" id="temporal-multi-frame" checked />
+      </div>
       <div class="hint">
-        Keeps screen eye-level &amp; curved behind the stereo window with soft portal edges and smoothed video depth.
+        Uses native Depth Anything V3 2-frame attention on fast WebGPU GPUs with RGB-guided temporal stabilization.
       </div>
     </div>
 
@@ -173,6 +177,8 @@
         <label for="depth-model">Spatializer Model</label>
         <select id="depth-model">
           <option value="v3-small" selected>V3 Small FP32 (~101 MB · Best Live VR)</option>
+          <option value="v3-small-fp16">V3 Small FP16 (~51 MB · Fast WebGPU)</option>
+          <option value="v3-small-q8">V3 Small INT8 (~28 MB · Fast CPU/WASM)</option>
           <option value="v3-base">V3 Base FP32 (~394 MB · Ultra 3D)</option>
           <option value="v2-base-fp16">V2 Base FP16 (~187 MB · High VR)</option>
           <option value="v2-large-q4f16">V2 Large Q4F16 (~231 MB · Max 335M)</option>

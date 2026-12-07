@@ -1,8 +1,11 @@
 import * as ort from 'onnxruntime-web';
 import {
   base64ToUint8,
+  computeLumaSceneDiff,
   computeModelDimensions,
   convertLinearDepthToDisparity,
+  extractLumaU8,
+  type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
   rgbaToNchwFloat32,
@@ -65,6 +68,8 @@ let decodeCtx: OffscreenCanvasRenderingContext2D | null = null;
 let srOutCanvas: OffscreenCanvas | null = null;
 let srOutCtx: OffscreenCanvasRenderingContext2D | null = null;
 let reusableInputBuf: Float32Array | null = null;
+let reusableMultiFrameBuf: Float32Array | null = null;
+let reusableLumaBuf: Uint8Array | null = null;
 let reusableSrInputBuf: Float32Array | null = null;
 
 let loadedDepthKey: string | null = null;
@@ -73,6 +78,7 @@ let sessionPromise: Promise<{
   backend: 'webgpu' | 'wasm';
 }> | null = null;
 const webgpuFailedModels = new Set<string>();
+const multiFrameUnsupportedModels = new Set<string>();
 let modelStatus: ModelStatus = { state: 'idle' };
 
 let loadedSrKey: string | null = null;
@@ -83,10 +89,23 @@ let srSessionPromise: Promise<{
 }> | null = null;
 let srModelStatus: ModelStatus = { state: 'idle' };
 
+interface MultiFrameVideoState {
+  width: number;
+  height: number;
+  nchw: Float32Array;
+  fastSingleCount: number;
+  multiFrameMsWindow: number[];
+  disabledForSession: boolean;
+}
+
 const temporalStates = new Map<string, TemporalDepthState>();
+const multiFrameStates = new Map<string, MultiFrameVideoState>();
 const inFlightSessions = new Set<string>();
 const MAX_STATIC_DEPTH_CACHE_ENTRIES = 32;
-const staticDepthCache = new Map<string, { width: number; height: number; depthBase64: string }>();
+const staticDepthCache = new Map<
+  string,
+  { width: number; height: number; depthBase64: string; depth16Base64: string }
+>();
 const MAX_STATIC_SR_CACHE_ENTRIES = 8;
 const staticSrCache = new Map<string, { width: number; height: number; dataUrl: string }>();
 let inferQueue: Promise<void> = Promise.resolve();
@@ -147,6 +166,7 @@ async function getSession(
   loadedDepthKey = sessionKey;
   staticDepthCache.clear();
   temporalStates.clear();
+  multiFrameStates.clear();
   modelStatus = {
     state: 'downloading',
     downloadPercent: 0,
@@ -175,7 +195,9 @@ async function getSession(
     modelStatus = { state: 'loading', cached: true };
 
     const baseOptions: ort.InferenceSession.SessionOptions = {
-      externalData: [{ path: externalDataName, data: externalDataBytes }],
+      ...(externalDataName && externalDataBytes.byteLength > 0
+        ? { externalData: [{ path: externalDataName, data: externalDataBytes }] }
+        : {}),
       graphOptimizationLevel: 'all',
     };
 
@@ -327,6 +349,7 @@ async function runDepthInference(
             width: hit.width,
             height: hit.height,
             depthBase64: hit.depthBase64,
+            depth16Base64: hit.depth16Base64,
             inferenceMs: 0,
             backend,
           };
@@ -338,9 +361,17 @@ async function runDepthInference(
       // Fast edge-clamped pre-sharpen restores compressed video edges before ViT depth
       // inference ("SR-sharpen before depth") for steadier, crisper 3D silhouettes.
       preSharpenRgbaInPlace(rgba, width, height, 0.28);
+      const pixelCount = width * height;
+      let curLuma: Uint8Array | undefined;
+      if (isVideo) {
+        if (!reusableLumaBuf || reusableLumaBuf.length !== pixelCount) {
+          reusableLumaBuf = new Uint8Array(pixelCount);
+        }
+        curLuma = extractLumaU8(rgba, width, height, reusableLumaBuf);
+      }
       traceEnd(decodeSpan);
 
-      const needed = 3 * width * height;
+      const needed = 3 * pixelCount;
       if (!reusableInputBuf || reusableInputBuf.length < needed) {
         reusableInputBuf = new Float32Array(needed);
       }
@@ -349,8 +380,48 @@ async function runDepthInference(
       traceEnd(nchwSpan);
 
       const spec = getDepthModelSpec(modelId);
-      const inputDims = spec.inputRank === 5 ? [1, 1, 3, height, width] : [1, 3, height, width];
-      const inputTensor = new ort.Tensor('float32', inputData, inputDims);
+      const prevState = isVideo ? temporalStates.get(sessionId) : null;
+      const rgbPreDiff =
+        isVideo && curLuma && prevState?.luma && prevState.luma.length === pixelCount
+          ? computeLumaSceneDiff(curLuma, prevState.luma)
+          : 0;
+      const hardRgbCut = rgbPreDiff > 0.19;
+
+      // Batch 3: Native Depth Anything V3 S=2 cross-frame temporal attention ([1, 2, 3, H, W])
+      // on fast WebGPU adapters when consecutive video frames share a scene (no hard cut).
+      const prevMf = isVideo ? multiFrameStates.get(sessionId) : undefined;
+      const canTryMultiFrame = Boolean(
+        isVideo &&
+          activeBackend === 'webgpu' &&
+          spec.inputRank === 5 &&
+          payload.temporalMultiFrame !== false &&
+          !multiFrameUnsupportedModels.has(spec.id) &&
+          !hardRgbCut &&
+          rgbPreDiff < 0.16 &&
+          prevMf &&
+          !prevMf.disabledForSession &&
+          prevMf.fastSingleCount >= 1 &&
+          prevMf.width === width &&
+          prevMf.height === height &&
+          prevMf.nchw.length === needed,
+      );
+
+      let usedMultiFrame = false;
+      let inputTensor: ort.Tensor;
+      if (canTryMultiFrame && prevMf) {
+        const mfNeeded = needed * 2;
+        if (!reusableMultiFrameBuf || reusableMultiFrameBuf.length < mfNeeded) {
+          reusableMultiFrameBuf = new Float32Array(mfNeeded);
+        }
+        const mfView = reusableMultiFrameBuf.subarray(0, mfNeeded);
+        mfView.set(prevMf.nchw, 0);
+        mfView.set(inputData, needed);
+        inputTensor = new ort.Tensor('float32', mfView, [1, 2, 3, height, width]);
+        usedMultiFrame = true;
+      } else {
+        const inputDims = spec.inputRank === 5 ? [1, 1, 3, height, width] : [1, 3, height, width];
+        inputTensor = new ort.Tensor('float32', inputData, inputDims);
+      }
       const inputName = session.inputNames[0] ?? 'pixel_values';
       const outputName = session.outputNames.includes('predicted_depth')
         ? 'predicted_depth'
@@ -359,13 +430,24 @@ async function runDepthInference(
       let outputs: Record<string, ort.Tensor>;
       let outTensor: ort.Tensor | undefined;
       let depthU8: Uint8Array;
+      let depth16: Uint8Array;
+      let sceneCut = false;
+      let runElapsedMs = 0;
       try {
         const runSpan = traceStart('AS:ort.sessionRun', 'AutoSpatializer: Inference');
+        const runT0 = performance.now();
         try {
           try {
             outputs = await session.run({ [inputName]: inputTensor }, [outputName]);
           } catch (err) {
-            if (backend === 'webgpu' && !webgpuFailedModels.has(spec.id)) {
+            if (usedMultiFrame) {
+              // Some community V3 exports fix num_images=1; fall back transparently to S=1.
+              multiFrameUnsupportedModels.add(spec.id);
+              usedMultiFrame = false;
+              (inputTensor as { dispose?: () => void }).dispose?.();
+              inputTensor = new ort.Tensor('float32', inputData, [1, 1, 3, height, width]);
+              outputs = await session.run({ [inputName]: inputTensor }, [outputName]);
+            } else if (backend === 'webgpu' && !webgpuFailedModels.has(spec.id)) {
               console.warn(
                 `[AutoSpatializer] WebGPU inference failed for ${spec.id}; retrying on WASM:`,
                 err,
@@ -385,11 +467,13 @@ async function runDepthInference(
             }
           }
         } finally {
+          runElapsedMs = performance.now() - runT0;
           if (runSpan) {
             traceEnd(runSpan, [
               ['backend', activeBackend],
               ['width', width],
               ['height', height],
+              ['multiFrame', usedMultiFrame],
             ]);
           }
         }
@@ -407,25 +491,70 @@ async function runDepthInference(
           throw new Error(`Missing output tensor "${outName}"`);
         }
 
-        const rawModelOutput = outTensor.data as Float32Array;
+        const fullOutput = outTensor.data as Float32Array;
+        const rawModelOutput =
+          usedMultiFrame && fullOutput.length >= pixelCount * 2
+            ? fullOutput.subarray(pixelCount, pixelCount * 2)
+            : fullOutput;
         // Depth Anything V3 predicts positive ray depth z (smaller = closer); convert to
-        // physically proportional optical disparity (1/z) so closer subjects have higher values.
+        // physically proportional optical disparity (1/z) with asymmetric floorZ damping so
+        // brief near-corner intrusions cannot make the room breathe.
+        const floorState: LinearDepthFloorState = {
+          prevFloorZ: isVideo ? prevState?.floorZ : undefined,
+          skipDamping: !isVideo || hardRgbCut,
+        };
         const rawDisparity =
           spec.outputKind === 'depth'
-            ? convertLinearDepthToDisparity(rawModelOutput, width * height)
+            ? convertLinearDepthToDisparity(rawModelOutput, pixelCount, undefined, floorState)
             : rawModelOutput;
-        const prevState = isVideo ? temporalStates.get(sessionId) : null;
         const emaAlpha = isVideo ? (payload.comfortMode === false ? 0.24 : 0.18) : 0;
         const normSpan = traceStart('AS:ort.normalizeDepth', 'AutoSpatializer: Inference');
         const norm = normalizeDepthMap(rawDisparity, width, height, prevState, emaAlpha, {
           enhanceSubjects: true,
           motionAdaptive: isVideo,
           spatialSmooth: isVideo,
+          luma: curLuma,
+          floorZ: floorState.outFloorZ,
         });
         traceEnd(normSpan);
         depthU8 = norm.depthU8;
+        depth16 = norm.depth16;
+        sceneCut = norm.sceneCut;
         if (isVideo) {
           temporalStates.set(sessionId, norm.nextState);
+          if (spec.inputRank === 5 && activeBackend === 'webgpu') {
+            let mf = multiFrameStates.get(sessionId);
+            if (!mf || mf.width !== width || mf.height !== height || mf.nchw.length !== needed) {
+              mf = {
+                width,
+                height,
+                nchw: new Float32Array(needed),
+                fastSingleCount: 0,
+                multiFrameMsWindow: [],
+                disabledForSession: false,
+              };
+              multiFrameStates.set(sessionId, mf);
+            }
+            mf.nchw.set(inputData);
+            if (usedMultiFrame) {
+              mf.multiFrameMsWindow.push(runElapsedMs);
+              if (mf.multiFrameMsWindow.length > 4) {
+                mf.multiFrameMsWindow.shift();
+              }
+              if (mf.multiFrameMsWindow.length >= 4) {
+                const avgMfMs =
+                  mf.multiFrameMsWindow.reduce((sum, v) => sum + v, 0) /
+                  mf.multiFrameMsWindow.length;
+                if (avgMfMs > 78) {
+                  mf.disabledForSession = true;
+                }
+              }
+            } else if (runElapsedMs < 42) {
+              mf.fastSingleCount = Math.min(4, mf.fastSingleCount + 1);
+            } else {
+              mf.fastSingleCount = 0;
+            }
+          }
         }
       } finally {
         (inputTensor as { dispose?: () => void }).dispose?.();
@@ -434,12 +563,13 @@ async function runDepthInference(
 
       const encSpan = traceStart('AS:ort.encodeDepthBase64', 'AutoSpatializer: Inference');
       const depthBase64 = uint8ToBase64(depthU8);
+      const depth16Base64 = uint8ToBase64(depth16);
       traceEnd(encSpan);
 
       if (!isVideo) {
         const activeKey = `${modelId}:${activeBackend}:${effectiveMaxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
         staticDepthCache.delete(activeKey);
-        staticDepthCache.set(activeKey, { width, height, depthBase64 });
+        staticDepthCache.set(activeKey, { width, height, depthBase64, depth16Base64 });
         if (staticDepthCache.size > MAX_STATIC_DEPTH_CACHE_ENTRIES) {
           const oldestKey = staticDepthCache.keys().next().value;
           if (oldestKey !== undefined) {
@@ -503,6 +633,9 @@ async function runDepthInference(
         width,
         height,
         depthBase64,
+        depth16Base64,
+        sceneCut,
+        multiFrame: usedMultiFrame,
         inferenceMs,
         backend: activeBackend,
       };
@@ -983,6 +1116,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     srSessionPromise = null;
     loadedSrKey = null;
     temporalStates.clear();
+    multiFrameStates.clear();
     staticDepthCache.clear();
     staticSrCache.clear();
     void clearModelCache().then(() => {
@@ -994,7 +1128,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === 'RELEASE_SESSION') {
-    temporalStates.delete(String(message.sessionId ?? ''));
+    const sid = String(message.sessionId ?? '');
+    temporalStates.delete(sid);
+    multiFrameStates.delete(sid);
     sendResponse({ ok: true });
     return false;
   }

@@ -36,6 +36,9 @@ const curveEl = document.getElementById('curve') as HTMLInputElement;
 const convEl = document.getElementById('conv') as HTMLInputElement;
 const distanceEl = document.getElementById('distance') as HTMLInputElement;
 const comfortEl = document.getElementById('comfort') as HTMLInputElement;
+const temporalMultiFrameEl = document.getElementById(
+  'temporal-multi-frame',
+) as HTMLInputElement | null;
 const gemmaEl = document.getElementById('gemma-tune') as HTMLInputElement;
 const ollamaUrlEl = document.getElementById('ollama-endpoint') as HTMLInputElement;
 const ollamaModelEl = document.getElementById('ollama-model') as HTMLInputElement;
@@ -114,6 +117,9 @@ async function init(): Promise<void> {
   convEl.value = String(settings.convergence);
   distanceEl.value = String(settings.screenDistance);
   comfortEl.checked = settings.comfortMode;
+  if (temporalMultiFrameEl) {
+    temporalMultiFrameEl.checked = settings.temporalMultiFrame;
+  }
   gemmaEl.checked = settings.gemmaAutoTune;
   ollamaUrlEl.value = settings.ollamaEndpoint;
   ollamaModelEl.value = settings.ollamaModel;
@@ -141,6 +147,7 @@ async function init(): Promise<void> {
       convergence: Number(convEl.value),
       screenDistance: Number(distanceEl.value),
       comfortMode: comfortEl.checked,
+      temporalMultiFrame: temporalMultiFrameEl?.checked ?? true,
       gemmaAutoTune: gemmaEl.checked,
       ollamaEndpoint: ollamaUrlEl.value.trim(),
       ollamaModel: ollamaModelEl.value.trim() || 'gemma3:4b',
@@ -171,6 +178,7 @@ async function init(): Promise<void> {
     convEl,
     distanceEl,
     comfortEl,
+    temporalMultiFrameEl,
     gemmaEl,
     ollamaUrlEl,
     ollamaModelEl,

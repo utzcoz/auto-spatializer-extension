@@ -45,6 +45,31 @@ export const DEPTH_MODEL_CATALOG: Record<DepthModelId, DepthModelSpec> = {
     inputRank: 5,
     outputKind: 'depth',
   },
+  'v3-small-fp16': {
+    id: 'v3-small-fp16',
+    label: 'Depth Anything V3 Small (FP16 · Fast WebGPU · ~51 MB)',
+    shortLabel: 'V3-Small FP16',
+    familyLabel: 'Depth Anything V3',
+    baseUrl: 'https://huggingface.co/en970/depth-anything-v3-small-onnx/resolve/main/onnx',
+    graphFile: 'model_fp16.onnx',
+    dataFile: '',
+    approxMB: 50.5,
+    inputRank: 5,
+    outputKind: 'depth',
+    requiresWebGpuF16: true,
+  },
+  'v3-small-q8': {
+    id: 'v3-small-q8',
+    label: 'Depth Anything V3 Small (INT8 · Fast CPU/WASM · ~28 MB)',
+    shortLabel: 'V3-Small Q8',
+    familyLabel: 'Depth Anything V3',
+    baseUrl: 'https://huggingface.co/en970/depth-anything-v3-small-onnx/resolve/main/onnx',
+    graphFile: 'model_quantized.onnx',
+    dataFile: '',
+    approxMB: 27.6,
+    inputRank: 5,
+    outputKind: 'depth',
+  },
   'v3-base': {
     id: 'v3-base',
     label: 'Depth Anything V3 Base (FP32 · Ultra 3D · ~394 MB)',
@@ -259,7 +284,7 @@ export function getModelUrls(
   const { root, isCustomMirror } = resolveDepthRootUrl(baseUrl, spec);
   return {
     graphUrl: `${root}/${spec.graphFile}`,
-    dataUrl: `${root}/${spec.dataFile}`,
+    dataUrl: spec.dataFile ? `${root}/${spec.dataFile}` : '',
     graphFile: spec.graphFile,
     dataFile: spec.dataFile,
     isCustomMirror,
@@ -321,7 +346,7 @@ async function tryOpenCache(): Promise<Cache | null> {
 
 export async function isModelCached(baseUrl?: string, modelId?: DepthModelId): Promise<boolean> {
   const { graphUrl, dataUrl } = getModelUrls(baseUrl, modelId);
-  if (memoryModelCache.has(graphUrl) && memoryModelCache.has(dataUrl)) {
+  if (memoryModelCache.has(graphUrl) && (!dataUrl || memoryModelCache.has(dataUrl))) {
     return true;
   }
   const cache = await tryOpenCache();
@@ -329,6 +354,9 @@ export async function isModelCached(baseUrl?: string, modelId?: DepthModelId): P
     return false;
   }
   try {
+    if (!dataUrl) {
+      return Boolean(await cache.match(graphUrl));
+    }
     const [graphMatch, dataMatch] = await Promise.all([
       cache.match(graphUrl),
       cache.match(dataUrl),
@@ -457,6 +485,21 @@ async function fetchDepthPair(
   estDataBytes: number,
   onProgress?: (progress: ModelDownloadProgress) => void,
 ): Promise<{ modelBytes: Uint8Array; externalDataBytes: Uint8Array }> {
+  if (!dataUrl) {
+    const modelBytes = await fetchWithCache(graphUrl, (loaded, total) => {
+      if (!onProgress) {
+        return;
+      }
+      const safeTotal = Math.max(1, total, loaded, estDataBytes);
+      onProgress({
+        downloadedBytes: loaded,
+        totalBytes: safeTotal,
+        percent: Math.min(100, Math.round((loaded / safeTotal) * 100)),
+      });
+    });
+    return { modelBytes, externalDataBytes: new Uint8Array(0) };
+  }
+
   let graphLoaded = 0;
   let graphTotal = 160 * 1024;
   let dataLoaded = 0;
