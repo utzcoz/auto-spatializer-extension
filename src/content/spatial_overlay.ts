@@ -307,7 +307,10 @@ export class SpatialOverlay {
         @media (max-width: 600px) {
           .as-topbar { padding: max(6px, env(safe-area-inset-top)) 10px 6px; gap: 6px; }
           .as-brand { display: none; }
-          .as-pill { font-size: 11px; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+          .as-pill {
+            font-size: 11px; max-width: 170px; overflow: hidden;
+            text-overflow: ellipsis; white-space: nowrap;
+          }
           .as-btn { padding: 5px 9px; font-size: 11px; }
           .as-btn-exit { padding: 6px 11px; font-size: 11px; }
           .as-video-bar { padding: 5px 10px; gap: 5px; }
@@ -328,7 +331,9 @@ export class SpatialOverlay {
           </div>
           <div class="as-right">
             <button type="button" class="as-btn as-btn-primary" data-role="enter-xr">Enter WebXR</button>
-            <button type="button" class="as-btn" data-role="tab-capture" style="display:none">Open in XR Tab</button>
+            <button
+              type="button" class="as-btn" data-role="tab-capture" style="display:none"
+            >Open in XR Tab</button>
             <button type="button" class="as-btn as-btn-exit" data-role="exit">Exit Spatialize</button>
           </div>
         </div>
@@ -336,13 +341,20 @@ export class SpatialOverlay {
           <canvas data-role="canvas"></canvas>
         </div>
         <div class="as-video-bar" data-role="video-bar" style="display:none">
-          <button type="button" class="as-btn" data-role="video-prev" title="Previous video or restart">|&lt; Prev</button>
+          <button
+            type="button" class="as-btn" data-role="video-prev" title="Previous video or restart"
+          >|&lt; Prev</button>
           <button type="button" class="as-btn" data-role="video-back" title="Back 10 seconds">-10s</button>
           <button type="button" class="as-btn as-btn-primary" data-role="play-pause">Pause</button>
           <button type="button" class="as-btn" data-role="video-fwd" title="Forward 10 seconds">+10s</button>
-          <button type="button" class="as-btn" data-role="video-next" title="Next video or skip ahead">Next &gt;|</button>
+          <button
+            type="button" class="as-btn" data-role="video-next" title="Next video or skip ahead"
+          >Next &gt;|</button>
           <span class="as-time" data-role="video-current">0:00</span>
-          <input type="range" class="as-seek" min="0" max="1000" value="0" data-role="video-seek" aria-label="Seek video" />
+          <input
+            type="range" class="as-seek" min="0" max="1000" value="0"
+            data-role="video-seek" aria-label="Seek video"
+          />
           <span class="as-time" data-role="video-duration">0:00</span>
         </div>
         <div class="as-controls">
@@ -369,9 +381,15 @@ export class SpatialOverlay {
               <option value="ai">AI Neural SR</option>
             </select>
           </label>
-          <label>Depth <input type="range" min="0.05" max="0.55" step="0.01" data-role="depth" /><span class="as-val" data-role="depth-val">0.36</span></label>
+          <label>Depth
+            <input type="range" min="0.05" max="0.55" step="0.01" data-role="depth" />
+            <span class="as-val" data-role="depth-val">0.36</span>
+          </label>
           <label>Curve <input type="range" min="0.00" max="0.45" step="0.01" data-role="curve" /></label>
-          <label>Focus <input type="range" min="0.22" max="0.85" step="0.01" data-role="conv" /><span class="as-val" data-role="conv-val">0.50</span></label>
+          <label>Focus
+            <input type="range" min="0.22" max="0.85" step="0.01" data-role="conv" />
+            <span class="as-val" data-role="conv-val">0.50</span>
+          </label>
           <label>Dist <input type="range" min="1.1" max="4.5" step="0.1" data-role="distance" /></label>
           <label><input type="checkbox" data-role="comfort" /> VR Comfort</label>
         </div>
@@ -465,10 +483,7 @@ export class SpatialOverlay {
                   if (this.disposed) {
                     return;
                   }
-                  console.warn(
-                    '[AutoSpatializer] Cold-start XR auto-retry needed click:',
-                    retryErr,
-                  );
+                  console.warn('[AutoSpatializer] Cold-start XR auto-retry needed click:', retryErr);
                   this.directXrSession = false;
                   this.oneClickResumeXr = true;
                   this.setHostHiddenForDirectXr(false);
@@ -671,10 +686,7 @@ export class SpatialOverlay {
     });
 
     if (options?.autoEnterXr) {
-      void this.tryDirectXrEntry(
-        options.preferredXrMode ?? null,
-        options.preRequestedXrSession ?? null,
-      );
+      void this.tryDirectXrEntry(options.preferredXrMode ?? null, options.preRequestedXrSession ?? null);
       // Safety net in case enterXr takes unusually long: kick off depth after 1.5s anyway.
       this.scheduleDeferredDepthPipeline(1500);
     } else {
@@ -731,8 +743,7 @@ export class SpatialOverlay {
     this.videoPrevBtn.title = state.hasPrevButton ? 'Previous track' : 'Restart or back 15s';
     this.videoNextBtn.title = state.hasNextButton ? 'Next track' : 'Forward 15s';
     this.videoCurrentEl.textContent = formatMediaTime(state.currentTime);
-    this.videoDurationEl.textContent =
-      state.duration > 0 ? formatMediaTime(state.duration) : '--:--';
+    this.videoDurationEl.textContent = state.duration > 0 ? formatMediaTime(state.duration) : '--:--';
     this.videoSeekInput.disabled = !state.canSeek;
     if (!this.isScrubbingSeek) {
       const ratio =
@@ -888,13 +899,7 @@ export class SpatialOverlay {
           maxDim: srCaptureMaxDim,
         },
       })) as SuperResolveResult | undefined;
-      if (
-        !res ||
-        res.error ||
-        !res.dataUrl ||
-        this.disposed ||
-        this.settings.superResolution !== 'ai'
-      ) {
+      if (!res || res.error || !res.dataUrl || this.disposed || this.settings.superResolution !== 'ai') {
         return;
       }
       if (nativeTex && res.width * res.height <= nativeTex.width * nativeTex.height) {
@@ -917,7 +922,8 @@ export class SpatialOverlay {
       this.srColorImage = img;
       const backendLabel = res.backend === 'webgpu' ? 'WebGPU' : 'WASM';
       const label = res.modelLabel ?? `AI ${res.scale ?? 2}x SR`;
-      this.statusPill.textContent = `${label} (${res.width}x${res.height} · ${backendLabel} · ${res.inferenceMs}ms)`;
+      const srMeta = `${res.width}x${res.height} · ${backendLabel} · ${res.inferenceMs}ms`;
+      this.statusPill.textContent = `${label} (${srMeta})`;
     } catch {
       // Keep original resolution texture gracefully if SR model download/run fails.
     } finally {
@@ -1175,9 +1181,7 @@ export class SpatialOverlay {
   private startVideoDepthLoop(video: HTMLVideoElement): void {
     this.cancelVideoFrameLoop();
     const vid = video as HTMLVideoElement & {
-      requestVideoFrameCallback?: (
-        cb: (now: number, meta?: { presentedFrames?: number }) => void,
-      ) => number;
+      requestVideoFrameCallback?: (cb: (now: number, meta?: { presentedFrames?: number }) => void) => number;
     };
     const pump = (_ts?: number, meta?: { presentedFrames?: number }) => {
       if (this.disposed || this.frameSource.element !== video) {
@@ -1252,13 +1256,7 @@ export class SpatialOverlay {
 
   private onWatchedVideoPause = (): void => {
     const video = this.watchedVideoEl;
-    if (
-      !video ||
-      this.disposed ||
-      this.userPausedVideo ||
-      video.ended ||
-      !this.wasVideoPlayingBeforeXr
-    ) {
+    if (!video || this.disposed || this.userPausedVideo || video.ended || !this.wasVideoPlayingBeforeXr) {
       return;
     }
     if (performance.now() <= this.xrAutoResumeGuardUntilMs) {
@@ -1273,9 +1271,7 @@ export class SpatialOverlay {
     this.depthEpoch++;
     this.clearAiSuperResTexture();
     this.renderer.resetDepthState();
-    void chrome.runtime
-      .sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId })
-      .catch(() => {});
+    void chrome.runtime.sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId }).catch(() => {});
     this.lastDepthSentAt = 0;
     this.inFlight = false;
   };
@@ -1314,9 +1310,7 @@ export class SpatialOverlay {
     this.renderer.resetDepthState();
     this.frameSource.rebindVideo(video);
     this.spatialAudio.attach(video);
-    void chrome.runtime
-      .sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId })
-      .catch(() => {});
+    void chrome.runtime.sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId }).catch(() => {});
     this.lastDepthSentAt = 0;
     this.inFlight = false;
     this.hasTuned = false;
@@ -1324,8 +1318,7 @@ export class SpatialOverlay {
   }
 
   private startContinuousVideoWatch(): void {
-    const initial =
-      this.frameSource.element instanceof HTMLVideoElement ? this.frameSource.element : null;
+    const initial = this.frameSource.element instanceof HTMLVideoElement ? this.frameSource.element : null;
     if (initial) {
       this.bindWatchedVideoListeners(initial);
     }
@@ -1337,8 +1330,7 @@ export class SpatialOverlay {
       if (this.disposed || !this.frameSource.isVideo) {
         return;
       }
-      const cur =
-        this.frameSource.element instanceof HTMLVideoElement ? this.frameSource.element : null;
+      const cur = this.frameSource.element instanceof HTMLVideoElement ? this.frameSource.element : null;
       const candidates = findEligiblePageVideos();
       if (cur && !cur.isConnected) {
         const replacement = candidates[0] ?? null;
@@ -1390,9 +1382,7 @@ export class SpatialOverlay {
     this.videoController.setVideo(nextVideo);
     this.audioFocus.acquire(nextVideo);
     this.spatialAudio.attach(nextVideo);
-    void chrome.runtime
-      .sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId })
-      .catch(() => {});
+    void chrome.runtime.sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId }).catch(() => {});
 
     try {
       nextVideo.scrollIntoView({
@@ -1621,10 +1611,7 @@ export class SpatialOverlay {
       const mfTag = result.multiFrame ? ' · 2F' : '';
       const modelFamily = getDepthModelSpec(this.settings.depthModel).familyLabel;
       this.statusPill.textContent = `${modelFamily} (${backendLabel}${mfTag} · ${result.inferenceMs}ms)`;
-      if (
-        this.settings.superResolution === 'ai' &&
-        (!isVideo || this.videoController.getState().paused)
-      ) {
+      if (this.settings.superResolution === 'ai' && (!isVideo || this.videoController.getState().paused)) {
         void this.maybeRunAiSuperResolution();
       }
 
@@ -1695,10 +1682,7 @@ export class SpatialOverlay {
         nextDepthScale = Number(
           Math.max(
             Math.max(0.24, presetCfg.depthScale * 0.85),
-            Math.min(
-              presetCfg.depthScale * 1.08,
-              this.settings.depthScale * 0.75 + tuning.depthScale * 0.25,
-            ),
+            Math.min(presetCfg.depthScale * 1.08, this.settings.depthScale * 0.75 + tuning.depthScale * 0.25),
           ).toFixed(3),
         );
         if (this.settings.convergence <= 0.56) {
@@ -1709,13 +1693,9 @@ export class SpatialOverlay {
             ).toFixed(3),
           );
         } else {
-          nextConvergence = Number(
-            (this.settings.convergence * 0.75 + tuning.convergence * 0.25).toFixed(3),
-          );
+          nextConvergence = Number((this.settings.convergence * 0.75 + tuning.convergence * 0.25).toFixed(3));
         }
-        nextCurvature = Number(
-          (this.settings.curvature * 0.75 + tuning.curvature * 0.25).toFixed(3),
-        );
+        nextCurvature = Number((this.settings.curvature * 0.75 + tuning.curvature * 0.25).toFixed(3));
       }
       this.settings = {
         ...this.settings,
@@ -1730,11 +1710,7 @@ export class SpatialOverlay {
         convergence: nextConvergence,
       });
       const tunerTag =
-        tuning.source === 'ollama-gemma'
-          ? 'Gemma'
-          : tuning.source === 'chrome-ai'
-            ? 'Chrome AI'
-            : 'Auto';
+        tuning.source === 'ollama-gemma' ? 'Gemma' : tuning.source === 'chrome-ai' ? 'Chrome AI' : 'Auto';
       this.statusPill.textContent = `${this.statusPill.textContent} · ${tunerTag}: ${tuning.sceneType}`;
     } catch {
       // Auto-tuning is optional; ignore errors.
@@ -1789,9 +1765,7 @@ export class SpatialOverlay {
         active: false,
       })
       .catch(() => {});
-    void chrome.runtime
-      .sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId })
-      .catch(() => {});
+    void chrome.runtime.sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId }).catch(() => {});
     this.renderer.dispose();
     this.frameSource.dispose();
     if (this.host.hasAttribute('popover')) {

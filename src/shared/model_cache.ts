@@ -12,7 +12,10 @@ export interface DepthModelSpec {
   approxMB: number;
   /** Tensor rank expected by the ONNX model: 4 = [1,3,H,W] (V2), 5 = [1,1,3,H,W] (V3). */
   inputRank: 4 | 5;
-  /** Output polarity: 'disparity' = larger is closer (V2); 'depth' = positive ray depth z where smaller is closer (V3 -> 1/z). */
+  /**
+   * Output polarity: 'disparity' = larger is closer (V2);
+   * 'depth' = positive ray depth z where smaller is closer (V3 -> 1/z).
+   */
   outputKind: 'disparity' | 'depth';
   /** Whether the ONNX graph contains FP16 WebGPU ops requiring adapter `shader-f16`. */
   requiresWebGpuF16?: boolean;
@@ -386,10 +389,7 @@ export async function isModelCached(baseUrl?: string, modelId?: DepthModelId): P
     if (!dataUrl) {
       return Boolean(await cache.match(graphUrl));
     }
-    const [graphMatch, dataMatch] = await Promise.all([
-      cache.match(graphUrl),
-      cache.match(dataUrl),
-    ]);
+    const [graphMatch, dataMatch] = await Promise.all([cache.match(graphUrl), cache.match(dataUrl)]);
     return Boolean(graphMatch && dataMatch);
   } catch {
     return false;
@@ -594,11 +594,7 @@ export async function loadDepthModelFiles(
     // Custom local mirrors (such as offline E2E servers) may only host `model_q4.onnx`.
     // Gracefully fall back to `model_q4` on HTTP 404 for custom mirrors.
     const msg = err instanceof Error ? err.message : String(err);
-    if (
-      resolved.isCustomMirror &&
-      resolved.graphFile !== MODEL_FILES.graph &&
-      msg.includes('HTTP 404')
-    ) {
+    if (resolved.isCustomMirror && resolved.graphFile !== MODEL_FILES.graph && msg.includes('HTTP 404')) {
       const q4Resolved = getModelUrls(baseUrl, 'v2-small-q4');
       const q4Cached = await isModelCached(baseUrl, 'v2-small-q4');
       const { modelBytes, externalDataBytes } = await fetchDepthPair(

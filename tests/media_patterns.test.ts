@@ -16,9 +16,7 @@ describe('isPlaceholderImageUrl', () => {
     expect(isPlaceholderImageUrl('about:blank')).toBe(true);
     expect(isPlaceholderImageUrl('javascript:void(0)')).toBe(true);
     expect(
-      isPlaceholderImageUrl(
-        'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
-      ),
+      isPlaceholderImageUrl('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'),
     ).toBe(true);
     expect(
       isPlaceholderImageUrl(
@@ -57,7 +55,8 @@ describe('extractCssBackgroundImageUrl', () => {
 describe('parseSrcsetHighestUrl & resolveBestImageUrl', () => {
   it('picks the highest-resolution candidate even when CDN URLs contain commas', () => {
     const srcset =
-      'https://cdn.example.com/img/w_400,f_auto/pic.jpg 400w, https://cdn.example.com/img/w_1600,f_auto/pic.jpg 1600w';
+      'https://cdn.example.com/img/w_400,f_auto/pic.jpg 400w, ' +
+      'https://cdn.example.com/img/w_1600,f_auto/pic.jpg 1600w';
     expect(parseSrcsetHighestUrl(srcset)).toBe('https://cdn.example.com/img/w_1600,f_auto/pic.jpg');
   });
 
@@ -135,14 +134,8 @@ describe('isFrameVisuallyBlank & computeQuickFrameSignature', () => {
 describe('isDecorativeStripBanner', () => {
   it('flags wide low-height header strips while keeping carousels, cards, and hero media', () => {
     expect(isDecorativeStripBanner({ left: 0, top: 0, width: 1425, height: 155 }, 1440)).toBe(true);
-    expect(isDecorativeStripBanner({ left: 60, top: 265, width: 510, height: 287 }, 1440)).toBe(
-      false,
-    );
-    expect(isDecorativeStripBanner({ left: 590, top: 265, width: 245, height: 138 }, 1440)).toBe(
-      false,
-    );
-    expect(isDecorativeStripBanner({ left: 0, top: 0, width: 1440, height: 600 }, 1440)).toBe(
-      false,
-    );
+    expect(isDecorativeStripBanner({ left: 60, top: 265, width: 510, height: 287 }, 1440)).toBe(false);
+    expect(isDecorativeStripBanner({ left: 590, top: 265, width: 245, height: 138 }, 1440)).toBe(false);
+    expect(isDecorativeStripBanner({ left: 0, top: 0, width: 1440, height: 600 }, 1440)).toBe(false);
   });
 });

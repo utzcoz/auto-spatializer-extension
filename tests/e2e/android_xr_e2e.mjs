@@ -14,8 +14,7 @@ const MODELS_DIR = path.join(ROOT_DIR, 'models');
 const XR_AVD_NAME = 'AutoSpatializer_XR_Headset';
 const KEEP_EMULATOR = process.env.KEEP_EMULATOR === '1' || process.argv.includes('--keep-emulator');
 const BROWSER_PKG = process.env.ANDROID_XR_BROWSER_PKG || 'com.android.chrome';
-const BROWSER_ACTIVITY =
-  process.env.ANDROID_XR_BROWSER_ACTIVITY || 'com.google.android.apps.chrome.Main';
+const BROWSER_ACTIVITY = process.env.ANDROID_XR_BROWSER_ACTIVITY || 'com.google.android.apps.chrome.Main';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -55,7 +54,8 @@ function resolveSdkEnvironment() {
   ]) {
     if (!p || !fs.existsSync(p)) {
       throw new Error(
-        `Android SDK tool "${name}" missing under ${sdkRoot}. Install Android SDK Command-line Tools, Platform-Tools, and Emulator.`,
+        `Android SDK tool "${name}" missing under ${sdkRoot}. ` +
+          'Install Android SDK Command-line Tools, Platform-Tools, and Emulator.',
       );
     }
   }
@@ -100,7 +100,8 @@ function ensureXrAvd(sdk) {
 
     if (!preferred) {
       throw new Error(
-        `No Android XR system image found in sdkmanager --list for ${abi}. Ensure Google XR repository packages are enabled.`,
+        `No Android XR system image found in sdkmanager --list for ${abi}. ` +
+          'Ensure Google XR repository packages are enabled.',
       );
     }
     console.log(`[XR-E2E] Installing Android XR system image: ${preferred}`);
@@ -118,17 +119,7 @@ function ensureXrAvd(sdk) {
     console.log(`[XR-E2E] Creating Android XR AVD "${XR_AVD_NAME}" (${pkg})...`);
     runSync(
       sdk.avdmanager,
-      [
-        'create',
-        'avd',
-        '--name',
-        XR_AVD_NAME,
-        '--package',
-        pkg,
-        '--device',
-        'xr_headset_device',
-        '--force',
-      ],
+      ['create', 'avd', '--name', XR_AVD_NAME, '--package', pkg, '--device', 'xr_headset_device', '--force'],
       'no\n',
     );
   }
@@ -201,15 +192,7 @@ async function bootOrReuseXrEmulator(sdk) {
   if (process.platform === 'linux' && !emuEnv.DISPLAY && !emuEnv.WAYLAND_DISPLAY) {
     emuEnv.DISPLAY = ':0';
   }
-  const args = [
-    '-avd',
-    XR_AVD_NAME,
-    '-no-boot-anim',
-    '-gpu',
-    gpuMode,
-    '-no-snapshot-save',
-    '-no-audio',
-  ];
+  const args = ['-avd', XR_AVD_NAME, '-no-boot-anim', '-gpu', gpuMode, '-no-snapshot-save', '-no-audio'];
   const proc = spawn(sdk.emulator, args, {
     env: emuEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -230,13 +213,7 @@ async function bootOrReuseXrEmulator(sdk) {
     const candidate = online.find((s) => !before.has(s));
     if (candidate) {
       try {
-        const boot = runSync(sdk.adb, [
-          '-s',
-          candidate,
-          'shell',
-          'getprop',
-          'sys.boot_completed',
-        ]).trim();
+        const boot = runSync(sdk.adb, ['-s', candidate, 'shell', 'getprop', 'sys.boot_completed']).trim();
         if (boot === '1') {
           serial = candidate;
           break;
@@ -356,7 +333,10 @@ const HARNESS_HTML = `<!DOCTYPE html>
     <style>
       body { margin: 0; background: #020617; color: #f8fafc; font-family: system-ui, sans-serif; }
       #controls { position: fixed; top: 10px; left: 10px; z-index: 10; display: flex; gap: 8px; }
-      button { padding: 10px 14px; border-radius: 8px; border: 1px solid #60a5fa; background: #2563eb; color: #fff; font-weight: 600; }
+      button {
+        padding: 10px 14px; border-radius: 8px; border: 1px solid #60a5fa;
+        background: #2563eb; color: #fff; font-weight: 600;
+      }
       #stage { width: 100vw; height: 100vh; display: block; }
     </style>
   </head>
@@ -528,9 +508,7 @@ async function run() {
     if (urlPath.startsWith('/ort/')) {
       const file = path.join(DIST_DIR, 'ort', path.basename(urlPath));
       if (fs.existsSync(file)) {
-        const mime = file.endsWith('.wasm')
-          ? 'application/wasm'
-          : 'application/javascript; charset=utf-8';
+        const mime = file.endsWith('.wasm') ? 'application/wasm' : 'application/javascript; charset=utf-8';
         res.writeHead(200, { 'Content-Type': mime });
         fs.createReadStream(file).pipe(res);
         return;
@@ -559,9 +537,7 @@ async function run() {
     const pmFeatures = runSync(sdk.adb, ['-s', serial, 'shell', 'pm', 'list', 'features']);
     const hasOpenXrFeature = pmFeatures.includes('android.software.xr.api.openxr');
     const hasSpatialFeature = pmFeatures.includes('android.software.xr.api.spatial');
-    console.log(
-      `[XR-E2E] OS XR features: openxr=${hasOpenXrFeature}, spatial=${hasSpatialFeature}`,
-    );
+    console.log(`[XR-E2E] OS XR features: openxr=${hasOpenXrFeature}, spatial=${hasSpatialFeature}`);
     assert.equal(
       hasOpenXrFeature,
       true,
@@ -584,30 +560,18 @@ async function run() {
     console.log(`[XR-E2E] Browser: ${BROWSER_PKG} (${browserVersion})`);
 
     runSync(sdk.adb, ['-s', serial, 'reverse', `tcp:${httpPort}`, `tcp:${httpPort}`]);
-    runSync(sdk.adb, [
-      '-s',
-      serial,
-      'forward',
-      `tcp:${cdpPort}`,
-      'localabstract:chrome_devtools_remote',
-    ]);
+    runSync(sdk.adb, ['-s', serial, 'forward', `tcp:${cdpPort}`, 'localabstract:chrome_devtools_remote']);
 
     runSync(sdk.adb, [
       '-s',
       serial,
       'shell',
-      'echo "chrome --no-first-run --disable-fre --enable-unsafe-extension-debugging --enable-features=OpenXR --force-webxr-runtime=openxr" > /data/local/tmp/chrome-command-line && chmod 644 /data/local/tmp/chrome-command-line',
+      'echo "chrome --no-first-run --disable-fre --enable-unsafe-extension-debugging ' +
+        '--enable-features=OpenXR --force-webxr-runtime=openxr" ' +
+        '> /data/local/tmp/chrome-command-line && chmod 644 /data/local/tmp/chrome-command-line',
     ]);
     try {
-      runSync(sdk.adb, [
-        '-s',
-        serial,
-        'shell',
-        'pm',
-        'grant',
-        BROWSER_PKG,
-        'android.permission.CAMERA',
-      ]);
+      runSync(sdk.adb, ['-s', serial, 'shell', 'pm', 'grant', BROWSER_PKG, 'android.permission.CAMERA']);
     } catch {
       // Ignore if permission grant is not needed or already granted.
     }
@@ -636,9 +600,7 @@ async function run() {
     for (let i = 0; i < 50; i++) {
       try {
         const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json();
-        const exact = list.find(
-          (t) => t.type === 'page' && t.url.includes(`localhost:${httpPort}`),
-        );
+        const exact = list.find((t) => t.type === 'page' && t.url.includes(`localhost:${httpPort}`));
         const fallback = list.find((t) => t.type === 'page');
         const chosen = exact || fallback;
         if (chosen?.webSocketDebuggerUrl) {
@@ -739,9 +701,7 @@ async function run() {
     console.log(
       `[XR-E2E] Native WebXR: immersive-vr=${cap.vr}, immersive-ar=${cap.ar}, preferred=${cap.preferred}`,
     );
-    console.log(
-      `[XR-E2E] Stock Android Chrome extension APIs: chrome.runtime=${cap.chromeRuntime}`,
-    );
+    console.log(`[XR-E2E] Stock Android Chrome extension APIs: chrome.runtime=${cap.chromeRuntime}`);
 
     assert.equal(cap.platform, 'android');
     assert.equal(cap.isMobile, true);
@@ -749,11 +709,7 @@ async function run() {
     assert.equal(cap.scaleHigh, 1.15);
     assert.equal(cap.scaleLow, 0.75);
     assert.equal(cap.hasXr, true, 'navigator.xr must exist on Android XR browser');
-    assert.equal(
-      cap.webgl2XrCompatible,
-      true,
-      'WebGL2 xrCompatible context must succeed on Android XR GPU',
-    );
+    assert.equal(cap.webgl2XrCompatible, true, 'WebGL2 xrCompatible context must succeed on Android XR GPU');
     assert.equal(cap.preferred, cap.vr ? 'immersive-vr' : cap.ar ? 'immersive-ar' : null);
 
     // 2. Run Depth Anything V2 Q4 + SpatialRenderer stereo SBS verification on Android XR GPU
@@ -836,18 +792,17 @@ async function run() {
     });
     const inf = inferRes.result.value;
     console.log(
-      `[XR-E2E] Depth Anything V2 Q4 on Android XR: ${inf.w}x${inf.h}, stdDev=${inf.depthStd}, ${inf.inferMs}ms`,
+      `[XR-E2E] Depth Anything V2 Q4 on Android XR: ` +
+        `${inf.w}x${inf.h}, stdDev=${inf.depthStd}, ${inf.inferMs}ms`,
     );
-    assert(
-      inf.depthStd >= 15,
-      `Expected non-flat Android XR depth map, got stdDev=${inf.depthStd}`,
-    );
+    assert(inf.depthStd >= 15, `Expected non-flat Android XR depth map, got stdDev=${inf.depthStd}`);
 
     await sleep(600);
     const sbsShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
     const disp = analyzeSbsDisparity(Buffer.from(sbsShot.data, 'base64'));
     console.log(
-      `[XR-E2E] Android XR SBS Stereo Render: centerStd=${disp.stdDev.toFixed(1)}, maxDiff=${disp.maxDiff.toFixed(1)}, changed=${(disp.changedFrac * 100).toFixed(2)}%`,
+      `[XR-E2E] Android XR SBS Stereo Render: centerStd=${disp.stdDev.toFixed(1)}, ` +
+        `maxDiff=${disp.maxDiff.toFixed(1)}, changed=${(disp.changedFrac * 100).toFixed(2)}%`,
     );
     assert(disp.stdDev >= 20, `Expected non-blank Android XR 3D render, got stdDev=${disp.stdDev}`);
     assert(
@@ -908,7 +863,9 @@ async function run() {
       let enterResult = null;
       while (Date.now() < xrDeadline) {
         const check = await cdp.send('Runtime.evaluate', {
-          expression: `window.__XR_ENTER_PROMISE__ ? Promise.race([window.__XR_ENTER_PROMISE__, Promise.resolve(null)]) : null`,
+          expression:
+            'window.__XR_ENTER_PROMISE__ ' +
+            '? Promise.race([window.__XR_ENTER_PROMISE__, Promise.resolve(null)]) : null',
           awaitPromise: true,
           returnByValue: true,
         });
@@ -936,9 +893,7 @@ async function run() {
         } catch {
           // Ignore dumpsys error.
         }
-        throw new Error(
-          `Timed out waiting for Android XR enterXr() (focus: ${focusInfo})\n${logTail}`,
-        );
+        throw new Error(`Timed out waiting for Android XR enterXr() (focus: ${focusInfo})\n${logTail}`);
       }
 
       await sleep(1000);
@@ -973,7 +928,10 @@ async function run() {
         expression: `window.__TEST_RENDERER__?.dispose();`,
       });
       console.log(
-        `[XR-E2E] Live Full XR (immersive-vr) skipped: --force-webxr-runtime=openxr confirmed ${BROWSER_PKG} (${browserVersion}) lacks a compiled OpenXR WebXR backend (Cardboard and ARCore intentionally excluded). Set ANDROID_XR_BROWSER_PKG to an OpenXR-enabled Android Chromium build to run live OpenXR enterXr().`,
+        `[XR-E2E] Live Full XR (immersive-vr) skipped: --force-webxr-runtime=openxr ` +
+          `confirmed ${BROWSER_PKG} (${browserVersion}) lacks a compiled OpenXR WebXR ` +
+          `backend (Cardboard and ARCore intentionally excluded). Set ` +
+          `ANDROID_XR_BROWSER_PKG to an OpenXR-enabled Chromium build for live OpenXR.`,
       );
     }
 
@@ -982,13 +940,14 @@ async function run() {
       0,
       `Runtime exceptions on Android XR: ${JSON.stringify(runtimeErrors)}`,
     );
-    assert.equal(
-      glErrors.length,
-      0,
-      `Console/WebGL errors on Android XR: ${JSON.stringify(glErrors)}`,
-    );
+    assert.equal(glErrors.length, 0, `Console/WebGL errors on Android XR: ${JSON.stringify(glErrors)}`);
     console.log(
-      `\n[ANDROID XR E2E PASSED] Android XR OS OpenXR + platform_compat + Vulkan WebGL2 + Depth Anything V2 Q4 + SBS stereo verified with 0 errors (${liveXrVerified ? 'live OpenXR enterXr() verified' : 'live OpenXR enterXr() skipped: browser APK lacks OpenXR WebXR backend'}).`,
+      '\n[ANDROID XR E2E PASSED] Android XR OS OpenXR + platform_compat + Vulkan WebGL2 + ' +
+        `Depth Anything V2 Q4 + SBS stereo verified with 0 errors (${
+          liveXrVerified
+            ? 'live OpenXR enterXr() verified'
+            : 'live OpenXR enterXr() skipped: browser APK lacks OpenXR WebXR backend'
+        }).`,
     );
   } finally {
     if (cdp) {

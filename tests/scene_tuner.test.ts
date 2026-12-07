@@ -4,7 +4,9 @@ import { parseTuningJson, tuneFromDepthHistogram } from '../src/shared/scene_tun
 describe('parseTuningJson', () => {
   it('extracts and clamps fenced JSON from Gemma responses', () => {
     const parsed = parseTuningJson(
-      '```json\n{"sceneType":"landscape","depthScale":1.8,"convergence":0.1,"curvature":0.3,"reason":"wide mountain vista"}\n```',
+      '```json\n' +
+        '{"sceneType":"landscape","depthScale":1.8,"convergence":0.1,' +
+        '"curvature":0.3,"reason":"wide mountain vista"}\n```',
       'ollama-gemma',
     );
     expect(parsed).toEqual({

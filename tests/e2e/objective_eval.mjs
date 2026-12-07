@@ -201,7 +201,8 @@ class CdpClient {
 const EVAL_HTML = `<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><title>Objective Spatializer Eval Scene</title></head>
-<body style="margin:0;background:#0b1120;display:flex;align-items:center;justify-content:center;height:100vh;">
+<body style="margin:0;background:#0b1120;display:flex;align-items:center;
+  justify-content:center;height:100vh;">
   <canvas id="scene" width="960" height="540" style="width:960px;height:540px;"></canvas>
   <script>
     const c = document.getElementById('scene');
@@ -266,10 +267,7 @@ async function run() {
     'dist/ missing — run ./scripts/build-venv.sh first',
   );
   const iblAssetPath = path.join(distDir, 'assets/venice_sunrise_ibl.jpg');
-  assert(
-    fs.existsSync(iblAssetPath),
-    'Packaged IBL asset dist/assets/venice_sunrise_ibl.jpg missing',
-  );
+  assert(fs.existsSync(iblAssetPath), 'Packaged IBL asset dist/assets/venice_sunrise_ibl.jpg missing');
   const iblBytes = fs.readFileSync(iblAssetPath);
   assert.equal(iblBytes[0], 0xff, 'Expected valid JPEG SOI byte 0 for packaged IBL');
   assert.equal(iblBytes[1], 0xd8, 'Expected valid JPEG SOI byte 1 for packaged IBL');
@@ -318,10 +316,7 @@ async function run() {
   let wsUrl = '';
   const stderrLines = [];
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error('Timed out waiting for Chrome DevTools')),
-      15000,
-    );
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for Chrome DevTools')), 15000);
     chrome.stderr.on('data', (chunk) => {
       const text = chunk.toString();
       stderrLines.push(text);
@@ -352,7 +347,9 @@ async function run() {
       await cdp.send(
         'Runtime.evaluate',
         {
-          expression: `chrome.storage.local.set({ settingsVersion: 9, depthModel: 'v2-small-q4', modelBaseUrl: ${JSON.stringify(`${baseUrl}/models`)} })`,
+          expression:
+            `chrome.storage.local.set({ settingsVersion: 9, depthModel: 'v2-small-q4', ` +
+            `modelBaseUrl: ${JSON.stringify(`${baseUrl}/models`)} })`,
           awaitPromise: true,
         },
         popupSession,
@@ -485,10 +482,7 @@ async function run() {
     let ov = null;
     for (let i = 0; i < 60; i++) {
       const st = await inspect();
-      if (
-        st.overlay?.status?.includes('Depth Anything V2 (') &&
-        st.overlay.status.includes('ms)')
-      ) {
+      if (st.overlay?.status?.includes('Depth Anything V2 (') && st.overlay.status.includes('ms)')) {
         ov = st.overlay;
         break;
       }
@@ -550,7 +544,8 @@ async function run() {
     );
     assert(
       overallComfort.mean < overallPop.mean,
-      `Comfort mode (${overallComfort.mean.toFixed(2)}) did not reduce disparity below POP (${overallPop.mean.toFixed(2)})`,
+      `Comfort mode (${overallComfort.mean.toFixed(2)}) did not reduce ` +
+        `disparity below POP (${overallPop.mean.toFixed(2)})`,
     );
 
     console.log('[OBJECTIVE LIVE PIXEL EVAL PASSED]');

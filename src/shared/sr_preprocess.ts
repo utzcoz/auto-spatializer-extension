@@ -40,7 +40,8 @@ export function computeSrInputDimensions(
 }
 
 /**
- * Converts RGBA pixels (`width x height`) to edge-replicated `[0, 1]` NCHW RGB tensor (`[1, 3, paddedHeight, paddedWidth]`).
+ * Converts RGBA pixels (`width x height`) to edge-replicated `[0, 1]` NCHW RGB tensor
+ * (`[1, 3, paddedHeight, paddedWidth]`).
  */
 export function rgbaToSwin2SrNchw(
   rgba: Uint8ClampedArray | Uint8Array,
@@ -84,7 +85,8 @@ export function rgbaToSwin2SrNchw(
 }
 
 /**
- * Crops `2x` padded Swin2SR `[1, 3, paddedOutH, paddedOutW]` NCHW output back to `targetOutW x targetOutH` RGBA.
+ * Crops `2x` padded Swin2SR `[1, 3, paddedOutH, paddedOutW]` NCHW output back to
+ * `targetOutW x targetOutH` RGBA.
  */
 export function swin2SrNchwToRgba(
   nchw: Float32Array | number[],
@@ -132,12 +134,7 @@ export interface SrTileRect {
  * Splits a source image into overlapping tiles so neural SR models can upscale
  * high-resolution frames/images without hitting GPU memory caps or visible seams.
  */
-export function planSrTiles(
-  width: number,
-  height: number,
-  tileSize = 256,
-  overlap = 16,
-): SrTileRect[] {
+export function planSrTiles(width: number, height: number, tileSize = 256, overlap = 16): SrTileRect[] {
   const safeW = Math.max(1, Math.round(width));
   const safeH = Math.max(1, Math.round(height));
   const safeTile = Math.max(32, Math.round(tileSize));

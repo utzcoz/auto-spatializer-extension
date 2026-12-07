@@ -114,7 +114,10 @@ export function packCrx3(zipBuffer, privateKeyPem) {
     encodeLengthDelimitedField(2, signature),
   ]);
 
-  // CrxFileHeader { repeated AsymmetricKeyProof sha256_with_rsa = 2; optional bytes signed_header_data = 10000; }
+  // CrxFileHeader {
+  //   repeated AsymmetricKeyProof sha256_with_rsa = 2;
+  //   optional bytes signed_header_data = 10000;
+  // }
   const crxFileHeader = Buffer.concat([
     encodeLengthDelimitedField(2, asymmetricKeyProof),
     encodeLengthDelimitedField(10000, signedHeaderData),
@@ -149,9 +152,7 @@ function parseArgs(argv) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = parseArgs(process.argv.slice(2));
   if (!args.zip || !args.out) {
-    console.error(
-      'Usage: node scripts/pack-crx.mjs --zip <in.zip> --out <out.crx> [--key <key.pem>]',
-    );
+    console.error('Usage: node scripts/pack-crx.mjs --zip <in.zip> --out <out.crx> [--key <key.pem>]');
     process.exit(1);
   }
   const zipBuffer = fs.readFileSync(args.zip);
@@ -159,7 +160,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const result = packCrx3(zipBuffer, pem);
   fs.mkdirSync(path.dirname(path.resolve(args.out)), { recursive: true });
   fs.writeFileSync(args.out, result.crxBuffer);
-  console.log(
-    `Packed signed CRX3 ${args.out} (${(result.crxBuffer.length / (1024 * 1024)).toFixed(2)} MB, id=${result.extensionId})`,
-  );
+  const sizeMb = (result.crxBuffer.length / (1024 * 1024)).toFixed(2);
+  console.log(`Packed signed CRX3 ${args.out} (${sizeMb} MB, id=${result.extensionId})`);
 }

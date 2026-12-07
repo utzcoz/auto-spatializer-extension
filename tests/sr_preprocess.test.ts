@@ -28,8 +28,7 @@ describe('sr_preprocess', () => {
     const width = 3;
     const height = 2;
     const rgba = new Uint8ClampedArray([
-      255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90,
-      255,
+      255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255,
     ]);
     const { paddedWidth, paddedHeight } = padDimensionsToMultiple(width, height, 8);
     expect(paddedWidth).toBe(8);

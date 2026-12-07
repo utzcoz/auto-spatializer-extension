@@ -30,10 +30,7 @@ export function detectPlatformKind(userAgent: string): PlatformKind {
  * prefers `immersive-vr` (Linux/Windows OpenXR & Quest/Cardboard) and falls
  * back to `immersive-ar` (Android ARCore Chrome).
  */
-export function selectPreferredXrMode(supported: {
-  vr: boolean;
-  ar: boolean;
-}): XrSessionMode | null {
+export function selectPreferredXrMode(supported: { vr: boolean; ar: boolean }): XrSessionMode | null {
   if (supported.vr) {
     return 'immersive-vr';
   }
@@ -53,9 +50,7 @@ export function computeSafeXrScaleFactor(
   maxRenderbufferSize?: number,
 ): number {
   const raw =
-    typeof nativeScale === 'number' && Number.isFinite(nativeScale) && nativeScale > 0
-      ? nativeScale
-      : 1.0;
+    typeof nativeScale === 'number' && Number.isFinite(nativeScale) && nativeScale > 0 ? nativeScale : 1.0;
   const lower = platform === 'android' ? 0.75 : 0.8;
   let upper = platform === 'android' ? 2.0 : 4.0;
   if (
@@ -78,9 +73,7 @@ export function computeOptimalMeshGrid(
   hardwareConcurrency?: number,
 ): { cols: number; rows: number } {
   const cores =
-    typeof hardwareConcurrency === 'number' &&
-    Number.isFinite(hardwareConcurrency) &&
-    hardwareConcurrency > 0
+    typeof hardwareConcurrency === 'number' && Number.isFinite(hardwareConcurrency) && hardwareConcurrency > 0
       ? hardwareConcurrency
       : 8;
 

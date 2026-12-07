@@ -617,19 +617,26 @@ class CdpClient {
 function makeFixturePageHtml(kind) {
   const mediaTag =
     kind === 'portrait'
-      ? `<img id="eval-target" src="/fixtures/portrait_person.jpg" width="960" height="540" alt="Portrait Person" />`
+      ? '<img id="eval-target" src="/fixtures/portrait_person.jpg" ' +
+        'width="960" height="540" alt="Portrait Person" />'
       : kind === 'architecture'
-        ? `<img id="eval-target" src="/fixtures/architecture_detail.jpg" width="960" height="540" alt="Architecture Detail" />`
+        ? '<img id="eval-target" src="/fixtures/architecture_detail.jpg" ' +
+          'width="960" height="540" alt="Architecture Detail" />'
         : kind === 'panorama360'
-          ? `<img id="eval-target" src="/fixtures/panorama_360.jpg" width="960" height="480" style="width:960px;height:480px;" alt="360 Equirectangular Panorama" />`
-          : `<video id="eval-target" src="/fixtures/moving_person.mp4" width="960" height="540" muted playsinline preload="auto"></video>`;
+          ? '<img id="eval-target" src="/fixtures/panorama_360.jpg" width="960" height="480" ' +
+            'style="width:960px;height:480px;" alt="360 Equirectangular Panorama" />'
+          : '<video id="eval-target" src="/fixtures/moving_person.mp4" ' +
+            'width="960" height="540" muted playsinline preload="auto"></video>';
   return `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
   <title>Auto-Spatializer Visual Quality & SR Eval (${kind})</title>
   <style>
-    html, body { margin: 0; padding: 0; overflow: hidden; background: #090d16; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+    html, body {
+      margin: 0; padding: 0; overflow: hidden; background: #090d16;
+      width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+    }
     img, video { width: 960px; height: 540px; object-fit: cover; display: block; background: #000; }
   </style>
 </head>
@@ -638,10 +645,7 @@ function makeFixturePageHtml(kind) {
 }
 
 async function run() {
-  assert(
-    fs.existsSync(path.join(distDir, 'manifest.json')),
-    'dist/ missing — run npm run build first',
-  );
+  assert(fs.existsSync(path.join(distDir, 'manifest.json')), 'dist/ missing — run npm run build first');
   for (const fn of [
     'portrait_person.jpg',
     'architecture_detail.jpg',
@@ -654,9 +658,7 @@ async function run() {
     fs.existsSync(path.join(publicAssetsDir, 'venice_sunrise_ibl.jpg')),
     'Missing 4K 360° fixture: public/assets/venice_sunrise_ibl.jpg',
   );
-  const videoMeta = JSON.parse(
-    fs.readFileSync(path.join(fixturesDir, 'moving_person_meta.json'), 'utf8'),
-  );
+  const videoMeta = JSON.parse(fs.readFileSync(path.join(fixturesDir, 'moving_person_meta.json'), 'utf8'));
   const chromeBin = findChromeBinary();
 
   const server = http.createServer((req, res) => {
@@ -746,10 +748,7 @@ async function run() {
 
   let wsUrl = '';
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error('Timed out waiting for Chrome DevTools')),
-      15000,
-    );
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for Chrome DevTools')), 15000);
     chrome.stderr.on('data', (chunk) => {
       const m = chunk.toString().match(/DevTools listening on (ws:\/\/[^\s]+)/);
       if (m) {
@@ -890,7 +889,9 @@ async function run() {
       await cdp.send(
         'Runtime.evaluate',
         {
-          expression: `document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: 'center', behavior: 'instant' })`,
+          expression:
+            `document.querySelector(${JSON.stringify(selector)})` +
+            `.scrollIntoView({ block: 'center', behavior: 'instant' })`,
         },
         sessionId,
       );
@@ -902,7 +903,10 @@ async function run() {
       const rectRes = await cdp.send(
         'Runtime.evaluate',
         {
-          expression: `(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; })()`,
+          expression:
+            `(() => { const r = document.querySelector(${JSON.stringify(selector)})` +
+            `.getBoundingClientRect(); ` +
+            'return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; })()',
           returnByValue: true,
         },
         sessionId,
@@ -954,9 +958,7 @@ async function run() {
         }
         await sleep(250);
       }
-      throw new Error(
-        `Timed out waiting for Depth Anything inference (last status: ${lastStatus})`,
-      );
+      throw new Error(`Timed out waiting for Depth Anything inference (last status: ${lastStatus})`);
     }
 
     async function setVal(nodeId, value, evName) {
@@ -1184,9 +1186,7 @@ async function run() {
     // =========================================================================
     // CASE 3: 4K 360° Equirectangular Image (`venice_sunrise_ibl.jpg`, 4096x2048 2:1)
     // =========================================================================
-    console.log(
-      '\n--- Case 3: 4K 360° Equirectangular Image (2:1 Framing, 3D Depth, Orbit & SR) ---',
-    );
+    console.log('\n--- Case 3: 4K 360° Equirectangular Image (2:1 Framing, 3D Depth, Orbit & SR) ---');
     await navigateAndWaitMedia('/panorama360');
     await clickButtonForElement('#eval-target');
     const ovPano360 = await waitForDepthReady();
@@ -1288,7 +1288,9 @@ async function run() {
     await cdp.send(
       'Runtime.evaluate',
       {
-        expression: `(() => { const v = document.getElementById('eval-target'); v.pause(); v.currentTime = 0.02; })()`,
+        expression:
+          "(() => { const v = document.getElementById('eval-target'); " +
+          'v.pause(); v.currentTime = 0.02; })()',
       },
       sessionId,
     );
@@ -1299,11 +1301,7 @@ async function run() {
     await setVal(ovVideo.srModeId, 'gpu', 'change');
     await sleep(300);
     const vidF0MonoGpu = await captureCanvas(ovVideo.canvasId, '11_video_f0_mono_sr_gpu.png');
-    const videoSrEval = evaluateSuperResolution(
-      vidF0MonoOff,
-      vidF0MonoGpu,
-      [0.14, 0.14, 0.86, 0.86],
-    );
+    const videoSrEval = evaluateSuperResolution(vidF0MonoOff, vidF0MonoGpu, [0.14, 0.14, 0.86, 0.86]);
 
     // Switch to SBS and start continuous playback from t=0 across ALL 12 frames (0..11)
     // with ZERO seeked events so live temporal EMA + GPU crossfade run realistically.
@@ -1424,12 +1422,7 @@ async function run() {
         );
       }
 
-      const frameAlias = measureSilhouetteAliasing(
-        vidF0MonoGpu,
-        sbsFrame,
-        fMeta.personBboxNorm,
-        true,
-      );
+      const frameAlias = measureSilhouetteAliasing(vidF0MonoGpu, sbsFrame, fMeta.personBboxNorm, true);
 
       perFrameResults.push({
         frame: frameIdx,
@@ -1450,9 +1443,7 @@ async function run() {
     // =========================================================================
     // AGGREGATE REAL SCORES (0..100) & REGRESSION GATES
     // =========================================================================
-    const wakeRatios = perFrameResults
-      .map((r) => r.wakeGhostRatio)
-      .filter((v) => typeof v === 'number');
+    const wakeRatios = perFrameResults.map((r) => r.wakeGhostRatio).filter((v) => typeof v === 'number');
     const maxWakeGhostRatio = wakeRatios.length ? Math.max(...wakeRatios) : 0;
     const meanWakeGhostRatio = mean(wakeRatios);
     const cutFrame = perFrameResults.find((r) => r.sceneCut);
@@ -1578,10 +1569,7 @@ async function run() {
           ((portraitAliasOrbitR.sawtoothFrac + portraitAliasOrbitL.sawtoothFrac) / 2).toFixed(3),
         ),
         portraitOrbitAliasExcessRatio: Number(
-          (
-            (portraitAliasOrbitR.aliasExcessRatio + portraitAliasOrbitL.aliasExcessRatio) /
-            2
-          ).toFixed(3),
+          ((portraitAliasOrbitR.aliasExcessRatio + portraitAliasOrbitL.aliasExcessRatio) / 2).toFixed(3),
         ),
         meanWakeGhostRatio: Number(meanWakeGhostRatio.toFixed(3)),
         maxWakeGhostRatio: Number(maxWakeGhostRatio.toFixed(3)),
@@ -1600,7 +1588,8 @@ async function run() {
     );
     assert(
       portraitFgSbs.mean >= 1.5 && archFgTreeSbs.mean >= 1.5 && panoPalaceSbs.mean >= 1.5,
-      `Stereo 3D pop too weak (portrait=${portraitFgSbs.mean.toFixed(2)}, arch=${archFgTreeSbs.mean.toFixed(2)}, pano360=${panoPalaceSbs.mean.toFixed(2)})`,
+      `Stereo 3D pop too weak (portrait=${portraitFgSbs.mean.toFixed(2)}, ` +
+        `arch=${archFgTreeSbs.mean.toFixed(2)}, pano360=${panoPalaceSbs.mean.toFixed(2)})`,
     );
     assert(
       panoOrbitMae >= 3.5,
@@ -1611,7 +1600,9 @@ async function run() {
         archSrEval.acuityGain >= 1.05 &&
         panoSrEval.acuityGain >= 1.03 &&
         videoSrEval.acuityGain >= 1.04,
-      `Super-Resolution failed to sharpen details (portrait=${portraitSrEval.acuityGain}, arch=${archSrEval.acuityGain}, pano360=${panoSrEval.acuityGain}, video=${videoSrEval.acuityGain})`,
+      `Super-Resolution failed to sharpen details (portrait=${portraitSrEval.acuityGain}, ` +
+        `arch=${archSrEval.acuityGain}, pano360=${panoSrEval.acuityGain}, ` +
+        `video=${videoSrEval.acuityGain})`,
     );
     assert(
       Math.max(
@@ -1626,10 +1617,7 @@ async function run() {
       silhouetteScore >= 75,
       `Silhouette anti-aliasing score too low (${silhouetteScore.toFixed(1)} < 75)`,
     );
-    assert(
-      ghostScore >= 75,
-      `Moving-video residual ghost score too low (${ghostScore.toFixed(1)} < 75)`,
-    );
+    assert(ghostScore >= 75, `Moving-video residual ghost score too low (${ghostScore.toFixed(1)} < 75)`);
     assert(overallScore >= 82, `Overall visual quality score ${overallScore} < 82`);
 
     console.log(`[VISUAL QUALITY & SR EVAL PASSED: ${overallScore}/100 (${grade})]`);

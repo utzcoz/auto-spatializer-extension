@@ -1,15 +1,6 @@
 import { uint8ToBase64 } from '../shared/depth_preprocess';
-import {
-  initPerfTracingFromStorage,
-  isPerfTracingEnabled,
-  traceEnd,
-  traceStart,
-} from '../shared/perf_trace';
-import {
-  isAllowedImageMime,
-  isSafeImageFetchUrl,
-  shouldIncludeCredentials,
-} from '../shared/security';
+import { initPerfTracingFromStorage, isPerfTracingEnabled, traceEnd, traceStart } from '../shared/perf_trace';
+import { isAllowedImageMime, isSafeImageFetchUrl, shouldIncludeCredentials } from '../shared/security';
 import { getSettings } from '../shared/storage';
 import type { CaptureSessionInfo, DepthModelId, RuntimeRequest, SrModelId } from '../shared/types';
 
@@ -38,9 +29,7 @@ chrome.storage?.onChanged?.addListener((changes, areaName) => {
   }
   if (areaName === 'local' && 'depthModel' in changes) {
     cachedDepthModel =
-      typeof changes.depthModel.newValue === 'string'
-        ? (changes.depthModel.newValue as DepthModelId)
-        : null;
+      typeof changes.depthModel.newValue === 'string' ? (changes.depthModel.newValue as DepthModelId) : null;
   }
   if (areaName === 'local' && 'srModel' in changes) {
     cachedSrModel =
@@ -148,10 +137,7 @@ function pruneExpiredCaptureSessions(now = Date.now()): void {
 async function hasOffscreenDocument(): Promise<boolean> {
   const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_URL);
   const runtimeWithContexts = chrome.runtime as unknown as {
-    getContexts?: (filter: {
-      contextTypes?: string[];
-      documentUrls?: string[];
-    }) => Promise<Array<unknown>>;
+    getContexts?: (filter: { contextTypes?: string[]; documentUrls?: string[] }) => Promise<Array<unknown>>;
   };
   if (runtimeWithContexts.getContexts) {
     const contexts = await runtimeWithContexts.getContexts({
@@ -375,9 +361,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const req = message as RuntimeRequest | { type: 'RELEASE_SESSION'; sessionId: string };
 
   if (
-    (req.type === 'PRELOAD_MODEL' ||
-      req.type === 'PRELOAD_SR_MODEL' ||
-      req.type === 'CLEAR_MODEL_CACHE') &&
+    (req.type === 'PRELOAD_MODEL' || req.type === 'PRELOAD_SR_MODEL' || req.type === 'CLEAR_MODEL_CACHE') &&
     !isExtensionPageSender(sender)
   ) {
     sendResponse({ error: 'Unauthorized model cache action' });
@@ -505,9 +489,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (req.type === 'SPATIAL_AUDIO_FOCUS') {
-    void handleSpatialAudioFocus(sender, req.sessionId, req.active).then(() =>
-      sendResponse({ ok: true }),
-    );
+    void handleSpatialAudioFocus(sender, req.sessionId, req.active).then(() => sendResponse({ ok: true }));
     return true;
   }
 

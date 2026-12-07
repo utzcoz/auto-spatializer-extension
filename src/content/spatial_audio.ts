@@ -60,10 +60,7 @@ export function computeXrAudioPose(
  * Allows MSE `blob:` streams (YouTube, Bilibili, Twitch), `data:`, `srcObject`,
  * CORS-enabled elements, and same-origin media.
  */
-export function canSafelySpatializeVideoAudio(
-  video: HTMLVideoElement,
-  pageOrigin?: string,
-): boolean {
+export function canSafelySpatializeVideoAudio(video: HTMLVideoElement, pageOrigin?: string): boolean {
   if (video.srcObject) {
     return true;
   }
@@ -80,8 +77,7 @@ export function canSafelySpatializeVideoAudio(
   }
   try {
     const origin =
-      pageOrigin ??
-      (typeof window !== 'undefined' && window.location ? window.location.origin : '');
+      pageOrigin ?? (typeof window !== 'undefined' && window.location ? window.location.origin : '');
     if (!origin || origin === 'null') {
       return false;
     }
@@ -209,14 +205,7 @@ export class SpatialAudioManager {
     const now = ctx.currentTime;
     const listener = ctx.listener as AudioListener & {
       setPosition?: (x: number, y: number, z: number) => void;
-      setOrientation?: (
-        fx: number,
-        fy: number,
-        fz: number,
-        ux: number,
-        uy: number,
-        uz: number,
-      ) => void;
+      setOrientation?: (fx: number, fy: number, fz: number, ux: number, uy: number, uz: number) => void;
     };
 
     if (listener.positionX) {

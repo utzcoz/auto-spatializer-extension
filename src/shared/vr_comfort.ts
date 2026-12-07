@@ -408,10 +408,7 @@ export function upDirectionFromQuat(q: QuatLike): Vec3Like {
   };
 }
 
-export function computeAnchorFromViewerTransform(
-  position: Vec3Like,
-  orientation: QuatLike,
-): VrAnchor {
+export function computeAnchorFromViewerTransform(position: Vec3Like, orientation: QuatLike): VrAnchor {
   const fwd = forwardDirectionFromQuat(orientation);
   const xzLen = Math.hypot(fwd.x, fwd.z);
   // Strip pitch and roll so the virtual screen stays upright with gravity.
@@ -614,11 +611,7 @@ export function projectSpatialVertex(params: {
   //    slope g'(t) >= 3 - 2*c > 0 for c <= 1.45 so faces/noses NEVER hard-clip flat.
   const contrast = clamp(params.depthContrast, 1.0, 1.4);
   const dCent = params.rawDepth - 0.5;
-  const shapedDepth = clamp(
-    0.5 + dCent * (contrast - (contrast - 1.0) * 4.0 * dCent * dCent),
-    0,
-    1,
-  );
+  const shapedDepth = clamp(0.5 + dCent * (contrast - (contrast - 1.0) * 4.0 * dCent * dCent), 0, 1);
 
   // 2. Reference screen geometry with parabolic horizontal cinema wrap (0.95m max bend)
   //    and -0.04m ergonomic eye-level drop.
@@ -636,8 +629,7 @@ export function projectSpatialVertex(params: {
   //      keeps 100% full stand-out relief.
   //    - Recessed background behind the frame is optically natural and only needs a gentle
   //      0.25x corner cushion.
-  const fxPop =
-    smoothstep(0, params.edgeFeather, params.u) * smoothstep(0, params.edgeFeather, 1 - params.u);
+  const fxPop = smoothstep(0, params.edgeFeather, params.u) * smoothstep(0, params.edgeFeather, 1 - params.u);
   const fyPop =
     smoothstep(0, params.edgeFeather * 0.85, params.v) *
     smoothstep(0, params.edgeFeather * 0.85, 1 - params.v);

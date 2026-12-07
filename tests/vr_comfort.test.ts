@@ -121,30 +121,10 @@ describe('depth presets and XR effective depth scaling', () => {
     expect(nextSuperResolutionMode('gpu')).toBe('ai');
     expect(nextSuperResolutionMode('ai')).toBe('off');
 
-    const subtle = computeXrEffectiveDepthScale(
-      DEPTH_PRESETS.subtle.depthScale,
-      2.8,
-      'subtle',
-      true,
-    );
-    const cinema = computeXrEffectiveDepthScale(
-      DEPTH_PRESETS.cinema.depthScale,
-      2.8,
-      'cinema',
-      false,
-    );
-    const portrait = computeXrEffectiveDepthScale(
-      DEPTH_PRESETS.portrait.depthScale,
-      2.8,
-      'portrait',
-      false,
-    );
-    const extreme = computeXrEffectiveDepthScale(
-      DEPTH_PRESETS.extreme.depthScale,
-      2.8,
-      'extreme',
-      false,
-    );
+    const subtle = computeXrEffectiveDepthScale(DEPTH_PRESETS.subtle.depthScale, 2.8, 'subtle', true);
+    const cinema = computeXrEffectiveDepthScale(DEPTH_PRESETS.cinema.depthScale, 2.8, 'cinema', false);
+    const portrait = computeXrEffectiveDepthScale(DEPTH_PRESETS.portrait.depthScale, 2.8, 'portrait', false);
+    const extreme = computeXrEffectiveDepthScale(DEPTH_PRESETS.extreme.depthScale, 2.8, 'extreme', false);
     expect(cinema).toBeGreaterThan(subtle * 2);
     expect(portrait).toBeGreaterThan(cinema);
     expect(extreme).toBeGreaterThan(portrait);

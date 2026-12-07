@@ -1033,11 +1033,7 @@ function compileShader(gl: WebGL2RenderingContext, type: number, source: string)
   return shader;
 }
 
-function linkProgram(
-  gl: WebGL2RenderingContext,
-  vertSource: string,
-  fragSource: string,
-): WebGLProgram {
+function linkProgram(gl: WebGL2RenderingContext, vertSource: string, fragSource: string): WebGLProgram {
   const vert = compileShader(gl, gl.VERTEX_SHADER, vertSource);
   const frag = compileShader(gl, gl.FRAGMENT_SHADER, fragSource);
   const prog = gl.createProgram();
@@ -1567,13 +1563,7 @@ function uploadCanvasToPanelTexture(
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
   const prev = sizeCache?.get(tex);
-  if (
-    prev &&
-    prev.w === canvas.width &&
-    prev.h === canvas.height &&
-    canvas.width > 0 &&
-    canvas.height > 0
-  ) {
+  if (prev && prev.w === canvas.width && prev.h === canvas.height && canvas.width > 0 && canvas.height > 0) {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
   } else {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
@@ -2067,8 +2057,7 @@ export class SpatialRenderer {
         typeof gl.RGBA16F === 'number' &&
         typeof gl.HALF_FLOAT === 'number' &&
         typeof gl.getExtension === 'function' &&
-        (gl.getExtension('EXT_color_buffer_float') ||
-          gl.getExtension('EXT_color_buffer_half_float')),
+        (gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')),
     );
     const createOffscreenTarget = (
       unit: number,
@@ -2245,9 +2234,7 @@ export class SpatialRenderer {
     vao: WebGLVertexArrayObject;
     vbo: WebGLBuffer;
   } {
-    const verts = new Float32Array([
-      -0.5, -0.5, 0, 1, 0.5, -0.5, 1, 1, -0.5, 0.5, 0, 0, 0.5, 0.5, 1, 0,
-    ]);
+    const verts = new Float32Array([-0.5, -0.5, 0, 1, 0.5, -0.5, 1, 1, -0.5, 0.5, 0, 0, 0.5, 0.5, 1, 0]);
     const vao = gl.createVertexArray()!;
     gl.bindVertexArray(vao);
     const vbo = gl.createBuffer()!;
@@ -2411,9 +2398,7 @@ export class SpatialRenderer {
     const gl = this.gl;
     const pixelCount = width * height;
     let is16Bit =
-      depth.length === pixelCount * 2 &&
-      typeof gl.R16F === 'number' &&
-      this.r16fSupported !== false;
+      depth.length === pixelCount * 2 && typeof gl.R16F === 'number' && this.r16fSupported !== false;
     const uploadDepthTex = (
       unit: number,
       tex: WebGLTexture,
@@ -2450,17 +2435,7 @@ export class SpatialRenderer {
                 fallbackU8[i] = bytes[i * 2];
               }
               gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-              gl.texImage2D(
-                gl.TEXTURE_2D,
-                0,
-                gl.R8,
-                width,
-                height,
-                0,
-                gl.RED,
-                gl.UNSIGNED_BYTE,
-                fallbackU8,
-              );
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, fallbackU8);
               return { subImage: false, nextScratch: scratch };
             }
             this.r16fSupported = true;
@@ -2481,29 +2456,9 @@ export class SpatialRenderer {
           : bytes;
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       if (canSub) {
-        gl.texSubImage2D(
-          gl.TEXTURE_2D,
-          0,
-          0,
-          0,
-          width,
-          height,
-          gl.RED,
-          gl.UNSIGNED_BYTE,
-          uploadBytes,
-        );
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, uploadBytes);
       } else {
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          gl.R8,
-          width,
-          height,
-          0,
-          gl.RED,
-          gl.UNSIGNED_BYTE,
-          uploadBytes,
-        );
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, uploadBytes);
       }
       return { subImage: canSub, nextScratch: scratch };
     };
@@ -2720,9 +2675,7 @@ export class SpatialRenderer {
    * gesture before any async IPC, screenshot capture, or WebGL2 shader compilation so
    * Chromium never loses transient user activation on cold first-click WebXR entry.
    */
-  public static preRequestXrSession(
-    preferredMode?: XrSessionMode | null,
-  ): PreRequestedXrSession | null {
+  public static preRequestXrSession(preferredMode?: XrSessionMode | null): PreRequestedXrSession | null {
     if (typeof navigator === 'undefined' || !('xr' in navigator) || !navigator.xr) {
       return null;
     }
@@ -2844,10 +2797,7 @@ export class SpatialRenderer {
           await session.end().catch(() => {});
           throw err;
         }
-        console.warn(
-          '[AutoSpatializer] makeXRCompatible skipped on single-GPU/polyfill path:',
-          err,
-        );
+        console.warn('[AutoSpatializer] makeXRCompatible skipped on single-GPU/polyfill path:', err);
       }
     }
 
@@ -2878,8 +2828,7 @@ export class SpatialRenderer {
         ? XRWebGLLayer.getNativeFramebufferScaleFactor(session)
         : undefined;
     const maxRbSize =
-      typeof this.gl.MAX_RENDERBUFFER_SIZE === 'number' &&
-      typeof this.gl.getParameter === 'function'
+      typeof this.gl.MAX_RENDERBUFFER_SIZE === 'number' && typeof this.gl.getParameter === 'function'
         ? Number(this.gl.getParameter(this.gl.MAX_RENDERBUFFER_SIZE) || 0)
         : undefined;
     const scaleFactor = computeSafeXrScaleFactor(nativeScale, platform, maxRbSize);
@@ -2916,9 +2865,7 @@ export class SpatialRenderer {
       session.supportedFrameRates.length > 0 &&
       typeof session.updateTargetFrameRate === 'function'
     ) {
-      const rates = Array.from(session.supportedFrameRates).filter(
-        (r) => Number.isFinite(r) && r > 0,
-      );
+      const rates = Array.from(session.supportedFrameRates).filter((r) => Number.isFinite(r) && r > 0);
       if (rates.length > 0) {
         const upTo90 = rates.filter((r) => r <= 90);
         const bestRate = upTo90.length > 0 ? Math.max(...upTo90) : Math.min(...rates);
@@ -3219,12 +3166,7 @@ export class SpatialRenderer {
           '#5eead4',
           'layers',
         );
-        uploadCanvasToPanelTexture(
-          gl,
-          this.depthPresetPanelTex,
-          this.panelCanvas,
-          this.panelTexSizes,
-        );
+        uploadCanvasToPanelTexture(gl, this.depthPresetPanelTex, this.panelCanvas, this.panelTexSizes);
       }
     }
 
@@ -3235,22 +3177,8 @@ export class SpatialRenderer {
       const focusPanel = panelById('depth-focus');
       if (focusPanel) {
         const { w, h } = computePanelCanvasSize(focusPanel.width, focusPanel.height);
-        drawButtonOnCanvas(
-          this.panelCanvas,
-          w,
-          h,
-          focusInfo.label,
-          '#2563eb',
-          '#1e40af',
-          '#93c5fd',
-          'focus',
-        );
-        uploadCanvasToPanelTexture(
-          gl,
-          this.depthFocusPanelTex,
-          this.panelCanvas,
-          this.panelTexSizes,
-        );
+        drawButtonOnCanvas(this.panelCanvas, w, h, focusInfo.label, '#2563eb', '#1e40af', '#93c5fd', 'focus');
+        uploadCanvasToPanelTexture(gl, this.depthFocusPanelTex, this.panelCanvas, this.panelTexSizes);
       }
     }
 
@@ -3274,12 +3202,7 @@ export class SpatialRenderer {
           '#bfdbfe',
           this.videoHudState.paused ? 'play' : 'pause',
         );
-        uploadCanvasToPanelTexture(
-          gl,
-          this.playPausePanelTex,
-          this.panelCanvas,
-          this.panelTexSizes,
-        );
+        uploadCanvasToPanelTexture(gl, this.playPausePanelTex, this.panelCanvas, this.panelTexSizes);
       }
     }
 
@@ -3287,7 +3210,12 @@ export class SpatialRenderer {
       this.hoverControlId === 'video-seek' && this.seekHoverFrac !== null
         ? Math.round(this.seekHoverFrac * 100)
         : -1;
-    const seekKey = `${Math.floor(this.videoHudState.currentTime)}|${Math.floor(this.videoHudState.duration)}|${hoverBucket}|${this.videoHudState.canSeek ? 1 : 0}`;
+    const seekKey = [
+      Math.floor(this.videoHudState.currentTime),
+      Math.floor(this.videoHudState.duration),
+      hoverBucket,
+      this.videoHudState.canSeek ? 1 : 0,
+    ].join('|');
     if (this.seekDirtyKey !== seekKey) {
       this.seekDirtyKey = seekKey;
       const seekPanel = panelById('video-seek');
@@ -3355,9 +3283,7 @@ export class SpatialRenderer {
     if (!this.xrRefSpace) {
       return null;
     }
-    const rayPose = source.targetRaySpace
-      ? frame.getPose(source.targetRaySpace, this.xrRefSpace)
-      : null;
+    const rayPose = source.targetRaySpace ? frame.getPose(source.targetRaySpace, this.xrRefSpace) : null;
     if (rayPose) {
       return rayPose;
     }
@@ -3616,11 +3542,7 @@ export class SpatialRenderer {
           }
         }
 
-        if (
-          !sourceButtonActive &&
-          !sourcePrimaryReleased &&
-          this.wakeSuppressedSources.has(source)
-        ) {
+        if (!sourceButtonActive && !sourcePrimaryReleased && this.wakeSuppressedSources.has(source)) {
           this.wakeSuppressedSources.delete(source);
         }
 
@@ -3640,8 +3562,7 @@ export class SpatialRenderer {
         }
 
         if (pose && o && d && source.targetRayMode !== 'gaze' && this.hudVisible) {
-          const rayLength =
-            bestHitT < Infinity ? bestHitT : Math.max(2.6, this.screenDistance + 0.6);
+          const rayLength = bestHitT < Infinity ? bestHitT : Math.max(2.6, this.screenDistance + 0.6);
           this.controllerRays.push([
             o.x,
             o.y,
@@ -3692,10 +3613,7 @@ export class SpatialRenderer {
     this.xrFramesPresented++;
 
     if (!this.xrAnchor) {
-      this.xrAnchor = computeAnchorFromViewerTransform(
-        pose.transform.position,
-        pose.transform.orientation,
-      );
+      this.xrAnchor = computeAnchorFromViewerTransform(pose.transform.position, pose.transform.orientation);
     }
 
     this.updateControllerInteractions(frame);
@@ -3795,13 +3713,9 @@ export class SpatialRenderer {
     const gl = this.gl;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const cssW =
-      this.hasObservedResize && this.cachedCssWidth >= 16
-        ? this.cachedCssWidth
-        : this.canvas.clientWidth;
+      this.hasObservedResize && this.cachedCssWidth >= 16 ? this.cachedCssWidth : this.canvas.clientWidth;
     const cssH =
-      this.hasObservedResize && this.cachedCssHeight >= 16
-        ? this.cachedCssHeight
-        : this.canvas.clientHeight;
+      this.hasObservedResize && this.cachedCssHeight >= 16 ? this.cachedCssHeight : this.canvas.clientHeight;
     const w = Math.max(1, Math.round(cssW * dpr));
     const h = Math.max(1, Math.round(cssH * dpr));
     if (w < 16 || h < 16) {
@@ -4107,12 +4021,7 @@ export class SpatialRenderer {
     });
     const presetCfg = getDepthPresetConfig(this.depthPreset);
     const effectiveDepthScale = isXr
-      ? computeXrEffectiveDepthScale(
-          bounds.depthScale,
-          distance,
-          this.depthPreset,
-          this.comfortMode,
-        )
+      ? computeXrEffectiveDepthScale(bounds.depthScale, distance, this.depthPreset, this.comfortMode)
       : bounds.depthScale;
     const convergence = bounds.convergence;
     const curvature = bounds.curvature;
@@ -4124,9 +4033,7 @@ export class SpatialRenderer {
       : 1.0;
 
     const depthBlend =
-      this.firstDepthAtMs === null
-        ? 0
-        : Math.min(1, (performance.now() - this.firstDepthAtMs) / 420);
+      this.firstDepthAtMs === null ? 0 : Math.min(1, (performance.now() - this.firstDepthAtMs) / 420);
 
     gl.useProgram(this.screenProgram);
     gl.bindVertexArray(this.screenVao);
@@ -4144,13 +4051,7 @@ export class SpatialRenderer {
     gl.uniform1i(this.uBgInpaintTexLoc, 7);
 
     gl.uniform2f(this.uScreenSize, screenSize.width, screenSize.height);
-    gl.uniform4f(
-      this.uCropRect,
-      this.cropRect.x,
-      this.cropRect.y,
-      this.cropRect.width,
-      this.cropRect.height,
-    );
+    gl.uniform4f(this.uCropRect, this.cropRect.x, this.cropRect.y, this.cropRect.width, this.cropRect.height);
     gl.uniform1f(this.uScreenZ, -distance);
     gl.uniform1f(this.uDepthScale, effectiveDepthScale);
     gl.uniform1f(this.uConvergence, convergence);
@@ -4167,8 +4068,7 @@ export class SpatialRenderer {
     );
     gl.uniform2f(this.uColorTexel, this.colorTexel[0], this.colorTexel[1]);
     gl.uniform2f(this.uGridStep, 1 / this.gridCols, 1 / this.gridRows);
-    const srSharpen =
-      this.superResolution === 'off' ? 0 : this.superResolution === 'gpu' ? 0.42 : 0.25;
+    const srSharpen = this.superResolution === 'off' ? 0 : this.superResolution === 'gpu' ? 0.42 : 0.25;
     gl.uniform1f(this.uSrSharpen, srSharpen);
     // Smooth 4.5% (6% comfort mode) Soft Spatial Portal border around media/video.
     gl.uniform1f(this.uPortalFeather, this.comfortMode ? 0.06 : 0.045);

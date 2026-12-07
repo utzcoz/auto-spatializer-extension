@@ -133,9 +133,7 @@ describe('VideoPlaybackController and cross-page navigation resolution', () => {
     }
   }
 
-  function installFakeDom(
-    options: { url?: string; referrer?: string; historyLength?: number } = {},
-  ) {
+  function installFakeDom(options: { url?: string; referrer?: string; historyLength?: number } = {}) {
     Object.defineProperty(globalThis, 'HTMLElement', {
       configurable: true,
       writable: true,
@@ -171,7 +169,7 @@ describe('VideoPlaybackController and cross-page navigation resolution', () => {
     return { fakeBody, doc, assign, back };
   }
 
-  it('toggles play/pause, seeks by fraction/delta, and falls back to seek when no page navigation exists', () => {
+  it('toggles play/pause, seeks by fraction/delta, and falls back to seek without page navigation', () => {
     installFakeDom();
     const video = createFakeVideo({ paused: true, currentTime: 30, duration: 120 });
     const controller = new VideoPlaybackController(video);
@@ -211,7 +209,7 @@ describe('VideoPlaybackController and cross-page navigation resolution', () => {
     controller.dispose();
   });
 
-  it('finds and clicks global/player selectors (YouTube, Shorts, Bilibili) with pre-nav & replacement hooks', () => {
+  it('finds and clicks global/player selectors (YouTube, Shorts, Bilibili) with pre-nav hooks', () => {
     const { doc, fakeBody } = installFakeDom();
     const nextBtn = new FakeDomNode('BUTTON');
     nextBtn.className = 'ytp-next-button';
@@ -280,7 +278,8 @@ describe('VideoPlaybackController and cross-page navigation resolution', () => {
     const playlist = new FakeDomNode('DIV');
     playlist.className = 'playlist-panel';
     playlist.setMatches(
-      '.active, .on, .cur, .selected, [selected], [aria-current="true"], [aria-current="page"], [aria-selected="true"]',
+      '.active, .on, .cur, .selected, [selected], ' +
+        '[aria-current="true"], [aria-current="page"], [aria-selected="true"]',
       [curItem],
     );
     doc.setMatches('[class*="playlist" i]', [playlist]);
@@ -319,7 +318,7 @@ describe('VideoPlaybackController and cross-page navigation resolution', () => {
     controller.dispose();
   });
 
-  it('resolves cross-page rel links, rejects unsafe schemes, and falls back to same-origin history back', () => {
+  it('resolves cross-page rel links, rejects unsafe schemes, and falls back to same-origin history', () => {
     const { doc, fakeBody, assign, back } = installFakeDom({
       url: 'https://example.com/video-2',
       referrer: 'https://example.com/video-1',

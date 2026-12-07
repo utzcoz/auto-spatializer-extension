@@ -9,9 +9,7 @@ import {
 describe('detectPlatformKind', () => {
   it('classifies Linux, Windows, Android, and Android Quest User-Agents accurately', () => {
     expect(
-      detectPlatformKind(
-        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-      ),
+      detectPlatformKind('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'),
     ).toBe('linux');
     expect(
       detectPlatformKind(
@@ -21,12 +19,14 @@ describe('detectPlatformKind', () => {
     // Android Chrome UA includes "Linux; Android", so android must win over linux.
     expect(
       detectPlatformKind(
-        'Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36',
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 ' +
+          'Chrome/131.0.0.0 Mobile Safari/537.36',
       ),
     ).toBe('android');
     expect(
       detectPlatformKind(
-        'Mozilla/5.0 (Linux; Android 12; Quest 3) AppleWebKit/537.36 OculusBrowser/34.0 Chrome/128.0.0.0 VR Safari/537.36',
+        'Mozilla/5.0 (Linux; Android 12; Quest 3) AppleWebKit/537.36 ' +
+          'OculusBrowser/34.0 Chrome/128.0.0.0 VR Safari/537.36',
       ),
     ).toBe('android');
   });

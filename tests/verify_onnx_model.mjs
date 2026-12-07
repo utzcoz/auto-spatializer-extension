@@ -55,5 +55,6 @@ for (let i = 0; i < vals.length; i++) {
 }
 assert.ok(max - min > 0.01, `Expected non-constant depth output, got [${min}, ${max}]`);
 console.log(
-  `[PASS] Depth Anything V2 Q4 verified (${output.dims.join('x')}, range=[${min.toFixed(3)}, ${max.toFixed(3)}])`,
+  `[PASS] Depth Anything V2 Q4 verified (${output.dims.join('x')}, ` +
+    `range=[${min.toFixed(3)}, ${max.toFixed(3)}])`,
 );

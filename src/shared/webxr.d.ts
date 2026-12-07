@@ -98,10 +98,7 @@ interface XRSession extends EventTarget {
     type: 'select' | 'selectstart' | 'selectend' | 'squeeze' | 'squeezestart' | 'squeezeend',
     listener: (event: XRInputSourceEvent) => void,
   ): void;
-  addEventListener(
-    type: 'end' | 'visibilitychange' | 'inputsourceschange',
-    listener: () => void,
-  ): void;
+  addEventListener(type: 'end' | 'visibilitychange' | 'inputsourceschange', listener: () => void): void;
   addEventListener(type: string, listener: EventListenerOrEventListenerObject): void;
 }
 

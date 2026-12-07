@@ -57,7 +57,8 @@ const PLAYLIST_CONTAINER_SELECTORS = [
 ];
 
 const ACTIVE_ITEM_SELECTOR =
-  '.active, .on, .cur, .selected, [selected], [aria-current="true"], [aria-current="page"], [aria-selected="true"]';
+  '.active, .on, .cur, .selected, [selected], ' +
+  '[aria-current="true"], [aria-current="page"], [aria-selected="true"]';
 
 const WATCH_NEXT_REC_SELECTORS = [
   '#related a#thumbnail[href*="/watch?v="]',
@@ -69,8 +70,7 @@ const PREV_KEYWORDS = /\b(prev|previous|back|rewind)\b|上一[集首节段页P�
 const NEXT_KEYWORDS = /\b(next|forward|skip)\b|下一[集首节段页P个]/i;
 const EXPLICIT_PAGE_PREV_KEYWORDS =
   /^(prev|previous)(\s+(video|episode|part|chapter|page))?$|上一[集节段页P个]/i;
-const EXPLICIT_PAGE_NEXT_KEYWORDS =
-  /^next(\s+(video|episode|part|chapter|page))?$|下一[集节段页P个]/i;
+const EXPLICIT_PAGE_NEXT_KEYWORDS = /^next(\s+(video|episode|part|chapter|page))?$|下一[集节段页P个]/i;
 const SKIP_SECONDS_LABEL = /[-+]\s*\d+\s*s\b|\b\d+\s*seconds?\b/i;
 
 const TRACK_EVENTS: ReadonlyArray<keyof HTMLMediaElementEventMap> = [
@@ -231,20 +231,13 @@ export function findEligiblePageVideos(root?: ParentNode): HTMLVideoElement[] {
   });
 }
 
-function findKnownNavButton(
-  video: HTMLVideoElement,
-  direction: 'prev' | 'next',
-): HTMLElement | null {
+function findKnownNavButton(video: HTMLVideoElement, direction: 'prev' | 'next'): HTMLElement | null {
   const knownSelectors = direction === 'prev' ? KNOWN_PREV_SELECTORS : KNOWN_NEXT_SELECTORS;
   let ancestor: Element | null = video.parentElement;
   const docBody = typeof document !== 'undefined' ? document.body : null;
   const docEl = typeof document !== 'undefined' ? document.documentElement : null;
 
-  for (
-    let depth = 0;
-    depth < 8 && ancestor && ancestor !== docBody && ancestor !== docEl;
-    depth++
-  ) {
+  for (let depth = 0; depth < 8 && ancestor && ancestor !== docBody && ancestor !== docEl; depth++) {
     for (const sel of knownSelectors) {
       const candidate = safeQuerySelector(ancestor, sel);
       if (isUsableNavButton(candidate)) {
@@ -265,20 +258,13 @@ function findKnownNavButton(
   return null;
 }
 
-function findScopedPlayerNavButton(
-  video: HTMLVideoElement,
-  direction: 'prev' | 'next',
-): HTMLElement | null {
+function findScopedPlayerNavButton(video: HTMLVideoElement, direction: 'prev' | 'next'): HTMLElement | null {
   const keywordRegex = direction === 'prev' ? PREV_KEYWORDS : NEXT_KEYWORDS;
   let ancestor: Element | null = video.parentElement;
   const docBody = typeof document !== 'undefined' ? document.body : null;
   const docEl = typeof document !== 'undefined' ? document.documentElement : null;
 
-  for (
-    let depth = 0;
-    depth < 6 && ancestor && ancestor !== docBody && ancestor !== docEl;
-    depth++
-  ) {
+  for (let depth = 0; depth < 6 && ancestor && ancestor !== docBody && ancestor !== docEl; depth++) {
     const buttons = safeQuerySelectorAll(ancestor, 'button, a, [role="button"]');
     for (const candidate of buttons) {
       if (typeof candidate.contains === 'function' && candidate.contains(video)) {
@@ -304,10 +290,7 @@ function findScopedPlayerNavButton(
  * Searches the player's ancestors (plus global known player selectors) for a built-in
  * previous/next episode/track button.
  */
-export function findPlayerNavButton(
-  video: HTMLVideoElement,
-  direction: 'prev' | 'next',
-): HTMLElement | null {
+export function findPlayerNavButton(video: HTMLVideoElement, direction: 'prev' | 'next'): HTMLElement | null {
   return findKnownNavButton(video, direction) ?? findScopedPlayerNavButton(video, direction);
 }
 
@@ -346,8 +329,7 @@ function findPlaylistSiblingControl(direction: 'prev' | 'next'): HTMLElement | n
       let activeItem = safeQuerySelector(container, ACTIVE_ITEM_SELECTOR);
       if (!activeItem && currentHref) {
         const links = safeQuerySelectorAll(container, 'a[href]');
-        activeItem =
-          links.find((a) => resolveSafeHttpUrl(a.getAttribute?.('href')) === currentHref) ?? null;
+        activeItem = links.find((a) => resolveSafeHttpUrl(a.getAttribute?.('href')) === currentHref) ?? null;
       }
       if (!activeItem) {
         continue;
@@ -397,8 +379,7 @@ function findPageLevelNavTarget(
     }
   }
 
-  const explicitRegex =
-    direction === 'prev' ? EXPLICIT_PAGE_PREV_KEYWORDS : EXPLICIT_PAGE_NEXT_KEYWORDS;
+  const explicitRegex = direction === 'prev' ? EXPLICIT_PAGE_PREV_KEYWORDS : EXPLICIT_PAGE_NEXT_KEYWORDS;
   for (const candidate of safeQuerySelectorAll(document, 'a, button, [role="button"]')) {
     if (!isUsableNavButton(candidate)) {
       continue;
@@ -547,9 +528,7 @@ export class VideoPlaybackController {
     const currentTime = Number.isFinite(rawCurrent) && rawCurrent > 0 ? rawCurrent : 0;
     const canSeek =
       finiteDuration > 0 ||
-      (v.seekable &&
-        v.seekable.length > 0 &&
-        Number.isFinite(v.seekable.end(v.seekable.length - 1)));
+      (v.seekable && v.seekable.length > 0 && Number.isFinite(v.seekable.end(v.seekable.length - 1)));
     return {
       hasVideo: true,
       paused: v.paused || v.ended,

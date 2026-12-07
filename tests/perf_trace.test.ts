@@ -46,15 +46,10 @@ describe('perf_trace', () => {
     const clearMarksSpy = vi.spyOn(performance, 'clearMarks');
     const clearMeasuresSpy = vi.spyOn(performance, 'clearMeasures');
 
-    const res = await traceAsync(
-      'AS:ort.sessionRun',
-      'AutoSpatializer: Inference',
-      async () => 'ok',
-      [
-        ['backend', 'wasm'],
-        ['width', 252],
-      ],
-    );
+    const res = await traceAsync('AS:ort.sessionRun', 'AutoSpatializer: Inference', async () => 'ok', [
+      ['backend', 'wasm'],
+      ['width', 252],
+    ]);
     expect(res).toBe('ok');
 
     expect(markSpy).toHaveBeenCalledTimes(1);
@@ -80,8 +75,8 @@ describe('perf_trace', () => {
     expect(markSpy).toHaveBeenCalledTimes(2);
     expect(markSpy.mock.calls[1][0]).toBe('AS:page.snap');
     expect(
-      (markSpy.mock.calls[1][1] as { detail?: { devtools?: { dataType?: string } } })?.detail
-        ?.devtools?.dataType,
+      (markSpy.mock.calls[1][1] as { detail?: { devtools?: { dataType?: string } } })?.detail?.devtools
+        ?.dataType,
     ).toBe('marker');
   });
 

@@ -95,7 +95,7 @@ describe('normalizeDepthMap', () => {
     expect(step2.depthU8[0]).toBeGreaterThan(Math.round(0.2 * 255));
   });
 
-  it('stabilizes temporal bounds across small flicker, resets on scene cuts, and smooths patch ripples', () => {
+  it('stabilizes temporal bounds across flicker, resets on scene cuts, and smooths patch ripples', () => {
     // 1. Small perturbation in lo/hi should be damped via bounds stabilization
     const shotA = new Float32Array(100);
     for (let i = 0; i < 100; i++) shotA[i] = 10 + i * 0.8;
@@ -238,12 +238,13 @@ describe('RGB-guided temporal EMA, scene cuts, and 16-bit depth packing', () => 
       luma: luma2,
     });
     expect(r2.sceneCut).toBe(false);
-    // Moving RGB pixel snaps immediately to 1.0 (zero residual ghost) while static pixel stays locked (< 0.01 drift).
+    // Moving RGB pixel snaps immediately to 1.0 (zero residual ghost) while static pixel
+    // stays locked (< 0.01 drift).
     expect(r2.nextState.smoothed[1]).toBeCloseTo(1.0, 4);
     expect(Math.abs(r2.nextState.smoothed[0] - r1.nextState.smoothed[0])).toBeLessThan(0.01);
   });
 
-  it('eliminates residual previous-frame depth on hue-only changes (same luma) via full 3-channel RGB', () => {
+  it('eliminates residual depth on hue-only changes (same luma) via full 3-channel RGB', () => {
     const w = 10;
     const h = 10;
     const n = w * h;
@@ -331,7 +332,7 @@ describe('RGB-guided temporal EMA, scene cuts, and 16-bit depth packing', () => 
     expect(Math.abs(unpacked[128] - r2.nextState.smoothed[128])).toBeLessThan(1e-4);
   });
 
-  it('snaps departing foreground silhouette to background in 1 frame even over matching-color background', () => {
+  it('snaps departing foreground silhouette in 1 frame even over matching-color background', () => {
     const w = 16;
     const h = 16;
     const n = w * h;

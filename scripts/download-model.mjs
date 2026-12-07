@@ -6,8 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const MODELS_DIR = join(ROOT, 'models');
-const BASE_URL =
-  'https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/resolve/main/onnx';
+const BASE_URL = 'https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/resolve/main/onnx';
 
 const FILES = [
   { name: 'model_q4.onnx', minBytes: 100 * 1024 },

@@ -529,11 +529,7 @@ export class MediaDetector {
     this.resizeObserver.observe(media.element);
   }
 
-  private isMediaEligible(
-    media: DetectedMedia,
-    rect: DOMRect,
-    style: CSSStyleDeclaration,
-  ): boolean {
+  private isMediaEligible(media: DetectedMedia, rect: DOMRect, style: CSSStyleDeclaration): boolean {
     if (
       style.display === 'none' ||
       style.visibility === 'hidden' ||

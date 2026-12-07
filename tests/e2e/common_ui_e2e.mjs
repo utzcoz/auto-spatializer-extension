@@ -45,7 +45,8 @@ function findChromeBinary() {
     }
   }
   throw new Error(
-    `Could not find Chrome/Chromium binary. Set CHROME_BIN. Checked: ${candidates.filter(Boolean).join(', ')}`,
+    `Could not find Chrome/Chromium binary. Set CHROME_BIN. ` +
+      `Checked: ${candidates.filter(Boolean).join(', ')}`,
   );
 }
 
@@ -97,10 +98,7 @@ async function run() {
     fs.existsSync(path.join(MODELS_DIR, 'model_q4.onnx')),
     'Missing local models/model_q4.onnx; run npm run download-model first.',
   );
-  assert(
-    fs.existsSync(path.join(DIST_DIR, 'manifest.json')),
-    'Missing dist/; run npm run build first.',
-  );
+  assert(fs.existsSync(path.join(DIST_DIR, 'manifest.json')), 'Missing dist/; run npm run build first.');
 
   const server = http.createServer((req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -112,8 +110,10 @@ async function run() {
     if (urlPath === '/video-page-1.html' || urlPath === '/video-page-2.html') {
       const isPage2 = urlPath === '/video-page-2.html';
       const rel = isPage2
-        ? '<link rel="prev" href="/video-page-1.html" /><a rel="prev" id="nav-prev" href="/video-page-1.html">Previous Video</a>'
-        : '<link rel="next" href="/video-page-2.html" /><a rel="next" id="nav-next" href="/video-page-2.html">Next Video</a>';
+        ? '<link rel="prev" href="/video-page-1.html" />' +
+          '<a rel="prev" id="nav-prev" href="/video-page-1.html">Previous Video</a>'
+        : '<link rel="next" href="/video-page-2.html" />' +
+          '<a rel="next" id="nav-next" href="/video-page-2.html">Next Video</a>';
       const color = isPage2 ? '#2563eb' : '#16a34a';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!DOCTYPE html>
@@ -123,7 +123,10 @@ async function run() {
     <h1 id="page-title">Video Page ${isPage2 ? '2' : '1'}</h1>
     ${rel}
     <div style="margin-top:16px;">
-      <video id="page-video" width="640" height="360" autoplay muted loop playsinline style="display:block; background:#000;"></video>
+      <video
+        id="page-video" width="640" height="360" autoplay muted loop playsinline
+        style="display:block; background:#000;"
+      ></video>
     </div>
     <script>
       const canvas = document.createElement('canvas');
@@ -223,7 +226,9 @@ async function run() {
     await cdp.send(
       'Runtime.evaluate',
       {
-        expression: `chrome.storage.local.set({ enabled: true, settingsVersion: 9, depthModel: 'v2-small-q4', modelBaseUrl: ${JSON.stringify(`${baseUrl}/models`)} })`,
+        expression:
+          `chrome.storage.local.set({ enabled: true, settingsVersion: 9, ` +
+          `depthModel: 'v2-small-q4', modelBaseUrl: ${JSON.stringify(`${baseUrl}/models`)} })`,
         awaitPromise: true,
       },
       setupSession,
@@ -359,11 +364,7 @@ async function run() {
 
     async function clickPageSelector(selector, sess = pageSession) {
       const { root } = await cdp.send('DOM.getDocument', { depth: 1 }, sess);
-      const { nodeId } = await cdp.send(
-        'DOM.querySelector',
-        { nodeId: root.nodeId, selector },
-        sess,
-      );
+      const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector }, sess);
       assert(nodeId > 0, `Selector not found: ${selector}`);
       await clickNode(nodeId, sess);
     }
@@ -395,11 +396,7 @@ async function run() {
       assert.equal(s.overlays.length, 1);
       await clickNode(s.overlays[0].exitNodeId, sess);
       await sleep(350);
-      assert.equal(
-        (await inspectExtensionDom(sess)).overlays.length,
-        0,
-        'Overlay remained open after Exit',
-      );
+      assert.equal((await inspectExtensionDom(sess)).overlays.length, 0, 'Overlay remained open after Exit');
     }
 
     // =========================================================================
@@ -410,7 +407,8 @@ async function run() {
     assert.equal(
       initDom.detectorButtons.length,
       3,
-      `Expected exactly 3 visible buttons (video, product img, slide 1), got ${initDom.detectorButtons.length}: ${JSON.stringify(initDom.detectorButtons)}`,
+      `Expected exactly 3 visible buttons (video, product img, slide 1), ` +
+        `got ${initDom.detectorButtons.length}: ${JSON.stringify(initDom.detectorButtons)}`,
     );
 
     await clickPageSelector('#nav-search');
@@ -433,7 +431,8 @@ async function run() {
     const formStatus = await evalPage(`document.getElementById('form-status').textContent`);
     assert.equal(formStatus, 'Saved: Great relief | 12 chars | sub=true');
     console.log(
-      '  [PASS] Suite A passed (3 valid buttons, 0 false positives on avatar/logo/gradient/hidden, nav & form responsive)',
+      '  [PASS] Suite A passed (3 valid buttons, 0 false positives on ' +
+        'avatar/logo/gradient/hidden, nav & form responsive)',
     );
 
     // =========================================================================
@@ -448,9 +447,7 @@ async function run() {
     await clickPageSelector('#player-play-btn');
     assert.equal(await evalPage(`document.getElementById('player-video').paused`), false);
 
-    const videoBtn = (await inspectExtensionDom()).detectorButtons.find((b) =>
-      b.title.includes('video'),
-    );
+    const videoBtn = (await inspectExtensionDom()).detectorButtons.find((b) => b.title.includes('video'));
     assert(videoBtn, 'Missing 3D WebXR button over shielded video player');
     await clickNode(videoBtn.nodeId);
     let ov = await waitForOverlayDepthReady();
@@ -504,9 +501,7 @@ async function run() {
     assert.equal(await evalPage(`document.getElementById('like-count').textContent`), '1');
     assert.equal(await evalPage(`document.getElementById('cart-btn').textContent`), 'In Cart');
 
-    const productBtn = (await inspectExtensionDom()).detectorButtons.find((b) =>
-      b.title.includes('img'),
-    );
+    const productBtn = (await inspectExtensionDom()).detectorButtons.find((b) => b.title.includes('img'));
     await clickNode(productBtn.nodeId);
     await waitForOverlayDepthReady();
     // Spatializing a non-video image mutes unmuted background video/audio until Exit
@@ -520,20 +515,13 @@ async function run() {
 
     await clickPageSelector('#carousel-next');
     await sleep(450);
-    assert.equal(
-      await evalPage(`document.getElementById('carousel-indicator').textContent`),
-      'Slide 2 / 2',
-    );
-    const slideBtns = (await inspectExtensionDom()).detectorButtons.filter((b) =>
-      b.title.includes('img'),
-    );
+    assert.equal(await evalPage(`document.getElementById('carousel-indicator').textContent`), 'Slide 2 / 2');
+    const slideBtns = (await inspectExtensionDom()).detectorButtons.filter((b) => b.title.includes('img'));
     assert.equal(slideBtns.length, 2, 'Expected product img + Carousel Slide 2 buttons');
     await clickNode(slideBtns[1].nodeId);
     await waitForOverlayDepthReady();
     await exitViaButton();
-    console.log(
-      '  [PASS] Suite C passed (like/cart state intact, carousel slide 2 detected & spatialized)',
-    );
+    console.log('  [PASS] Suite C passed (like/cart state intact, carousel slide 2 detected & spatialized)');
 
     // =========================================================================
     // SUITE D: Modal Lightbox, Hidden Tab, <details> Accordion & Scroll Clamping
@@ -578,17 +566,12 @@ async function run() {
     await waitForOverlayDepthReady();
     await exitViaButton();
 
-    await evalPage(
-      `document.getElementById('accordion-media').scrollIntoView({ block: 'center' })`,
-    );
+    await evalPage(`document.getElementById('accordion-media').scrollIntoView({ block: 'center' })`);
     await sleep(150);
     await clickPageSelector('#accordion-summary');
     await sleep(450);
     const accordionBtns = (await inspectExtensionDom()).detectorButtons;
-    assert(
-      accordionBtns.length >= 4,
-      'Expected bonus <details> accordion <img> to get a 3D WebXR button',
-    );
+    assert(accordionBtns.length >= 4, 'Expected bonus <details> accordion <img> to get a 3D WebXR button');
 
     // Resize shorter viewport & scroll to verify sticky/viewport button clamping
     await cdp.send(
@@ -613,7 +596,8 @@ async function run() {
     await evalPage(`document.getElementById('floating-popover').hidden = true`);
     await sleep(250);
     console.log(
-      `  [PASS] Suite D passed (modal, hidden tab, <details>, and ${scrolledBtns.length} scrolled media buttons)`,
+      `  [PASS] Suite D passed (modal, hidden tab, <details>, ` +
+        `and ${scrolledBtns.length} scrolled media buttons)`,
     );
 
     // =========================================================================
@@ -633,32 +617,29 @@ async function run() {
     await cdp.send(
       'Runtime.evaluate',
       {
-        expression: `(() => { const el = document.getElementById('enabled'); el.checked = false; el.dispatchEvent(new Event('change', { bubbles: true })); })()`,
+        expression:
+          "(() => { const el = document.getElementById('enabled'); el.checked = false; " +
+          "el.dispatchEvent(new Event('change', { bubbles: true })); })()",
       },
       popupSession,
     );
     await sleep(350);
     const disabledDom = await inspectExtensionDom();
-    assert.equal(
-      disabledDom.detectorButtons.length,
-      0,
-      'Disabling in popup must hide all 3D WebXR buttons',
-    );
+    assert.equal(disabledDom.detectorButtons.length, 0, 'Disabling in popup must hide all 3D WebXR buttons');
 
     // Re-enable extension from popup UI -> verify buttons restore live
     await cdp.send(
       'Runtime.evaluate',
       {
-        expression: `(() => { const el = document.getElementById('enabled'); el.checked = true; el.dispatchEvent(new Event('change', { bubbles: true })); })()`,
+        expression:
+          "(() => { const el = document.getElementById('enabled'); el.checked = true; " +
+          "el.dispatchEvent(new Event('change', { bubbles: true })); })()",
       },
       popupSession,
     );
     await sleep(350);
     const enabledDom = await inspectExtensionDom();
-    assert(
-      enabledDom.detectorButtons.length > 0,
-      'Re-enabling in popup must restore 3D WebXR buttons',
-    );
+    assert(enabledDom.detectorButtons.length > 0, 'Re-enabling in popup must restore 3D WebXR buttons');
     await cdp.send('Target.closeTarget', { targetId: popupTarget.targetId });
     console.log('  [PASS] Suite E passed (Popup enable/disable updates live tab UI immediately)');
 
@@ -667,9 +648,7 @@ async function run() {
     // =========================================================================
     console.log('\n--- Suite F: Split Incognito Mode Support ---');
     const preIncogTargets = await cdp.send('Target.getTargets');
-    const normalPageInfo = preIncogTargets.targetInfos.find(
-      (t) => t.targetId === pageTarget.targetId,
-    );
+    const normalPageInfo = preIncogTargets.targetInfos.find((t) => t.targetId === pageTarget.targetId);
     const normalContextId = normalPageInfo?.browserContextId;
     await cdp.send('Target.closeTarget', { targetId: pageTarget.targetId });
 
@@ -759,11 +738,7 @@ async function run() {
       }
     }
 
-    assert.equal(
-      runtimeErrors.length,
-      0,
-      `Unexpected runtime exceptions: ${JSON.stringify(runtimeErrors)}`,
-    );
+    assert.equal(runtimeErrors.length, 0, `Unexpected runtime exceptions: ${JSON.stringify(runtimeErrors)}`);
 
     // =========================================================================
     // SUITE G: Cross-Page Video Next / Prev Navigation & Auto-Resume
@@ -837,9 +812,7 @@ async function run() {
       '  [PASS] Suite G passed (cross-page Next -> video-page-2 -> Prev -> video-page-1 with auto-resume)',
     );
 
-    console.log(
-      '\n[ALL COMMON UI & INCOGNITO E2E SUITES PASSED] 0 runtime errors across all 7 suites.',
-    );
+    console.log('\n[ALL COMMON UI & INCOGNITO E2E SUITES PASSED] 0 runtime errors across all 7 suites.');
   } finally {
     cdp.close();
     chrome.kill('SIGKILL');

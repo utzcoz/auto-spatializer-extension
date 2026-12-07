@@ -4,10 +4,7 @@ const CLIPPING_OVERFLOW = new Set(['hidden', 'clip', 'scroll', 'auto']);
 const INTERACTIVE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'A']);
 
 export function isOwnExtensionElement(el: Element): boolean {
-  return (
-    el.hasAttribute('data-auto-spatializer-host') ||
-    el.hasAttribute('data-auto-spatializer-overlay')
-  );
+  return el.hasAttribute('data-auto-spatializer-host') || el.hasAttribute('data-auto-spatializer-overlay');
 }
 
 function getParentCrossingShadow(el: Element): Element | null {
@@ -186,11 +183,7 @@ export function isPointOccludedByUnrelatedLayer(
   const isVideoTarget = el instanceof HTMLVideoElement;
   const elAncestors = new Set<Element>();
   let curEl: Element | null = el;
-  for (
-    let i = 0;
-    i < 32 && curEl && curEl !== document.body && curEl !== document.documentElement;
-    i++
-  ) {
+  for (let i = 0; i < 32 && curEl && curEl !== document.body && curEl !== document.documentElement; i++) {
     elAncestors.add(curEl);
     curEl = getParentCrossingShadow(curEl);
   }
@@ -228,12 +221,7 @@ export function isPointOccludedByUnrelatedLayer(
     if (isModalLike) {
       hasModalOverlay = true;
     }
-    if (
-      isModalLike ||
-      style.position === 'fixed' ||
-      style.position === 'sticky' ||
-      bgAlpha >= 0.8
-    ) {
+    if (isModalLike || style.position === 'fixed' || style.position === 'sticky' || bgAlpha >= 0.8) {
       hasOpaqueOrFloatingOverlay = true;
     }
 

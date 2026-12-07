@@ -281,8 +281,7 @@ async function init(): Promise<void> {
   const onControlChange = () => {
     const previewMode = previewSelect.value as PreviewMode;
     const depthPreset = (depthPresetSelect?.value ?? settings.depthPreset) as DepthPreset;
-    const superResolution = (srModeSelect?.value ??
-      settings.superResolution) as SuperResolutionMode;
+    const superResolution = (srModeSelect?.value ?? settings.superResolution) as SuperResolutionMode;
     const depthScale = Number(depthInput.value);
     const curvature = Number(curveInput.value);
     const convergence = Number(convInput.value);

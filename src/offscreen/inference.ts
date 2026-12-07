@@ -401,7 +401,9 @@ async function runDepthInference(
       effectiveMaxDim = resolveEffectiveMaxDim(maxDim, backend, isVideo);
       const cacheKey = isVideo
         ? null
-        : `${effectiveModelId}:${backend}:${effectiveMaxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
+        : [effectiveModelId, backend, effectiveMaxDim, imageDataUrl.length, hashDataUrl(imageDataUrl)].join(
+            ':',
+          );
       if (cacheKey) {
         const hit = staticDepthCache.get(cacheKey);
         if (hit) {
@@ -556,9 +558,7 @@ async function runDepthInference(
         const outName =
           activeBackend === backend
             ? outputName
-            : (await getSession(modelBaseUrl, modelId)).session.outputNames.includes(
-                  'predicted_depth',
-                )
+            : (await getSession(modelBaseUrl, modelId)).session.outputNames.includes('predicted_depth')
               ? 'predicted_depth'
               : ((await getSession(modelBaseUrl, modelId)).session.outputNames[0] ?? outputName);
         outTensor = outputs[outName] ?? outputs[outputName];
@@ -618,8 +618,7 @@ async function runDepthInference(
               }
               if (mf.multiFrameMsWindow.length >= 4) {
                 const avgMfMs =
-                  mf.multiFrameMsWindow.reduce((sum, v) => sum + v, 0) /
-                  mf.multiFrameMsWindow.length;
+                  mf.multiFrameMsWindow.reduce((sum, v) => sum + v, 0) / mf.multiFrameMsWindow.length;
                 if (avgMfMs > 78) {
                   mf.disabledForSession = true;
                 }
@@ -642,7 +641,13 @@ async function runDepthInference(
       traceEnd(encSpan);
 
       if (!isVideo) {
-        const activeKey = `${modelId}:${activeBackend}:${effectiveMaxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
+        const activeKey = [
+          effectiveModelId,
+          activeBackend,
+          effectiveMaxDim,
+          imageDataUrl.length,
+          hashDataUrl(imageDataUrl),
+        ].join(':');
         staticDepthCache.delete(activeKey);
         staticDepthCache.set(activeKey, { width, height, depthBase64, depth16Base64 });
         if (staticDepthCache.size > MAX_STATIC_DEPTH_CACHE_ENTRIES) {
@@ -664,8 +669,7 @@ async function runDepthInference(
         }
         const nowMs = performance.now();
         if (webgpuVideoMsWindow.length >= 4 && nowMs - lastAdaptiveResizeAt >= 6_000) {
-          const avgMs =
-            webgpuVideoMsWindow.reduce((sum, v) => sum + v, 0) / webgpuVideoMsWindow.length;
+          const avgMs = webgpuVideoMsWindow.reduce((sum, v) => sum + v, 0) / webgpuVideoMsWindow.length;
           if (avgMs > 75 && adaptiveWebgpuVideoMaxDim > 210) {
             adaptiveWebgpuVideoMaxDim = Math.max(210, adaptiveWebgpuVideoMaxDim - 28);
             webgpuVideoMsWindow.length = 0;
@@ -832,10 +836,7 @@ async function getSrSession(
           }
         } catch (err) {
           webgpuFailedModels.add(srWebgpuKey);
-          console.warn(
-            `[AutoSpatializer] WebGPU ${spec.shortLabel} init failed, falling back to WASM:`,
-            err,
-          );
+          console.warn(`[AutoSpatializer] WebGPU ${spec.shortLabel} init failed, falling back to WASM:`, err);
         }
       }
 
@@ -859,11 +860,7 @@ async function getSrSession(
   return srSessionPromise;
 }
 
-async function rgbaToJpegDataUrl(
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-): Promise<string> {
+async function rgbaToJpegDataUrl(rgba: Uint8ClampedArray, width: number, height: number): Promise<string> {
   if (!srOutCanvas || !srOutCtx) {
     srOutCanvas = new OffscreenCanvas(width, height);
     srOutCtx = srOutCanvas.getContext('2d');
@@ -895,8 +892,7 @@ async function runSuperResolution(
     try {
       let { session, backend, spec } = await getSrSession(srModelBaseUrl, srModelId);
       activeBackend = backend;
-      const defaultMax =
-        backend === 'webgpu' ? (spec.scale === 4 ? 448 : 768) : spec.scale === 4 ? 256 : 384;
+      const defaultMax = backend === 'webgpu' ? (spec.scale === 4 ? 448 : 768) : spec.scale === 4 ? 256 : 384;
       const maxDim = Math.min(defaultMax, payload.maxDim ?? defaultMax);
       const cacheKey = `${spec.id}:${backend}:${maxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
       const cached = staticSrCache.get(cacheKey);
@@ -1097,10 +1093,7 @@ async function runSuperResolution(
   }
 }
 
-async function handleGetSrModelStatus(
-  srModelBaseUrl?: string,
-  srModel?: SrModelId,
-): Promise<ModelStatus> {
+async function handleGetSrModelStatus(srModelBaseUrl?: string, srModel?: SrModelId): Promise<ModelStatus> {
   const spec = getSrModelSpec(srModel);
   const key = `${spec.id}|${srModelBaseUrl?.trim() || DEFAULT_SR_MODEL_BASE_URL}`;
   if (loadedSrKey !== key || srModelStatus.state === 'idle' || srModelStatus.state === 'error') {
@@ -1113,10 +1106,7 @@ async function handleGetSrModelStatus(
   return srModelStatus;
 }
 
-async function handleGetModelStatus(
-  modelBaseUrl?: string,
-  depthModel?: DepthModelId,
-): Promise<ModelStatus> {
+async function handleGetModelStatus(modelBaseUrl?: string, depthModel?: DepthModelId): Promise<ModelStatus> {
   const spec = getDepthModelSpec(depthModel);
   const key = `${spec.id}|${modelBaseUrl?.trim() || DEFAULT_MODEL_BASE_URL}`;
   if (loadedDepthKey !== key || modelStatus.state === 'idle' || modelStatus.state === 'error') {
@@ -1139,8 +1129,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   const modelBaseUrl = typeof message.modelBaseUrl === 'string' ? message.modelBaseUrl : undefined;
-  const srModelBaseUrl =
-    typeof message.srModelBaseUrl === 'string' ? message.srModelBaseUrl : undefined;
+  const srModelBaseUrl = typeof message.srModelBaseUrl === 'string' ? message.srModelBaseUrl : undefined;
   const depthModel =
     typeof message.depthModel === 'string' ? (message.depthModel as DepthModelId) : undefined;
   const srModel = typeof message.srModel === 'string' ? (message.srModel as SrModelId) : undefined;

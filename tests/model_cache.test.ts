@@ -88,7 +88,7 @@ describe('model_cache', () => {
     await expect(fetchWithCache('https://example.test/fail.onnx')).rejects.toThrow('HTTP 503');
   });
 
-  it('falls back cleanly to in-memory cache when CacheStorage throws SecurityError in Incognito', async () => {
+  it('falls back to in-memory cache when CacheStorage throws SecurityError in Incognito', async () => {
     vi.stubGlobal('caches', {
       open: async () => {
         throw new DOMException('CacheStorage unavailable', 'SecurityError');
@@ -117,7 +117,7 @@ describe('model_cache', () => {
     expect(await isModelCached(baseUrl)).toBe(false);
   });
 
-  it('resolves Depth Anything V3, V2 FP16/Base/Large, and Swin2SR-4x/APISR profiles with V3-Small default and mirror 404 fallback', async () => {
+  it('resolves V3/V2 and Swin2SR/APISR profiles with V3-Small default and 404 fallback', async () => {
     installMockCaches();
     expect(DEFAULT_DEPTH_MODEL_ID).toBe('v3-small');
     expect(DEFAULT_SR_MODEL_ID).toBe('swin2sr-realworld-4x');
@@ -129,12 +129,8 @@ describe('model_cache', () => {
     expect(DEPTH_MODEL_CATALOG['v3-base'].approxMB).toBeGreaterThan(390);
     expect(getModelUrls(undefined, 'v2-small-fp16').graphFile).toBe('model_fp16.onnx');
     expect(getModelUrls(undefined, 'v2-base-q4f16').dataFile).toBe('model_q4f16.onnx_data');
-    expect(getModelUrls(undefined, 'v2-base-fp16').graphUrl).toContain(
-      'depth-anything-v2-base-ONNX',
-    );
-    expect(getModelUrls(undefined, 'v2-large-q4f16').graphUrl).toContain(
-      'depth-anything-v2-large-ONNX',
-    );
+    expect(getModelUrls(undefined, 'v2-base-fp16').graphUrl).toContain('depth-anything-v2-base-ONNX');
+    expect(getModelUrls(undefined, 'v2-large-q4f16').graphUrl).toContain('depth-anything-v2-large-ONNX');
     expect(DEPTH_MODEL_CATALOG['v2-base-fp16'].approxMB).toBeGreaterThan(180);
     expect(DEPTH_MODEL_CATALOG['v2-large-q4f16'].approxMB).toBeGreaterThan(225);
 
@@ -173,8 +169,7 @@ describe('model_cache', () => {
     expect(getModelUrls(undefined, 'v3-small-q8').dataUrl).toBe('');
 
     const fetchMock = vi.fn(
-      async () =>
-        new Response(new Uint8Array([11, 22, 33, 44]), { headers: { 'Content-Length': '4' } }),
+      async () => new Response(new Uint8Array([11, 22, 33, 44]), { headers: { 'Content-Length': '4' } }),
     );
     vi.stubGlobal('fetch', fetchMock);
 
@@ -192,13 +187,9 @@ describe('model_cache', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('auto-promotes default v3-small to v3-small-fp16 on shader-f16 WebGPU while respecting custom mirrors and fallbacks', () => {
-    expect(resolveOptimalDepthModelId('v3-small', { supportsWebGpuF16: true })).toBe(
-      'v3-small-fp16',
-    );
-    expect(resolveOptimalDepthModelId(undefined, { supportsWebGpuF16: true })).toBe(
-      'v3-small-fp16',
-    );
+  it('auto-promotes v3-small to v3-small-fp16 on shader-f16 WebGPU with mirror/fallback safety', () => {
+    expect(resolveOptimalDepthModelId('v3-small', { supportsWebGpuF16: true })).toBe('v3-small-fp16');
+    expect(resolveOptimalDepthModelId(undefined, { supportsWebGpuF16: true })).toBe('v3-small-fp16');
     expect(resolveOptimalDepthModelId('v3-small', { supportsWebGpuF16: false })).toBe('v3-small');
     expect(
       resolveOptimalDepthModelId('v3-small', {
@@ -212,8 +203,6 @@ describe('model_cache', () => {
         requestedBaseUrl: 'https://custom-mirror.internal/models',
       }),
     ).toBe('v3-small');
-    expect(resolveOptimalDepthModelId('v2-small-q4', { supportsWebGpuF16: true })).toBe(
-      'v2-small-q4',
-    );
+    expect(resolveOptimalDepthModelId('v2-small-q4', { supportsWebGpuF16: true })).toBe('v2-small-q4');
   });
 });

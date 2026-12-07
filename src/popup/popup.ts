@@ -36,9 +36,7 @@ const curveEl = document.getElementById('curve') as HTMLInputElement;
 const convEl = document.getElementById('conv') as HTMLInputElement;
 const distanceEl = document.getElementById('distance') as HTMLInputElement;
 const comfortEl = document.getElementById('comfort') as HTMLInputElement;
-const temporalMultiFrameEl = document.getElementById(
-  'temporal-multi-frame',
-) as HTMLInputElement | null;
+const temporalMultiFrameEl = document.getElementById('temporal-multi-frame') as HTMLInputElement | null;
 const gemmaEl = document.getElementById('gemma-tune') as HTMLInputElement;
 const ollamaUrlEl = document.getElementById('ollama-endpoint') as HTMLInputElement;
 const ollamaModelEl = document.getElementById('ollama-model') as HTMLInputElement;
@@ -50,22 +48,19 @@ const clearBtn = document.getElementById('clear-cache') as HTMLButtonElement;
 const incognitoStatusEl = document.getElementById('incognito-status') as HTMLDivElement | null;
 
 function updateModelHeadings(): void {
-  const depthSpec = getDepthModelSpec(
-    (depthModelEl?.value ?? DEFAULT_DEPTH_MODEL_ID) as DepthModelId,
-  );
+  const depthSpec = getDepthModelSpec((depthModelEl?.value ?? DEFAULT_DEPTH_MODEL_ID) as DepthModelId);
   const srSpec = getSrModelSpec((srModelEl?.value ?? DEFAULT_SR_MODEL_ID) as SrModelId);
   if (depthModelHeadingEl) {
     depthModelHeadingEl.textContent = `Depth Model Cache (~${Math.round(depthSpec.approxMB)} MB)`;
   }
   if (srModelHeadingEl) {
-    srModelHeadingEl.textContent = `AI SR Model (~${srSpec.approxMB >= 20 ? Math.round(srSpec.approxMB) : srSpec.approxMB.toFixed(1)} MB)`;
+    const srSizeLabel = srSpec.approxMB >= 20 ? Math.round(srSpec.approxMB) : srSpec.approxMB.toFixed(1);
+    srModelHeadingEl.textContent = `AI SR Model (~${srSizeLabel} MB)`;
   }
 }
 
 async function refreshModelStatus(): Promise<void> {
-  const depthSpec = getDepthModelSpec(
-    (depthModelEl?.value ?? DEFAULT_DEPTH_MODEL_ID) as DepthModelId,
-  );
+  const depthSpec = getDepthModelSpec((depthModelEl?.value ?? DEFAULT_DEPTH_MODEL_ID) as DepthModelId);
   const srSpec = getSrModelSpec((srModelEl?.value ?? DEFAULT_SR_MODEL_ID) as SrModelId);
   updateModelHeadings();
   try {
@@ -123,8 +118,7 @@ async function init(): Promise<void> {
   gemmaEl.checked = settings.gemmaAutoTune;
   ollamaUrlEl.value = settings.ollamaEndpoint;
   ollamaModelEl.value = settings.ollamaModel;
-  modelBaseUrlEl.value =
-    settings.modelBaseUrl === DEFAULT_MODEL_BASE_URL ? '' : settings.modelBaseUrl;
+  modelBaseUrlEl.value = settings.modelBaseUrl === DEFAULT_MODEL_BASE_URL ? '' : settings.modelBaseUrl;
   if (perfettoEl) {
     perfettoEl.checked = settings.perfettoTracing;
   }

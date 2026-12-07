@@ -429,20 +429,14 @@ export function normalizeDepthMap(
   const curP75 = sampleView[(sampleCount * 0.75) | 0] ?? curMed;
   const curHi = sampleView[Math.max(0, Math.ceil(sampleCount * 0.98) - 1)] ?? curLo;
   const curRange = curHi - curLo;
-  const curMedNorm =
-    curRange > 1e-6 ? Math.max(0.2, Math.min(0.8, (curMed - curLo) * (1 / curRange))) : 0.5;
-  const curIqrNorm =
-    curRange > 1e-6 ? Math.max(0.1, Math.min(0.9, (curP75 - curP25) * (1 / curRange))) : 0.5;
+  const curMedNorm = curRange > 1e-6 ? Math.max(0.2, Math.min(0.8, (curMed - curLo) * (1 / curRange))) : 0.5;
+  const curIqrNorm = curRange > 1e-6 ? Math.max(0.1, Math.min(0.9, (curP75 - curP25) * (1 / curRange))) : 0.5;
 
   const smoothed = new Float32Array(count);
   const depthU8 = new Uint8Array(count);
   const depth16 = new Uint8Array(count * 2);
   let useEma = Boolean(
-    prevState &&
-      prevState.width === width &&
-      prevState.height === height &&
-      emaAlpha > 0 &&
-      emaAlpha < 1,
+    prevState && prevState.width === width && prevState.height === height && emaAlpha > 0 && emaAlpha < 1,
   );
   let sceneCut = false;
   const enhanceSubjects = Boolean(options?.enhanceSubjects);
@@ -450,9 +444,7 @@ export function normalizeDepthMap(
   const spatialSmooth = Boolean(options?.spatialSmooth);
   const curRgb = options?.rgb && options.rgb.length === count * 3 ? options.rgb : undefined;
   const prevRgb =
-    useEma && curRgb && prevState?.rgb && prevState.rgb.length === count * 3
-      ? prevState.rgb
-      : undefined;
+    useEma && curRgb && prevState?.rgb && prevState.rgb.length === count * 3 ? prevState.rgb : undefined;
   const curLuma = options?.luma && options.luma.length === count ? options.luma : undefined;
   const prevLuma =
     useEma && !curRgb && curLuma && prevState?.luma && prevState.luma.length === count

@@ -11,11 +11,7 @@ export type DepthModelId =
   | 'v2-base-q4f16'
   | 'v2-base-fp16'
   | 'v2-large-q4f16';
-export type SrModelId =
-  | 'apisr-2x'
-  | 'swin2sr-realworld-4x'
-  | 'swin2sr-classical-2x'
-  | 'swin2sr-light-2x';
+export type SrModelId = 'apisr-2x' | 'swin2sr-realworld-4x' | 'swin2sr-classical-2x' | 'swin2sr-light-2x';
 export type SuperResolutionMode = 'off' | 'gpu' | 'ai';
 export type VrEnvironmentMode = 'ambient' | 'void' | 'venice';
 

@@ -67,11 +67,7 @@ export function initPerfTracingFromStorage(): void {
  * Returns `null` immediately with zero allocations when tracing is disabled.
  */
 export function traceStart(name: string, track: PerfTraceTrack): PerfTraceSpan | null {
-  if (
-    !tracingEnabled ||
-    typeof performance === 'undefined' ||
-    typeof performance.mark !== 'function'
-  ) {
+  if (!tracingEnabled || typeof performance === 'undefined' || typeof performance.mark !== 'function') {
     return null;
   }
   const id = ++nextSpanId;
@@ -120,16 +116,8 @@ export function traceEnd(span: PerfTraceSpan | null, properties?: PerfTracePrope
 }
 
 /** Emits an instantaneous marker into `blink.user_timing` / Perfetto when tracing is enabled. */
-export function traceInstant(
-  name: string,
-  track: PerfTraceTrack,
-  properties?: PerfTraceProperties,
-): void {
-  if (
-    !tracingEnabled ||
-    typeof performance === 'undefined' ||
-    typeof performance.mark !== 'function'
-  ) {
+export function traceInstant(name: string, track: PerfTraceTrack, properties?: PerfTraceProperties): void {
+  if (!tracingEnabled || typeof performance === 'undefined' || typeof performance.mark !== 'function') {
     return;
   }
   try {

@@ -46,7 +46,8 @@ function findChromeBinary() {
     }
   }
   throw new Error(
-    `Could not find Chrome/Chromium binary. Set CHROME_BIN. Checked: ${candidates.filter(Boolean).join(', ')}`,
+    `Could not find Chrome/Chromium binary. Set CHROME_BIN. ` +
+      `Checked: ${candidates.filter(Boolean).join(', ')}`,
   );
 }
 
@@ -441,10 +442,7 @@ async function run() {
     fs.existsSync(path.join(MODELS_DIR, 'model_q4.onnx')),
     'Missing local models/model_q4.onnx; run npm run download-model first.',
   );
-  assert(
-    fs.existsSync(path.join(DIST_DIR, 'manifest.json')),
-    'Missing dist/; run npm run build first.',
-  );
+  assert(fs.existsSync(path.join(DIST_DIR, 'manifest.json')), 'Missing dist/; run npm run build first.');
 
   const server = http.createServer((req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -523,7 +521,9 @@ async function run() {
     await cdp.send(
       'Runtime.evaluate',
       {
-        expression: `chrome.storage.local.set({ settingsVersion: 9, depthModel: 'v2-small-q4', modelBaseUrl: ${JSON.stringify(`${baseUrl}/models`)} })`,
+        expression:
+          `chrome.storage.local.set({ settingsVersion: 9, depthModel: 'v2-small-q4', ` +
+          `modelBaseUrl: ${JSON.stringify(`${baseUrl}/models`)} })`,
         awaitPromise: true,
       },
       popupSession,
@@ -711,11 +711,7 @@ async function run() {
         height: Math.max(16, q[5] - q[1]),
         scale: 1,
       };
-      const { data } = await cdp.send(
-        'Page.captureScreenshot',
-        { format: 'png', clip },
-        pageSession,
-      );
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png', clip }, pageSession);
       return decodePng(Buffer.from(data, 'base64'));
     }
 
@@ -756,7 +752,8 @@ async function run() {
     assert.equal(
       initCounts.topDetectorButtons.length,
       7,
-      `Expected 7 deduplicated top buttons, found ${initCounts.topDetectorButtons.length}: ${JSON.stringify(initCounts.topDetectorButtons)}`,
+      `Expected 7 deduplicated top buttons, found ${initCounts.topDetectorButtons.length}: ` +
+        `${JSON.stringify(initCounts.topDetectorButtons)}`,
     );
     assert.equal(initCounts.iframeDetectorButtons.length, 1, 'Expected 1 iframe media button');
 
@@ -783,7 +780,9 @@ async function run() {
     const hostVideoState = await cdp.send(
       'Runtime.evaluate',
       {
-        expression: `(() => { const v = document.getElementById('test-video'); return { paused: v.paused, width: v.videoWidth }; })()`,
+        expression:
+          "(() => { const v = document.getElementById('test-video'); " +
+          'return { paused: v.paused, width: v.videoWidth }; })()',
         returnByValue: true,
       },
       pageSession,
@@ -812,9 +811,7 @@ async function run() {
       parallaxStats.stdDev > 18,
       `Expected vivid spatial render variance, got stdDev=${parallaxStats.stdDev.toFixed(2)}`,
     );
-    console.log(
-      `  [PASS] 2A Non-blank 3D render (center stdDev=${parallaxStats.stdDev.toFixed(1)})`,
-    );
+    console.log(`  [PASS] 2A Non-blank 3D render (center stdDev=${parallaxStats.stdDev.toFixed(1)})`);
 
     // 2B: Side-by-Side Stereo Disparity
     await setShadowControlValue(ov.previewSelectNodeId, 'sbs', 'change');
@@ -828,14 +825,18 @@ async function run() {
     );
     const defaultCenterDisp = sbsEyeDisparity(sbsImgDefault, 0.2, 0.2, 0.8, 0.8);
     console.log(
-      `  [INFO] 2B SBS stats: mean=${defaultCenterDisp.mean.toFixed(2)}, max=${defaultCenterDisp.max.toFixed(1)}, changedFrac=${(defaultCenterDisp.changedFrac * 100).toFixed(2)}%`,
+      `  [INFO] 2B SBS stats: mean=${defaultCenterDisp.mean.toFixed(2)}, ` +
+        `max=${defaultCenterDisp.max.toFixed(1)}, ` +
+        `changedFrac=${(defaultCenterDisp.changedFrac * 100).toFixed(2)}%`,
     );
     assert(
       defaultCenterDisp.max > 25 && defaultCenterDisp.changedFrac > 0.004,
       `Expected measurable 3D stereo disparity between SBS eyes, got ${JSON.stringify(defaultCenterDisp)}`,
     );
     console.log(
-      `  [PASS] 2B SBS stereo disparity (max=${defaultCenterDisp.max.toFixed(1)}, changed=${(defaultCenterDisp.changedFrac * 100).toFixed(2)}%, mean=${defaultCenterDisp.mean.toFixed(2)})`,
+      `  [PASS] 2B SBS stereo disparity (max=${defaultCenterDisp.max.toFixed(1)}, ` +
+        `changed=${(defaultCenterDisp.changedFrac * 100).toFixed(2)}%, ` +
+        `mean=${defaultCenterDisp.mean.toFixed(2)})`,
     );
 
     // 2C: Interactive 3D Orbit Parallax
@@ -851,11 +852,7 @@ async function run() {
       { type: 'mousePressed', x: cx - 100, y: cy, button: 'left', clickCount: 1 },
       pageSession,
     );
-    await cdp.send(
-      'Input.dispatchMouseEvent',
-      { type: 'mouseMoved', x: cx + 110, y: cy - 40 },
-      pageSession,
-    );
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx + 110, y: cy - 40 }, pageSession);
     await cdp.send(
       'Input.dispatchMouseEvent',
       { type: 'mouseReleased', x: cx + 110, y: cy - 40, button: 'left', clickCount: 1 },
@@ -865,9 +862,7 @@ async function run() {
     const afterOrbit = await captureNodePng(ov.canvasNodeId);
     const orbitDiff = compareHorizontalRegions(beforeOrbit, afterOrbit, 0.2, 0.2, 0.8, 0.8);
     assert(orbitDiff > 2.0, `Expected 3D orbit drag parallax change, got ${orbitDiff.toFixed(2)}`);
-    console.log(
-      `  [PASS] 2C Interactive 3D parallax orbit (${orbitDiff.toFixed(2)} mean px shift)`,
-    );
+    console.log(`  [PASS] 2C Interactive 3D parallax orbit (${orbitDiff.toFixed(2)} mean px shift)`);
 
     // 2D: Anaglyph Stereo Channel Separation
     await setShadowControlValue(ov.previewSelectNodeId, 'anaglyph', 'change');
@@ -896,24 +891,25 @@ async function run() {
     const outerMarginDisp = sbsEyeDisparity(comfortSbs, 0.02, 0.1, 0.08, 0.9).mean;
     assert(
       outerMarginDisp < innerDisp * 0.75,
-      `Expected stereo window edge tapering: margin=${outerMarginDisp.toFixed(2)} vs inner=${innerDisp.toFixed(2)}`,
+      `Expected stereo window edge tapering: ` +
+        `margin=${outerMarginDisp.toFixed(2)} vs inner=${innerDisp.toFixed(2)}`,
     );
     console.log(
-      `  [PASS] 3A Stereo window edge feathering (margin=${outerMarginDisp.toFixed(2)} < inner=${innerDisp.toFixed(2)})`,
+      `  [PASS] 3A Stereo window edge feathering ` +
+        `(margin=${outerMarginDisp.toFixed(2)} < inner=${innerDisp.toFixed(2)})`,
     );
 
     // 3B: Calm soft-portal corners (Adaptive Ambient Mood dimmed twilight, zero harsh glare)
     const tlCorner = regionStats(comfortSbs, 0.005, 0.005, 0.04, 0.05);
     const trCorner = regionStats(comfortSbs, 0.46, 0.005, 0.495, 0.05);
     assert(
-      tlCorner.meanLum > 6 &&
-        tlCorner.meanLum < 95 &&
-        trCorner.meanLum > 6 &&
-        trCorner.meanLum < 95,
-      `Expected calm Adaptive Ambient Mood portal corners (6..95), got ${tlCorner.meanLum.toFixed(1)}, ${trCorner.meanLum.toFixed(1)}`,
+      tlCorner.meanLum > 6 && tlCorner.meanLum < 95 && trCorner.meanLum > 6 && trCorner.meanLum < 95,
+      `Expected calm Adaptive Ambient Mood portal corners (6..95), ` +
+        `got ${tlCorner.meanLum.toFixed(1)}, ${trCorner.meanLum.toFixed(1)}`,
     );
     console.log(
-      `  [PASS] 3B Portal vignette corners calm Adaptive Ambient Mood (lum=${tlCorner.meanLum.toFixed(1)}, ${trCorner.meanLum.toFixed(1)})`,
+      `  [PASS] 3B Portal vignette corners calm Adaptive Ambient Mood ` +
+        `(lum=${tlCorner.meanLum.toFixed(1)}, ${trCorner.meanLum.toFixed(1)})`,
     );
 
     // 3C: VR Comfort Bounds Enforcement (Comfort ON caps excessive depth/pop-out vs Comfort OFF)
@@ -930,10 +926,12 @@ async function run() {
     const dispOff = sbsEyeDisparity(highDepthComfortOff, 0.2, 0.2, 0.8, 0.8).mean;
     assert(
       dispOn < dispOff * 0.95,
-      `Expected VR Comfort ON to cap extreme disparity (${dispOn.toFixed(2)}) below Comfort OFF (${dispOff.toFixed(2)})`,
+      `Expected VR Comfort ON to cap extreme disparity ` +
+        `(${dispOn.toFixed(2)}) below Comfort OFF (${dispOff.toFixed(2)})`,
     );
     console.log(
-      `  [PASS] 3C VR comfort disparity cap (comfortOn=${dispOn.toFixed(2)} < comfortOff=${dispOff.toFixed(2)})`,
+      `  [PASS] 3C VR comfort disparity cap ` +
+        `(comfortOn=${dispOn.toFixed(2)} < comfortOff=${dispOff.toFixed(2)})`,
     );
 
     // Reset comfort defaults & inject live WebXR emulator into isolated content-script world (Check 3D)
@@ -959,10 +957,7 @@ async function run() {
     ov = (await inspectDomState()).overlays[0];
     assert(ov, 'Overlay closed unexpectedly on Enter WebXR');
     assert.equal(ov.xrText, 'Exit WebXR');
-    assert(
-      ov.statusText.includes('WebXR VR session active'),
-      `Unexpected XR status: ${ov.statusText}`,
-    );
+    assert(ov.statusText.includes('WebXR VR session active'), `Unexpected XR status: ${ov.statusText}`);
 
     // Simulate +35 deg head turn and confirm session stays anchored & rendering both eyes
     await cdp.send(
@@ -975,7 +970,11 @@ async function run() {
       'Runtime.evaluate',
       {
         contextId: extCtxId,
-        expression: `({ frames: window.__XR_TEST_STATE__.framesRendered, eyes: window.__XR_TEST_STATE__.eyesRendered, scale: window.__XR_TEST_STATE__.sessions.at(-1)?.renderState?.baseLayer?.scaleFactor, makeXrCompatibleCalls: window.__XR_TEST_STATE__.makeXrCompatibleCalls })`,
+        expression:
+          '({ frames: window.__XR_TEST_STATE__.framesRendered, ' +
+          'eyes: window.__XR_TEST_STATE__.eyesRendered, ' +
+          'scale: window.__XR_TEST_STATE__.sessions.at(-1)?.renderState?.baseLayer?.scaleFactor, ' +
+          'makeXrCompatibleCalls: window.__XR_TEST_STATE__.makeXrCompatibleCalls })',
         returnByValue: true,
       },
       pageSession,
@@ -1044,7 +1043,8 @@ async function run() {
     );
     assert.equal(endedRes.result.value, 1, 'Expected XRSession.end() on in-VR Exit trigger');
     console.log(
-      `  [PASS] 3D Live WebXR immersive-vr verified (${xrStats.result.value.frames} stereo frames, scale=${xrStats.result.value.scale}, RECENTER + EXIT ray panels work)`,
+      `  [PASS] 3D Live WebXR immersive-vr verified (${xrStats.result.value.frames} ` +
+        `stereo frames, scale=${xrStats.result.value.scale}, RECENTER + EXIT ray panels work)`,
     );
 
     // Check 3E: Direct WebXR entry on media click (Android ARCore immersive-ar) & clean exit
@@ -1084,15 +1084,14 @@ async function run() {
       'Runtime.evaluate',
       {
         contextId: extCtxId,
-        expression: `({ frames: window.__XR_TEST_STATE__.framesRendered, eyes: window.__XR_TEST_STATE__.eyesRendered })`,
+        expression:
+          '({ frames: window.__XR_TEST_STATE__.framesRendered, ' +
+          'eyes: window.__XR_TEST_STATE__.eyesRendered })',
         returnByValue: true,
       },
       pageSession,
     );
-    assert(
-      arDirectStats.result.value.frames >= 1,
-      'Expected active AR WebXR frames on direct media click',
-    );
+    assert(arDirectStats.result.value.frames >= 1, 'Expected active AR WebXR frames on direct media click');
     await cdp.send(
       'Runtime.evaluate',
       {
@@ -1107,9 +1106,7 @@ async function run() {
       0,
       'Exiting direct WebXR session must return straight to page with no intermediate overlay',
     );
-    console.log(
-      '  [PASS] 3E Direct WebXR entry on 3D button click (immersive-ar) + direct exit verified',
-    );
+    console.log('  [PASS] 3E Direct WebXR entry on 3D button click (immersive-ar) + direct exit verified');
 
     // Check 3F: 360° Equirectangular Venice Sky Dome (vrEnvironment='venice') full 360° yaw sweep
     const popupTarget360 = await cdp.send('Target.createTarget', {
@@ -1163,7 +1160,9 @@ async function run() {
       'Runtime.evaluate',
       {
         contextId: extCtxId,
-        expression: `({ frames: window.__XR_TEST_STATE__.framesRendered, eyes: window.__XR_TEST_STATE__.eyesRendered })`,
+        expression:
+          '({ frames: window.__XR_TEST_STATE__.framesRendered, ' +
+          'eyes: window.__XR_TEST_STATE__.eyesRendered })',
         returnByValue: true,
       },
       pageSession,
@@ -1188,7 +1187,8 @@ async function run() {
       'Exiting 360° Venice WebXR session must close overlay cleanly',
     );
     console.log(
-      `  [PASS] 3F 360° equirectangular Venice IBL sky dome verified across 0°/90°/180°/270° yaw sweep (${veniceStats.result.value.frames} stereo frames)`,
+      `  [PASS] 3F 360° equirectangular Venice IBL sky dome verified across ` +
+        `0°/90°/180°/270° yaw sweep (${veniceStats.result.value.frames} stereo frames)`,
     );
 
     // =========================================================================
@@ -1206,21 +1206,19 @@ async function run() {
       pageSession,
     );
 
-    // Emulate Android mobile viewport + UA + touch and reload so Android runtime & viewport paths execute live
+    // Emulate Android mobile viewport + UA + touch and reload so Android runtime &
+    // viewport paths execute live.
     await cdp.send(
       'Emulation.setUserAgentOverride',
       {
         userAgent:
-          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+          '(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
         platform: 'Android',
       },
       pageSession,
     );
-    await cdp.send(
-      'Emulation.setTouchEmulationEnabled',
-      { enabled: true, maxTouchPoints: 5 },
-      pageSession,
-    );
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, pageSession);
     await cdp.send(
       'Emulation.setDeviceMetricsOverride',
       { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
@@ -1237,7 +1235,8 @@ async function run() {
     }
     assert(
       mobileBtn,
-      `Missing detector button on 390x844 mobile layout after reload (state=${JSON.stringify(mobileDom)}, errors=${JSON.stringify(runtimeErrors)})`,
+      `Missing detector button on 390x844 mobile layout after reload ` +
+        `(state=${JSON.stringify(mobileDom)}, errors=${JSON.stringify(runtimeErrors)})`,
     );
     await clickNode(mobileBtn.nodeId);
     ov = await waitForOverlayDepthReady();
@@ -1262,11 +1261,7 @@ async function run() {
     await closeActiveOverlayViaExit();
     console.log('  [PASS] 4B Android 390x844 touch viewport & Exit button bounds verified');
 
-    assert.equal(
-      runtimeErrors.length,
-      0,
-      `Unexpected runtime exceptions: ${JSON.stringify(runtimeErrors)}`,
-    );
+    assert.equal(runtimeErrors.length, 0, `Unexpected runtime exceptions: ${JSON.stringify(runtimeErrors)}`);
     console.log('\n[ALL E2E SUITES PASSED] 0 runtime/WebGL errors across all 4 suites.');
   } finally {
     cdp.close();

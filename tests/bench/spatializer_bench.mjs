@@ -47,7 +47,8 @@ function findChromeBinary() {
     }
   }
   throw new Error(
-    `Could not find Chrome/Chromium binary. Set CHROME_BIN. Checked: ${candidates.filter(Boolean).join(', ')}`,
+    `Could not find Chrome/Chromium binary. Set CHROME_BIN. ` +
+      `Checked: ${candidates.filter(Boolean).join(', ')}`,
   );
 }
 
@@ -126,7 +127,8 @@ async function runMicroBenchmarks() {
     platform: 'node',
   });
 
-  const modUrl = `data:text/javascript;base64,${Buffer.from(buildRes.outputFiles[0].text).toString('base64')}`;
+  const modB64 = Buffer.from(buildRes.outputFiles[0].text).toString('base64');
+  const modUrl = `data:text/javascript;base64,${modB64}`;
   const mod = await import(modUrl);
 
   const makeRgba = (w, h) => {
@@ -153,7 +155,8 @@ async function runMicroBenchmarks() {
   const depth392 = makeRawDepth(392, 224);
   const u8_392 = mod.normalizeDepthMap(depth392, 392, 224, null, 0).depthU8;
 
-  // Prepare reusable output buffer if signature supports a 4th arg (keeps benchmark fair pre/post optimization).
+  // Prepare reusable output buffer if signature supports a 4th arg
+  // (keeps benchmark fair pre/post optimization).
   const reusableOut252 = new Float32Array(3 * 252 * 140);
   const reusableOut392 = new Float32Array(3 * 392 * 224);
 
@@ -193,10 +196,7 @@ async function runChromeBenchmarks() {
       fs.existsSync(path.join(MODELS_DIR, 'model_q4.onnx_data')),
     'Missing models/model_q4.onnx(.onnx_data); run npm run download-model first.',
   );
-  assert(
-    fs.existsSync(path.join(DIST_DIR, 'manifest.json')),
-    'Missing dist/; run npm run build first.',
-  );
+  assert(fs.existsSync(path.join(DIST_DIR, 'manifest.json')), 'Missing dist/; run npm run build first.');
 
   const profileDir = path.join(os.tmpdir(), `as-bench-${Date.now()}-${process.pid}`);
   const server = http.createServer((req, res) => {
@@ -356,8 +356,7 @@ async function runChromeBenchmarks() {
         for (const c of n.children || []) walkOverlay(c, info);
       };
       const walkToggle = (n) => {
-        if (n.nodeName === 'BUTTON')
-          out.topPageToggles.push({ nodeId: n.nodeId, text: readText(n).trim() });
+        if (n.nodeName === 'BUTTON') out.topPageToggles.push({ nodeId: n.nodeId, text: readText(n).trim() });
         for (const c of n.children || []) walkToggle(c);
       };
       const walkButtons = (n) => {
@@ -435,9 +434,7 @@ async function runChromeBenchmarks() {
     const coldStaticImageMs = performance.now() - tCold0;
     const coldOrtMatch = coldRes.txt.match(/(\d+)ms/);
     const coldStaticOrtMs = coldOrtMatch ? Number(coldOrtMatch[1]) : 0;
-    console.log(
-      `[BENCH] Cold static img: ${coldStaticImageMs.toFixed(1)}ms (ORT ${coldStaticOrtMs}ms)`,
-    );
+    console.log(`[BENCH] Cold static img: ${coldStaticImageMs.toFixed(1)}ms (ORT ${coldStaticOrtMs}ms)`);
 
     // Exit and test warm static image latency (model session already resident)
     await clickNode(page1.sessionId, coldRes.s.overlays[0].exitNodeId);
@@ -453,9 +450,7 @@ async function runChromeBenchmarks() {
     const warmStaticImageMs = performance.now() - tWarm0;
     const warmOrtMatch = warmRes.txt.match(/(\d+)ms/);
     const warmStaticOrtMs = warmOrtMatch ? Number(warmOrtMatch[1]) : 0;
-    console.log(
-      `[BENCH] Warm static img: ${warmStaticImageMs.toFixed(1)}ms (ORT ${warmStaticOrtMs}ms)`,
-    );
+    console.log(`[BENCH] Warm static img: ${warmStaticImageMs.toFixed(1)}ms (ORT ${warmStaticOrtMs}ms)`);
 
     // Close and re-open the exact same static image to benchmark static depth cache hit rate
     await clickNode(page1.sessionId, warmRes.s.overlays[0].exitNodeId);
@@ -493,9 +488,15 @@ async function runChromeBenchmarks() {
           const stats = { texImage2D: 0, texSubImage2D: 0, rafCount: 0, rafCpuMs: 0 };
           window.__GL_STATS__ = stats;
           const origTex = WebGL2RenderingContext.prototype.texImage2D;
-          WebGL2RenderingContext.prototype.texImage2D = function (...a) { stats.texImage2D++; return origTex.apply(this, a); };
+          WebGL2RenderingContext.prototype.texImage2D = function (...a) {
+            stats.texImage2D++;
+            return origTex.apply(this, a);
+          };
           const origSub = WebGL2RenderingContext.prototype.texSubImage2D;
-          WebGL2RenderingContext.prototype.texSubImage2D = function (...a) { stats.texSubImage2D++; return origSub.apply(this, a); };
+          WebGL2RenderingContext.prototype.texSubImage2D = function (...a) {
+            stats.texSubImage2D++;
+            return origSub.apply(this, a);
+          };
           const origRaf = window.requestAnimationFrame.bind(window);
           window.requestAnimationFrame = (cb) => origRaf((ts) => {
             const t = performance.now();
@@ -539,14 +540,17 @@ async function runChromeBenchmarks() {
     const staticSteadyTexImage2D = a.texImage2D - b.texImage2D;
     const staticSteadyTexSubImage2D = a.texSubImage2D - b.texSubImage2D;
     console.log(
-      `[BENCH] Static GL steady 1.5s: rAF=${staticSteadyRafCount} mean=${staticSteadyRafCpuMs.toFixed(3)}ms, texImage2D=${staticSteadyTexImage2D}, texSubImage2D=${staticSteadyTexSubImage2D}`,
+      `[BENCH] Static GL steady 1.5s: rAF=${staticSteadyRafCount} ` +
+        `mean=${staticSteadyRafCpuMs.toFixed(3)}ms, ` +
+        `texImage2D=${staticSteadyTexImage2D}, texSubImage2D=${staticSteadyTexSubImage2D}`,
     );
 
     const sExitGl = await inspectDom(page1.sessionId);
     await clickNode(page1.sessionId, sExitGl.overlays[0].exitNodeId);
     await sleep(350);
 
-    // Measure continuous <video> steady-state inference throughput via instrumented chrome.runtime.sendMessage
+    // Measure continuous <video> steady-state inference throughput via instrumented
+    // chrome.runtime.sendMessage.
     await cdp.send(
       'Runtime.evaluate',
       {
@@ -587,7 +591,9 @@ async function runChromeBenchmarks() {
       'Runtime.evaluate',
       {
         contextId: extCtx.id,
-        expression: `Object.assign(window.__VIDEO_BENCH__, { frames: 0, dropped: 0, totalRoundTripMs: 0, totalInferMs: 0 })`,
+        expression:
+          'Object.assign(window.__VIDEO_BENCH__, ' +
+          '{ frames: 0, dropped: 0, totalRoundTripMs: 0, totalInferMs: 0 })',
       },
       page1.sessionId,
     );
@@ -643,7 +649,11 @@ async function runChromeBenchmarks() {
           const host = document.createElement('section');
           host.id = '__bench_cards__';
           host.style.cssText = 'display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:12px;';
-          const svg = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160"><rect width="240" height="160" fill="#1e3a8a"/><circle cx="120" cy="80" r="40" fill="#f97316"/></svg>');
+          const svgMarkup =
+            '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160">' +
+            '<rect width="240" height="160" fill="#1e3a8a"/>' +
+            '<circle cx="120" cy="80" r="40" fill="#f97316"/></svg>';
+          const svg = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgMarkup);
           for (let i = 0; i < 120; i++) {
             const card = document.createElement('div');
             card.style.cssText = 'overflow:hidden;border-radius:8px;background:#0f172a;';

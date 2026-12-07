@@ -140,10 +140,7 @@ export class FrameSource {
    * Crops a full-tab visible screenshot to a normalized sub-rectangle and stores it
    * as the local texture/depth fallback source.
    */
-  public async setCroppedSnapshotDataUrl(
-    fullTabDataUrl: string,
-    crop: NormalizedRect,
-  ): Promise<boolean> {
+  public async setCroppedSnapshotDataUrl(fullTabDataUrl: string, crop: NormalizedRect): Promise<boolean> {
     if (this.disposed) {
       return false;
     }
@@ -288,8 +285,7 @@ export class FrameSource {
       };
     }
 
-    const img =
-      this.fallbackImage ?? (this.element instanceof HTMLImageElement ? this.element : null);
+    const img = this.fallbackImage ?? (this.element instanceof HTMLImageElement ? this.element : null);
     if (!img?.complete || img.naturalWidth === 0) {
       return null;
     }
@@ -371,8 +367,7 @@ export class FrameSource {
       };
     }
 
-    const img =
-      this.fallbackImage ?? (this.element instanceof HTMLImageElement ? this.element : null);
+    const img = this.fallbackImage ?? (this.element instanceof HTMLImageElement ? this.element : null);
     if (!img?.complete || img.naturalWidth === 0) {
       return null;
     }
@@ -403,8 +398,7 @@ export class FrameSource {
 
       // `svg-image` or `css-bg`: backed by `fallbackImage`.
       const loaded =
-        this.fallbackImage ??
-        (this.sourceUrl ? await this.ensureLoadedFallbackImage(this.sourceUrl) : null);
+        this.fallbackImage ?? (this.sourceUrl ? await this.ensureLoadedFallbackImage(this.sourceUrl) : null);
       if (!loaded) {
         return { frame: null, tainted: Boolean(this.sourceUrl) };
       }
@@ -428,10 +422,7 @@ export class FrameSource {
     }
   }
 
-  private async captureVideoFrame(
-    video: HTMLVideoElement,
-    maxDim: number,
-  ): Promise<DepthCaptureResult> {
+  private async captureVideoFrame(video: HTMLVideoElement, maxDim: number): Promise<DepthCaptureResult> {
     const w = video.videoWidth;
     const h = video.videoHeight;
     if (video.readyState < 2 || w === 0 || h === 0) {
@@ -457,7 +448,8 @@ export class FrameSource {
       return { frame: null, tainted: false, unchanged: true };
     }
     try {
-      // Once proven non-blank, offload JPEG encoding off the 90Hz WebXR main thread via OffscreenCanvas.convertToBlob.
+      // Once proven non-blank, offload JPEG encoding off the 90Hz WebXR main thread
+      // via OffscreenCanvas.convertToBlob.
       const shouldCheckBlank = !this.videoProvenNonBlank || this.videoFramesCaptured < 2;
       let dataUrl: string;
       if (
@@ -525,10 +517,7 @@ export class FrameSource {
     }
   }
 
-  private async captureCanvasElement(
-    canvas: HTMLCanvasElement,
-    maxDim: number,
-  ): Promise<DepthCaptureResult> {
+  private async captureCanvasElement(canvas: HTMLCanvasElement, maxDim: number): Promise<DepthCaptureResult> {
     if (this.fallbackImage) {
       if (this.fallbackCapturedOnce) {
         return { frame: null, tainted: false, unchanged: true };
@@ -573,10 +562,7 @@ export class FrameSource {
     }
   }
 
-  private async captureHtmlImage(
-    imgEl: HTMLImageElement,
-    maxDim: number,
-  ): Promise<DepthCaptureResult> {
+  private async captureHtmlImage(imgEl: HTMLImageElement, maxDim: number): Promise<DepthCaptureResult> {
     if (this.fallbackImage) {
       if (!this.fallbackImage.complete) {
         await waitForImageLoad(this.fallbackImage).catch(() => {});
@@ -631,10 +617,7 @@ export class FrameSource {
     return this.captureDrawableImage(proxied, maxDim);
   }
 
-  private async captureDrawableImage(
-    img: HTMLImageElement,
-    maxDim: number,
-  ): Promise<DepthCaptureResult> {
+  private async captureDrawableImage(img: HTMLImageElement, maxDim: number): Promise<DepthCaptureResult> {
     if (!img.complete) {
       await waitForImageLoad(img).catch(() => {});
     }

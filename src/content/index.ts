@@ -24,11 +24,7 @@ function closeActiveOverlay(): void {
   detector?.setSuppressed(false);
 }
 
-function openMediaSpatializer(
-  media: MediaTarget,
-  fromUserGesture = true,
-  initialHint?: string,
-): void {
+function openMediaSpatializer(media: MediaTarget, fromUserGesture = true, initialHint?: string): void {
   if (!currentSettings.enabled) {
     return;
   }
@@ -138,9 +134,7 @@ async function init(): Promise<void> {
         openMediaSpatializer(
           { kind: 'video', element: video },
           false,
-          resumeRes.wasInXr
-            ? 'Auto-resumed next video — click Enter WebXR to continue VR'
-            : undefined,
+          resumeRes.wasInXr ? 'Auto-resumed next video — click Enter WebXR to continue VR' : undefined,
         );
       } catch {
         // Ignore resume errors during extension reload/navigation races.

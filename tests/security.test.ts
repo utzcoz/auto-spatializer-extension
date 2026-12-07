@@ -8,7 +8,7 @@ import {
 } from '../src/shared/security';
 
 describe('isSafeEndpointUrl', () => {
-  it('allows HTTPS and loopback HTTP while rejecting remote cleartext HTTP, metadata hosts, and unsafe schemes', () => {
+  it('allows HTTPS and loopback HTTP while rejecting remote HTTP, metadata hosts, and unsafe schemes', () => {
     expect(isSafeEndpointUrl('https://huggingface.co/onnx-community/model')).toBe(true);
     expect(isSafeEndpointUrl('http://localhost:11434')).toBe(true);
     expect(isSafeEndpointUrl('http://127.0.0.1:8080/models')).toBe(true);

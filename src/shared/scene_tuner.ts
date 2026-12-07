@@ -6,10 +6,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-export function parseTuningJson(
-  rawText: string,
-  source: SceneTuning['source'],
-): SceneTuning | null {
+export function parseTuningJson(rawText: string, source: SceneTuning['source']): SceneTuning | null {
   if (!rawText) {
     return null;
   }
@@ -22,19 +19,14 @@ export function parseTuningJson(
     const depthScale = Number(parsed.depthScale);
     const convergence = Number(parsed.convergence);
     const curvature = Number(parsed.curvature);
-    if (
-      !Number.isFinite(depthScale) ||
-      !Number.isFinite(convergence) ||
-      !Number.isFinite(curvature)
-    ) {
+    if (!Number.isFinite(depthScale) || !Number.isFinite(convergence) || !Number.isFinite(curvature)) {
       return null;
     }
     const sceneType =
       typeof parsed.sceneType === 'string' && parsed.sceneType.trim()
         ? parsed.sceneType.trim().slice(0, 32)
         : 'scene';
-    const reason =
-      typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 120) : undefined;
+    const reason = typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 120) : undefined;
     return {
       source,
       sceneType,
@@ -48,11 +40,7 @@ export function parseTuningJson(
   }
 }
 
-export function tuneFromDepthHistogram(
-  depthU8: Uint8Array,
-  width: number,
-  height: number,
-): SceneTuning {
+export function tuneFromDepthHistogram(depthU8: Uint8Array, width: number, height: number): SceneTuning {
   const n = Math.max(1, Math.min(depthU8.length, width * height));
   let sum = 0;
   let sumSq = 0;
@@ -106,12 +94,7 @@ export function tuneFromDepthHistogram(
   };
 }
 
-function summarizeDepthForPrompt(
-  depthU8: Uint8Array,
-  width: number,
-  height: number,
-  title: string,
-): string {
+function summarizeDepthForPrompt(depthU8: Uint8Array, width: number, height: number, title: string): string {
   const heuristic = tuneFromDepthHistogram(depthU8, width, height);
   let sum = 0;
   for (let i = 0; i < depthU8.length; i++) {
@@ -123,7 +106,9 @@ function summarizeDepthForPrompt(
     'Tune 2D-to-3D WebXR stereo projection for maximum visual comfort.',
     `Media title: ${safeTitle || 'untitled'}`,
     `Aspect: ${width}x${height}, meanNormalizedDepth=${mean}, heuristicType=${heuristic.sceneType}.`,
-    'Reply ONLY with JSON matching {"sceneType":"landscape|portrait|ui|cinematic|macro","depthScale":0.10..0.32,"convergence":0.60..0.82,"curvature":0.06..0.28,"reason":"short"}. Keep foreground comfortably near/behind convergence.',
+    'Reply ONLY with JSON matching {"sceneType":"landscape|portrait|ui|cinematic|macro",' +
+      '"depthScale":0.10..0.32,"convergence":0.60..0.82,"curvature":0.06..0.28,"reason":"short"}. ' +
+      'Keep foreground comfortably near/behind convergence.',
   ].join('\n');
 }
 

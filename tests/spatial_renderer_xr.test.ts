@@ -367,7 +367,7 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     originalGlobals.clear();
   });
 
-  it('keeps video color and depth textures isolated from overlay buttons across both stereo eyes', async () => {
+  it('keeps video color/depth textures isolated from overlay buttons across both stereo eyes', async () => {
     const gl = new MockWebGL2();
     const fakeCanvas = {
       clientWidth: 1280,
@@ -468,7 +468,8 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     gl.clearEvents = [];
     xrRafCallback!(16, makeFrame());
 
-    // Simulate activeTexture(TEXTURE2) left behind by overlays before next frame updates video & depth textures
+    // Simulate activeTexture(TEXTURE2) left behind by overlays before next frame
+    // updates video & depth textures.
     gl.textureUploads = [];
     renderer.updateColorTexture({} as TexImageSource, 1280, 720);
     renderer.updateDepthMap(new Uint8Array(256 * 144), 256, 144);
@@ -485,7 +486,8 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(gl.clearEvents).toEqual([{ scissorTest: false, blend: false }]);
     expect(gl.scissorTestEnabled).toBe(false);
 
-    // Shared RGB-guided JBU (1 pass) + 2-step background inpainting (2 passes) + 16x8 ambient EMA (1 pass) run ONCE per frame.
+    // Shared RGB-guided JBU (1 pass) + 2-step background inpainting (2 passes) +
+    // 16x8 ambient EMA (1 pass) run ONCE per frame.
     expect(gl.drawCalls.filter((c) => c.program === 'jbu')).toHaveLength(1);
     expect(gl.drawCalls.filter((c) => c.program === 'inpaint')).toHaveLength(2);
     expect(gl.drawCalls.filter((c) => c.program === 'envAmb')).toHaveLength(1);
@@ -525,7 +527,8 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(computeTwoLayerStretchAlpha(0.84, 0.85, 0.002, 0.02)).toBe(1);
     expect(computeTwoLayerStretchAlpha(0.55, 0.85, 0.08, 0.45)).toBe(0);
 
-    // Both eyes must render HUD panels (9 per eye without video, including dock-bg & env-mode) on dedicated TEXTURE2 with BLEND enabled.
+    // Both eyes must render HUD panels (9 per eye without video, including dock-bg &
+    // env-mode) on dedicated TEXTURE2 with BLEND enabled.
     const panelDraws = gl.drawCalls.filter((c) => c.program === 'panel');
     expect(panelDraws).toHaveLength(18);
     expect(panelDraws.slice(0, 2).map((d) => d.texUnit2)).toEqual([5, 3]);
@@ -541,7 +544,7 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     renderer.dispose();
   });
 
-  it('renders video seek/transport HUD without clobbering video textures and dispatches XR ray clicks', async () => {
+  it('renders video seek/transport HUD without clobbering video textures and ray clicks', async () => {
     const gl = new MockWebGL2();
     const fakeCanvas = {
       clientWidth: 1280,
@@ -719,7 +722,7 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     renderer.dispose();
   });
 
-  it('calls requestSession synchronously before makeXRCompatible when preferredMode is provided', async () => {
+  it('calls requestSession synchronously before makeXRCompatible with preferredMode', async () => {
     const gl = new MockWebGL2();
     const callOrder: string[] = [];
     gl.makeXRCompatible = () => {
@@ -856,7 +859,7 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     }
   });
 
-  it('auto-dismisses XR HUD after 3s of non-input, wakes on empty-space click, requests full viewport scale, and allocates prevDepthTex cleanly', async () => {
+  it('auto-dismisses XR HUD after 3s, wakes on click, requests full scale, allocates prevDepth', async () => {
     const gl = new MockWebGL2();
     const fakeCanvas = {
       clientWidth: 1280,
@@ -998,7 +1001,7 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     }
   });
 
-  it('wakes hidden HUD and draws 3D laser ray on controller selectstart, squeeze, or gamepad trigger/buttons without accidental clicks', async () => {
+  it('wakes hidden HUD and draws 3D ray on select/squeeze/gamepad without stray clicks', async () => {
     const gl = new MockWebGL2();
     const fakeCanvas = {
       clientWidth: 1280,
@@ -1034,9 +1037,7 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     setGlobal('XRWebGLLayer', FakeLayer);
 
     // Controller aimed directly at the center PLAY/PAUSE panel from anchor-local (0, 0, 0).
-    const playPanelDefault = buildXrControlPanels(2.7, true).find(
-      (p) => p.id === 'video-play-pause',
-    )!;
+    const playPanelDefault = buildXrControlPanels(2.7, true).find((p) => p.id === 'video-play-pause')!;
     const pitchDown = Math.atan2(playPanelDefault.y, Math.abs(playPanelDefault.z));
     const controllerQuat = {
       x: Math.sin(pitchDown / 2),
@@ -1248,7 +1249,7 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     renderer.dispose();
   });
 
-  it('supports 16-bit R16F depth textures, byte-boundary C0 interpolation, and instant sceneCut snaps', () => {
+  it('supports 16-bit R16F depth, byte-boundary C0 interpolation, and instant sceneCut snaps', () => {
     // 1. Verify 16-bit C0 interpolation crosses 256-step byte boundaries smoothly without wrap snaps.
     const prev16 = new Uint8Array([127, 250, 10, 0]);
     const next16 = new Uint8Array([128, 6, 20, 0]);
@@ -1303,7 +1304,8 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     gl.textureUploads = [];
     renderer.resetDepthState();
     renderer.updateDepthMap(frameB, 16, 16, 100, { sceneCut: false });
-    expect(gl.textureUploads.filter((u) => u.unit === 3)).toHaveLength(1); // only resetDepthState's 2x2 neutral upload
+    // Only resetDepthState's 2x2 neutral upload should have hit unit 3.
+    expect(gl.textureUploads.filter((u) => u.unit === 3)).toHaveLength(1);
     renderer.dispose();
   });
 });

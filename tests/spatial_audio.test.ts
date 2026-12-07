@@ -73,7 +73,7 @@ describe('spatial_audio', () => {
     ).toBe(false);
   });
 
-  it('routes audio through HRTF panner, tracks HMD pose updates, and restores direct stereo on detach', () => {
+  it('routes audio through HRTF panner, tracks HMD pose, and restores direct stereo on detach', () => {
     const makeParam = () => ({
       value: 0,
       lastTarget: null as number | null,

@@ -45,7 +45,8 @@ function findChromeBinary() {
     }
   }
   throw new Error(
-    `Could not find Chrome/Chromium binary. Set CHROME_BIN. Checked: ${candidates.filter(Boolean).join(', ')}`,
+    `Could not find Chrome/Chromium binary. Set CHROME_BIN. ` +
+      `Checked: ${candidates.filter(Boolean).join(', ')}`,
   );
 }
 
@@ -124,14 +125,7 @@ async function captureTracingSession(cdp, streamFormat, actionFn) {
     streamFormat,
     traceConfig: {
       recordMode: 'recordUntilFull',
-      includedCategories: [
-        'blink.user_timing',
-        'devtools.timeline',
-        'gpu',
-        'webgl',
-        'xr',
-        'v8.execute',
-      ],
+      includedCategories: ['blink.user_timing', 'devtools.timeline', 'gpu', 'webgl', 'xr', 'v8.execute'],
     },
   });
 
@@ -185,10 +179,7 @@ async function run() {
       fs.existsSync(path.join(MODELS_DIR, 'model_q4.onnx_data')),
     'Missing local models/model_q4.onnx(.onnx_data); run npm run download-model first.',
   );
-  assert(
-    fs.existsSync(path.join(DIST_DIR, 'manifest.json')),
-    'Missing dist/; run npm run build first.',
-  );
+  assert(fs.existsSync(path.join(DIST_DIR, 'manifest.json')), 'Missing dist/; run npm run build first.');
 
   const args = process.argv.slice(2);
   const outIdx = args.indexOf('--out');
@@ -311,8 +302,7 @@ async function run() {
         for (const c of n.children || []) walkOverlay(c, info);
       };
       const walkToggle = (n) => {
-        if (n.nodeName === 'BUTTON')
-          out.topPageToggles.push({ nodeId: n.nodeId, text: readText(n).trim() });
+        if (n.nodeName === 'BUTTON') out.topPageToggles.push({ nodeId: n.nodeId, text: readText(n).trim() });
         for (const c of n.children || []) walkToggle(c);
       };
       const walkButtons = (n) => {
@@ -480,14 +470,16 @@ async function run() {
       const meanMs = st.totalUs / Math.max(1, st.count) / 1000;
       const maxMs = st.maxUs / 1000;
       console.log(
-        `  ${name.padEnd(36)} count=${String(st.count).padStart(3)}  mean=${meanMs.toFixed(2)}ms  max=${maxMs.toFixed(2)}ms`,
+        `  ${name.padEnd(36)} count=${String(st.count).padStart(3)}  ` +
+          `mean=${meanMs.toFixed(2)}ms  max=${maxMs.toFixed(2)}ms`,
       );
     }
 
     for (const reqName of requiredSpans) {
       assert(
         spanStats.has(reqName) && spanStats.get(reqName).count >= 1,
-        `Missing required Perfetto blink.user_timing span "${reqName}". Found: ${[...spanStats.keys()].join(', ')}`,
+        `Missing required Perfetto blink.user_timing span "${reqName}". ` +
+          `Found: ${[...spanStats.keys()].join(', ')}`,
       );
     }
 
@@ -510,13 +502,10 @@ async function run() {
       }
     }
 
-    assert.equal(
-      runtimeErrors.length,
-      0,
-      `Unexpected runtime errors: ${JSON.stringify(runtimeErrors)}`,
-    );
+    assert.equal(runtimeErrors.length, 0, `Unexpected runtime errors: ${JSON.stringify(runtimeErrors)}`);
     console.log(
-      `\n[PERFETTO TRACE E2E PASSED] Verified all ${requiredSpans.length} required AS:* Perfetto spans across Content Renderer, Service Worker, and Offscreen ORT.`,
+      `\n[PERFETTO TRACE E2E PASSED] Verified all ${requiredSpans.length} required ` +
+        'AS:* Perfetto spans across Content Renderer, Service Worker, and Offscreen ORT.',
     );
   } finally {
     try {

@@ -63,10 +63,7 @@ export function isPlaceholderImageUrl(url: string): boolean {
     } catch {
       // Keep raw lower string if URI decoding fails.
     }
-    if (
-      /width\s*=\s*['"]?1(?:px)?['"]?/.test(decoded) &&
-      /height\s*=\s*['"]?1(?:px)?['"]?/.test(decoded)
-    ) {
+    if (/width\s*=\s*['"]?1(?:px)?['"]?/.test(decoded) && /height\s*=\s*['"]?1(?:px)?['"]?/.test(decoded)) {
       return true;
     }
     const hasDrawableShape = /<(path|polygon|circle|rect|ellipse|image|polyline)\b/.test(decoded);
@@ -319,9 +316,7 @@ export function isDecorativeStripBanner(rect: RectLike, viewportWidth: number): 
   if (rect.width <= 0 || rect.height <= 0 || viewportWidth <= 0) {
     return false;
   }
-  return (
-    rect.width >= viewportWidth * 0.72 && rect.height <= 220 && rect.width / rect.height >= 4.5
-  );
+  return rect.width >= viewportWidth * 0.72 && rect.height <= 220 && rect.width / rect.height >= 4.5;
 }
 
 function rectsOverlapSubstantially(a: RectLike, b: RectLike): boolean {

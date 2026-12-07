@@ -6,7 +6,7 @@ import {
 } from '../src/content/audio_focus';
 
 describe('applyExclusiveAudioFocus & restoreAudioStates', () => {
-  it('mutes previous unmuted media while preserving the active video audio and already-muted elements', () => {
+  it('mutes previous unmuted media while preserving active audio and already-muted elements', () => {
     const activeVideo: MutableMediaLike = { muted: false, isConnected: true };
     const previousVideo: MutableMediaLike = { muted: false, isConnected: true };
     const alreadyMutedAudio: MutableMediaLike = { muted: true, isConnected: true };
@@ -27,7 +27,7 @@ describe('applyExclusiveAudioFocus & restoreAudioStates', () => {
     expect(saved.size).toBe(0);
   });
 
-  it('mutes all media when spatializing a static image or page and restores connected elements on exit', () => {
+  it('mutes all media when spatializing a static image and restores connected elements on exit', () => {
     const playingVideo: MutableMediaLike = { muted: false, isConnected: true };
     const bgAudio: MutableMediaLike = { muted: false, isConnected: true };
     const removedVideo: MutableMediaLike = { muted: false, isConnected: false };
