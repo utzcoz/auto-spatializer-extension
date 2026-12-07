@@ -501,7 +501,7 @@ export function normalizeDepthMap(
       useEma = false;
       sceneCut = true;
     } else if (prevState.lo !== undefined && prevState.hi !== undefined) {
-      const boundsAlpha = 0.14;
+      const boundsAlpha = visualDiff > 0.045 ? 0.42 : 0.16;
       const candLo = prevState.lo + (curLo - prevState.lo) * boundsAlpha;
       const candHi = prevState.hi + (curHi - prevState.hi) * boundsAlpha;
       if (candHi - candLo > 1e-6) {
@@ -568,6 +568,14 @@ export function normalizeDepthMap(
           const delta = Math.abs(shaped - prevSmoothed[i]);
           if (delta <= 0.035) {
             alpha = Math.max(0.1, emaAlpha * 0.45);
+          } else if (delta >= 0.22) {
+            // Large depth discontinuity = moving foreground silhouette departure/arrival:
+            // snap straight to 1.0 so old person outlines never linger even over matching colors.
+            alpha = 1.0;
+          } else if (delta >= 0.14) {
+            const t = (delta - 0.14) / (0.22 - 0.14);
+            const base = Math.min(0.62, emaAlpha + (delta - 0.035) * 1.4);
+            alpha = base + t * (1.0 - base);
           } else {
             alpha = Math.min(0.62, emaAlpha + (delta - 0.035) * 1.4);
           }
@@ -579,22 +587,22 @@ export function normalizeDepthMap(
             const dg = Math.abs(curRgb[o + 1] - activePrevRgb[o + 1]);
             const db = Math.abs(curRgb[o + 2] - activePrevRgb[o + 2]);
             const rgbDelta = Math.max(dr, dg, db);
-            if (rgbDelta >= 34) {
+            if (rgbDelta >= 16) {
               alpha = 1.0;
-            } else if (rgbDelta >= 14) {
-              const motionT = (rgbDelta - 14) / 20;
-              alpha = Math.max(alpha, 0.68 + motionT * 0.32);
-            } else if (rgbDelta <= 6 && delta <= 0.035) {
+            } else if (rgbDelta >= 8) {
+              const motionT = (rgbDelta - 8) / 8;
+              alpha = Math.max(alpha, 0.65 + motionT * 0.35);
+            } else if (rgbDelta <= 5 && delta <= 0.03) {
               alpha = Math.max(0.1, emaAlpha * 0.45);
             }
           } else if (activePrevLuma && curLuma) {
             const lumaDelta = Math.abs(curLuma[i] - activePrevLuma[i]);
-            if (lumaDelta >= 34) {
+            if (lumaDelta >= 16) {
               alpha = 1.0;
-            } else if (lumaDelta >= 14) {
-              const motionT = (lumaDelta - 14) / 20;
-              alpha = Math.max(alpha, 0.68 + motionT * 0.32);
-            } else if (lumaDelta <= 6 && delta <= 0.035) {
+            } else if (lumaDelta >= 8) {
+              const motionT = (lumaDelta - 8) / 8;
+              alpha = Math.max(alpha, 0.65 + motionT * 0.35);
+            } else if (lumaDelta <= 5 && delta <= 0.03) {
               alpha = Math.max(0.1, emaAlpha * 0.45);
             }
           }

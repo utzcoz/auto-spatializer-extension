@@ -330,6 +330,34 @@ describe('RGB-guided temporal EMA, scene cuts, and 16-bit depth packing', () => 
     expect(unpacked.length).toBe(n);
     expect(Math.abs(unpacked[128] - r2.nextState.smoothed[128])).toBeLessThan(1e-4);
   });
+
+  it('snaps departing foreground silhouette to background in 1 frame even over matching-color background', () => {
+    const w = 16;
+    const h = 16;
+    const n = w * h;
+    // Uniform dark RGB across both frames (dark coat moving over dark background -> rgbDelta == 0)
+    const rgb = new Uint8Array(n * 3).fill(28);
+    const frame1 = new Float32Array(n).fill(15);
+    const frame2 = new Float32Array(n).fill(15);
+    for (let y = 4; y < 12; y++) {
+      for (let x = 4; x < 8; x++) frame1[y * w + x] = 100;
+      for (let x = 6; x < 10; x++) frame2[y * w + x] = 100;
+    }
+    const r1 = normalizeDepthMap(frame1, w, h, null, 0.24, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      rgb,
+    });
+    const r2 = normalizeDepthMap(frame2, w, h, r1.nextState, 0.24, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      rgb,
+    });
+    expect(r2.sceneCut).toBe(false);
+    // Pixel (4, 8) was foreground (1.0) in frame1 and is now background (0.0) in frame2:
+    // must snap straight to 0.0 with zero residual person outline.
+    expect(r2.nextState.smoothed[8 * w + 4]).toBeCloseTo(0.0, 5);
+  });
 });
 
 describe('base64 helpers', () => {

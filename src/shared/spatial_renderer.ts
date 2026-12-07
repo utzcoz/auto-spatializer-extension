@@ -255,7 +255,7 @@ export function computeAdaptiveVideoTransitionMs(inferenceMs: number, sceneCut?:
     return 0;
   }
   const safeMs = Number.isFinite(inferenceMs) && inferenceMs > 0 ? inferenceMs : 60;
-  return Math.round(Math.max(45, Math.min(110, safeMs * 0.95 + 20)));
+  return Math.round(Math.max(35, Math.min(75, safeMs * 0.75 + 15)));
 }
 
 /**
@@ -275,17 +275,21 @@ export function computeTwoLayerStretchAlpha(
     return t * t * (3 - 2 * t);
   };
   const depthJump = Math.abs(vertexDepth - pixelGuidedDepth);
-  const jumpReject = ss(0.052, 0.115, depthJump);
-  const cliffSlopeReject = ss(0.032, 0.088, depthFwidth) * ss(0.09, 0.2, depthCliff);
+  const jumpReject = ss(0.045, 0.125, depthJump);
+  const cliffSlopeReject =
+    ss(0.04, 0.1, depthFwidth) * ss(0.1, 0.22, depthCliff) * ss(0.018, 0.055, depthJump);
   return 1.0 - Math.max(jumpReject, cliffSlopeReject);
 }
 
-// Offscreen GPU buffer dimensions for RGB-guided Joint Bilateral Upsampling (Pass A)
-// and 2-step ping-pong background disocclusion inpainting (Pass B1/B2).
-// 512x288 (147k texels) costs < 0.35ms total once per frame on Adreno 750 and is shared
-// across both stereo eyes while giving crisp ~2px-accurate silhouette alignment on 1080p.
-const GUIDED_FBO_W = 512;
-const GUIDED_FBO_H = 288;
+// Offscreen GPU buffer dimensions:
+// - Pass A (RGB-guided JBU) runs at 1024x576 (4x texels vs 512x288) for smooth, alias-free
+//   sub-pixel silhouettes along hair, cheeks, and shoulders on high-PPD VR displays.
+// - Pass B1/B2 (2-step ping-pong background disocclusion inpainting) runs at 512x288 so
+//   26-texel propagation covers >5% horizontal screen width at tiny GPU cost.
+const GUIDED_FBO_W = 1024;
+const GUIDED_FBO_H = 576;
+const INPAINT_FBO_W = 512;
+const INPAINT_FBO_H = 288;
 const ENV_AMB_W = 16;
 const ENV_AMB_H = 8;
 
@@ -326,7 +330,12 @@ float sampleRawDepth(vec2 uv) {
     return cur;
   }
   float prev = texture(uPrevDepthTex, uv).r;
-  return mix(prev, cur, uDepthLerp);
+  // Crossfade only small frame-to-frame depth jitter smoothly; snap large silhouette
+  // jumps (|cur - prev| > 0.12) immediately to cur so moving subjects never leave a
+  // fading previous-frame outline during GPU transition.
+  float jumpSnap = smoothstep(0.04, 0.12, abs(cur - prev));
+  float effLerp = mix(uDepthLerp, 1.0, jumpSnap);
+  return mix(prev, cur, effLerp);
 }
 
 vec2 toColorUv(vec2 uv) {
@@ -356,8 +365,8 @@ void main() {
     0.45, 0.45, 0.45, 0.45
   );
 
-  float sumD = dC * 2.2;
-  float sumW = 2.2;
+  float sumD = dC * 1.1;
+  float sumW = 1.1;
   float minNbr = dC;
   float maxDiff = 0.0;
 
@@ -366,8 +375,10 @@ void main() {
     float dn = sampleRawDepth(nuv);
     vec3 cn = texture(uColorTex, toColorUv(nuv)).rgb;
     vec3 dc = cn - cC;
-    float wC = exp(-dot(dc, dc) * 38.0);
-    float wD = exp(-abs(dn - dC) * 14.0);
+    // Smooth RGB-guided kernel (22.0) snaps depth onto real hair/shoulder contours without
+    // amplifying video compression macroblocks into jagged silhouette aliasing.
+    float wC = exp(-dot(dc, dc) * 22.0);
+    float wD = mix(0.45, 1.0, exp(-abs(dn - dC) * 10.0));
     float w = sWeights[i] * wC * wD;
     sumD += dn * w;
     sumW += w;
@@ -440,13 +451,6 @@ void main() {
   }
 
   float bgDepth = g.b;
-  // Determine which horizontal side has closer genuine background so left/right stereo
-  // disocclusion strips inherit coherent background color from their own side instead of
-  // blending opposite sides of a thin subject into a muddy halo.
-  float dLeft = texture(uGuidedDepthTex, clamp(uv - vec2(uTexel.x * 4.0, 0.0), 0.0, 1.0)).r;
-  float dRight = texture(uGuidedDepthTex, clamp(uv + vec2(uTexel.x * 4.0, 0.0), 0.0, 1.0)).r;
-  float sideBias = clamp((dRight - dLeft) * 8.0, -1.0, 1.0);
-
   // Pass 0 searches near genuine background (3.5 & 8.0 texels); Pass 1 propagates clean
   // filled background deeper behind wider overhangs (7.5 & 17.0 texels -> ~26 texel total reach,
   // covering >5% horizontal screen width for bold +1.0m pop-out + 6DoF head parallax).
@@ -461,28 +465,11 @@ void main() {
     vec2(0.0, -1.0), vec2(0.0, 1.0)
   );
 
-  // Pick a zero-register-array coherent background anchor on the nearer background side
-  // before the 20-tap gather so contrasting left/right backgrounds never blend into grey.
-  float prefDir = (sideBias < 0.0) ? -1.0 : 1.0;
-  vec2 uvAnchor1 = clamp(uv + vec2(prefDir * rA * uTexel.x, 0.0), 0.0, 1.0);
-  vec2 uvAnchor2 = clamp(uv + vec2(prefDir * rB * uTexel.x, 0.0), 0.0, 1.0);
-  vec4 gA1 = texture(uGuidedDepthTex, uvAnchor1);
-  vec4 gA2 = texture(uGuidedDepthTex, uvAnchor2);
-  vec4 sA1 = sampleSrc(uvAnchor1);
-  vec4 sA2 = sampleSrc(uvAnchor2);
-  float scoreA1 = exp(-max(0.0, gA1.r - bgDepth) * 32.0) * mix(1.0 - gA1.a * 0.85, max(0.05, sA1.a), uPassIndex);
-  float scoreA2 = exp(-max(0.0, gA2.r - bgDepth) * 32.0) * mix(1.0 - gA2.a * 0.85, max(0.05, sA2.a), uPassIndex);
-  bool hasAnchor = max(scoreA1, scoreA2) > 0.05;
-  vec3 anchorRgb = (scoreA1 >= scoreA2) ? sA1.rgb : sA2.rgb;
-
   vec3 colSum = vec3(0.0);
   float wSum = 0.0;
 
   for (int i = 0; i < 10; i++) {
     vec2 dir = dirs[i];
-    // Favor the side where background is closer (sideBias < 0 prefers left, > 0 prefers right).
-    float dirSign = (dir.x < -0.01) ? -1.0 : ((dir.x > 0.01) ? 1.0 : 0.0);
-    float wSide = mix(0.45, 1.0, 0.5 + 0.5 * (dirSign * sideBias));
     for (int ring = 0; ring < 2; ring++) {
       float rad = (ring == 0) ? rA : rB;
       vec2 nuv = clamp(uv + dir * rad * uTexel, 0.0, 1.0);
@@ -493,9 +480,7 @@ void main() {
       float wDepth = exp(-depthExcess * 32.0);
       float wConf = mix(1.0 - gn.a * 0.85, max(0.05, sn.a), uPassIndex);
       float wDist = 1.0 / (0.6 + rad * 0.22);
-      vec3 dc = sn.rgb - anchorRgb;
-      float wCohere = hasAnchor ? exp(-dot(dc, dc) * 16.0) : 1.0;
-      float w = wDepth * wConf * wDist * wSide * wCohere;
+      float w = wDepth * wConf * wDist;
       colSum += sn.rgb * w;
       wSum += w;
     }
@@ -688,7 +673,7 @@ vec3 sampleSuperResColor(vec2 uv) {
   float hitMin = minL / max(4.0 * maxL, 1e-4);
   float hitMax = (1.0 - maxL) / min(4.0 * minL - 4.0, -1e-4);
   float lobeBase = clamp(max(-hitMin, hitMax), -0.22, 0.0);
-  float edgeAtten = mix(0.45, 1.0, smoothstep(0.40, 0.12, vDepthGrad));
+  float edgeAtten = mix(0.15, 1.0, smoothstep(0.32, 0.08, vDepthGrad));
   float rcasW = lobeBase * clamp(uSrSharpen * 1.45, 0.0, 1.0) * edgeAtten;
   vec3 sharpened = (c + (n + s + w + e) * rcasW) / (1.0 + 4.0 * rcasW);
 
@@ -728,19 +713,22 @@ void main() {
   // Only draws pixels overhanging a recessed background (gPix.a > 0.01) and fades out
   // cleanly across the outer portal feather so Layer 0 & Layer 1 NEVER double-blend on
   // the screen perimeter (eliminating stereo border ghosting & cutting fill-rate ~45%).
-  float overhangSupport = smoothstep(0.01, 0.14, gPix.a) * smoothstep(0.25, 0.85, mask);
+  float overhangSupport = smoothstep(0.02, 0.22, gPix.a) * smoothstep(0.25, 0.85, mask);
   if (overhangSupport < 0.02) {
     discard;
   }
 
   // Reject stretched rubber-wall triangles bridging steep foreground-to-background depth
-  // jumps via pixel-accurate RGB-guided depth consistency + screen-space depth gradient.
+  // jumps via pixel-accurate 1024x576 RGB-guided depth consistency. Gating cliffSlopeReject
+  // by depthJump ensures foreground pixels on a person's outline are never chopped into
+  // triangular sawtooths by triangle-constant fwidth(vVertexDepth).
   float depthJump = abs(vVertexDepth - gPix.r);
-  float jumpReject = smoothstep(0.052, 0.115, depthJump);
-  float cliffSlopeReject = smoothstep(0.032, 0.088, fwidth(vVertexDepth)) *
-                           smoothstep(0.09, 0.20, gPix.g);
+  float jumpReject = smoothstep(0.045, 0.125, depthJump);
+  float cliffSlopeReject = smoothstep(0.04, 0.10, fwidth(vVertexDepth)) *
+                           smoothstep(0.10, 0.22, gPix.g) *
+                           smoothstep(0.018, 0.055, depthJump);
   float fgAlpha = (1.0 - max(jumpReject, cliffSlopeReject)) * overhangSupport;
-  if (fgAlpha < 0.05) {
+  if (fgAlpha < 0.03) {
     discard;
   }
 
@@ -1627,6 +1615,7 @@ export class SpatialRenderer {
   private depthTexW = 0;
   private depthTexH = 0;
   private depthTexIs16Bit = false;
+  private r16fSupported: boolean | null = null;
   private prevDepthTexW = 0;
   private prevDepthTexH = 0;
   private prevDepthTexIs16Bit = false;
@@ -2017,9 +2006,13 @@ export class SpatialRenderer {
       gl.generateMipmap(gl.TEXTURE_2D);
     });
 
-    // Dedicated 512x288 offscreen FBOs for RGB-guided JBU (TEXTURE5) and 2-step
-    // ping-pong directional background disocclusion inpainting (TEXTURE6 -> TEXTURE7).
-    const createOffscreenTarget = (unit: number): { tex: WebGLTexture; fbo: WebGLFramebuffer } => {
+    // Dedicated offscreen FBOs: 1024x576 for alias-free RGB-guided JBU (TEXTURE5) and
+    // 512x288 for 2-step ping-pong directional background disocclusion inpainting (TEXTURE6 -> TEXTURE7).
+    const createOffscreenTarget = (
+      unit: number,
+      fboW: number,
+      fboH: number,
+    ): { tex: WebGLTexture; fbo: WebGLFramebuffer } => {
       const tex = gl.createTexture()!;
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -2028,30 +2021,20 @@ export class SpatialRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA,
-        GUIDED_FBO_W,
-        GUIDED_FBO_H,
-        0,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        null,
-      );
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, fboW, fboH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       const fbo = gl.createFramebuffer()!;
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       return { tex, fbo };
     };
-    const guidedTarget = createOffscreenTarget(5);
+    const guidedTarget = createOffscreenTarget(5, GUIDED_FBO_W, GUIDED_FBO_H);
     this.guidedDepthTex = guidedTarget.tex;
     this.guidedDepthFbo = guidedTarget.fbo;
-    const bgTargetA = createOffscreenTarget(6);
+    const bgTargetA = createOffscreenTarget(6, INPAINT_FBO_W, INPAINT_FBO_H);
     this.bgInpaintTexA = bgTargetA.tex;
     this.bgInpaintFboA = bgTargetA.fbo;
-    const bgTargetB = createOffscreenTarget(7);
+    const bgTargetB = createOffscreenTarget(7, INPAINT_FBO_W, INPAINT_FBO_H);
     this.bgInpaintTexB = bgTargetB.tex;
     this.bgInpaintFboB = bgTargetB.fbo;
 
@@ -2144,12 +2127,21 @@ export class SpatialRenderer {
         const i1 = i0 + 1;
         const i2 = i0 + (cols + 1);
         const i3 = i2 + 1;
-        indices[iPtr++] = i0;
-        indices[iPtr++] = i2;
-        indices[iPtr++] = i1;
-        indices[iPtr++] = i1;
-        indices[iPtr++] = i2;
-        indices[iPtr++] = i3;
+        if (((x + y) & 1) === 0) {
+          indices[iPtr++] = i0;
+          indices[iPtr++] = i2;
+          indices[iPtr++] = i1;
+          indices[iPtr++] = i1;
+          indices[iPtr++] = i2;
+          indices[iPtr++] = i3;
+        } else {
+          indices[iPtr++] = i0;
+          indices[iPtr++] = i2;
+          indices[iPtr++] = i3;
+          indices[iPtr++] = i0;
+          indices[iPtr++] = i3;
+          indices[iPtr++] = i1;
+        }
       }
     }
 
@@ -2339,7 +2331,10 @@ export class SpatialRenderer {
     const depthSpan = traceStart('AS:gl.updateDepthMap', 'AutoSpatializer: Renderer');
     const gl = this.gl;
     const pixelCount = width * height;
-    const is16Bit = depth.length === pixelCount * 2 && typeof gl.R16F === 'number';
+    let is16Bit =
+      depth.length === pixelCount * 2 &&
+      typeof gl.R16F === 'number' &&
+      this.r16fSupported !== false;
     const uploadDepthTex = (
       unit: number,
       tex: WebGLTexture,
@@ -2362,18 +2357,74 @@ export class SpatialRenderer {
         if (canSub) {
           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.FLOAT, f32);
         } else {
+          if (this.r16fSupported === null && typeof gl.getError === 'function') {
+            gl.getError();
+          }
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, width, height, 0, gl.RED, gl.FLOAT, f32);
+          if (this.r16fSupported === null && typeof gl.getError === 'function') {
+            const err = gl.getError();
+            if (err !== gl.NO_ERROR) {
+              this.r16fSupported = false;
+              is16Bit = false;
+              const fallbackU8 = new Uint8Array(pixelCount);
+              for (let i = 0; i < pixelCount; i++) {
+                fallbackU8[i] = bytes[i * 2];
+              }
+              gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+              gl.texImage2D(
+                gl.TEXTURE_2D,
+                0,
+                gl.R8,
+                width,
+                height,
+                0,
+                gl.RED,
+                gl.UNSIGNED_BYTE,
+                fallbackU8,
+              );
+              return { subImage: false, nextScratch: scratch };
+            }
+            this.r16fSupported = true;
+          }
         }
         return {
           subImage: canSub,
           nextScratch: scratch && scratch.length >= pixelCount ? scratch : f32,
         };
       }
+      const uploadBytes =
+        bytes.length === pixelCount * 2
+          ? (() => {
+              const u8 = new Uint8Array(pixelCount);
+              for (let i = 0; i < pixelCount; i++) u8[i] = bytes[i * 2];
+              return u8;
+            })()
+          : bytes;
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       if (canSub) {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, bytes);
+        gl.texSubImage2D(
+          gl.TEXTURE_2D,
+          0,
+          0,
+          0,
+          width,
+          height,
+          gl.RED,
+          gl.UNSIGNED_BYTE,
+          uploadBytes,
+        );
       } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, bytes);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.R8,
+          width,
+          height,
+          0,
+          gl.RED,
+          gl.UNSIGNED_BYTE,
+          uploadBytes,
+        );
       }
       return { subImage: canSub, nextScratch: scratch };
     };
@@ -3863,7 +3914,8 @@ export class SpatialRenderer {
     );
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // Pass B1: Directional background disocclusion fill (colorTex -> bgInpaintTexA)
+    // Pass B1: Directional background disocclusion fill (colorTex -> bgInpaintTexA @ 512x288)
+    gl.viewport(0, 0, INPAINT_FBO_W, INPAINT_FBO_H);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.bgInpaintFboA);
     gl.useProgram(this.inpaintProgram);
     gl.activeTexture(gl.TEXTURE0);
@@ -3872,7 +3924,7 @@ export class SpatialRenderer {
     gl.activeTexture(gl.TEXTURE0 + 5);
     gl.bindTexture(gl.TEXTURE_2D, this.guidedDepthTex);
     gl.uniform1i(this.uInpaintGuidedTexLoc, 5);
-    gl.uniform2f(this.uInpaintTexel, 1 / GUIDED_FBO_W, 1 / GUIDED_FBO_H);
+    gl.uniform2f(this.uInpaintTexel, 1 / INPAINT_FBO_W, 1 / INPAINT_FBO_H);
     gl.uniform4f(
       this.uInpaintCropRect,
       this.cropRect.x,

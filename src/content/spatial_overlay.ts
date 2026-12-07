@@ -1189,7 +1189,7 @@ export class SpatialOverlay {
       const now = performance.now();
       // Leave ~40% GPU headroom between live depth dispatches so heavy WebGPU inference
       // never starves the 90Hz WebXR render pass or triggers Motion Smoothing blur/flicker.
-      const minGapMs = Math.max(55, Math.min(140, Math.round(this.lastDepthInferenceMs * 0.65)));
+      const minGapMs = Math.max(16, Math.min(80, Math.round(this.lastDepthInferenceMs * 0.35)));
       if (!this.inFlight && now - this.lastDepthSentAt >= minGapMs) {
         this.lastDepthSentAt = now;
         const maxDim = VIDEO_RESOLUTION_MAX_DIM[this.settings.videoResolution];
@@ -1529,6 +1529,10 @@ export class SpatialOverlay {
     }
     this.inFlight = true;
     const reqEpoch = this.depthEpoch;
+    const capturedVideoTime =
+      isVideo && this.frameSource.element instanceof HTMLVideoElement
+        ? this.frameSource.element.currentTime
+        : null;
     try {
       let capture =
         !isVideo &&
@@ -1588,6 +1592,14 @@ export class SpatialOverlay {
       );
 
       if (!result || result.dropped || this.disposed || reqEpoch !== this.depthEpoch) {
+        return;
+      }
+      if (
+        capturedVideoTime !== null &&
+        this.frameSource.element instanceof HTMLVideoElement &&
+        !this.frameSource.element.srcObject &&
+        Math.abs(this.frameSource.element.currentTime - capturedVideoTime) > 0.6
+      ) {
         return;
       }
       if (result.error) {

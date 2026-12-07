@@ -87,9 +87,9 @@ export function computeOptimalMeshGrid(
   if (platform === 'android' || cores <= 4) {
     return { cols: 128, rows: 72 };
   }
-  // 256x144 (37,265 verts, safely < 65,535 Uint16 limit) gives 78% finer silhouette
-  // resolution than 192x108 to eliminate jagged sawtooth mesh tears along moving subjects.
-  return { cols: 256, rows: 144 };
+  // 320x180 (58,101 verts, safely < 65,535 Uint16 limit) gives 56% denser silhouette
+  // triangles than 256x144 to eliminate jagged sawtooth aliasing along curved subjects.
+  return { cols: 320, rows: 180 };
 }
 
 /** Reads platform runtime characteristics safely across DOM, worker, and test envs. */

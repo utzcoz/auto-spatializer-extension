@@ -511,7 +511,7 @@ async function runDepthInference(
           spec.outputKind === 'depth'
             ? convertLinearDepthToDisparity(rawModelOutput, pixelCount, undefined, floorState)
             : rawModelOutput;
-        const emaAlpha = isVideo ? (payload.comfortMode === false ? 0.24 : 0.18) : 0;
+        const emaAlpha = isVideo ? (payload.comfortMode === false ? 0.32 : 0.24) : 0;
         const normSpan = traceStart('AS:ort.normalizeDepth', 'AutoSpatializer: Inference');
         const norm = normalizeDepthMap(rawDisparity, width, height, prevState, emaAlpha, {
           enhanceSubjects: true,

@@ -1241,10 +1241,10 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(mid16[0]).toBe(128);
     expect(mid16[1]).toBe(0);
 
-    // 2. Verify adaptive video transition timing: 0ms on cut, brisk on fast WebGPU, <= 110ms on slow WASM.
+    // 2. Verify adaptive video transition timing: 0ms on cut, brisk on fast WebGPU, <= 75ms on slow WASM.
     expect(computeAdaptiveVideoTransitionMs(40, true)).toBe(0);
-    expect(computeAdaptiveVideoTransitionMs(40, false)).toBe(58);
-    expect(computeAdaptiveVideoTransitionMs(200, false)).toBe(110);
+    expect(computeAdaptiveVideoTransitionMs(40, false)).toBe(45);
+    expect(computeAdaptiveVideoTransitionMs(200, false)).toBe(75);
 
     // 3. Verify SpatialRenderer uploads 16-bit depth to R16F, skips prevDepthTex on sceneCut=true,
     // and clears residual depth state cleanly on resetDepthState().
