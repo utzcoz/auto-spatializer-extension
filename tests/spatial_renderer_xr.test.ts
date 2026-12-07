@@ -482,8 +482,9 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
 
     // Simulate activeTexture(TEXTURE2) left behind by overlays before next frame
     // updates video & depth textures.
+    // Upload native 1080p video + depth on Frame 2
     gl.textureUploads = [];
-    renderer.updateColorTexture({} as TexImageSource, 1280, 720);
+    renderer.updateColorTexture({} as TexImageSource, 1920, 1080);
     renderer.updateDepthMap(new Uint8Array(256 * 144), 256, 144);
     expect(gl.textureUploads).toEqual([
       { unit: 0, texId: 1, kind: 'texImage2D' },
@@ -509,8 +510,8 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(gl.cullFaceEnabled).toBe(false);
 
     // Two-Layer rendering issues Layer 0 (inpainted background) + Layer 1 (foreground cutout)
-    // for each eye (2 layers x 2 eyes = 4 draws); 720p matches the 1024x1024 mock eye cap so
-    // it stays directly on unit 0 isolated from HUD panels on unit 2.
+    // for each eye (2 layers x 2 eyes = 4 draws); native 1080p bypasses Pass-1 SR and stays
+    // directly on unit 0 isolated from HUD panels on unit 2.
     const screenDraws = gl.drawCalls.filter((c) => c.program === 'screen');
     expect(screenDraws).toHaveLength(4);
 
@@ -1511,21 +1512,48 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     renderer.dispose();
   });
 
-  it('runs 2-pass WebGL2 FSR EASU FBO once per sub-HD frame and bypasses native 1080p or SR off', () => {
+  it('upscales <1080p media to 1080p via Catmull-Rom FBO and keeps >=1080p original quality', () => {
+    // Sub-1080p landscape (360p, 480p, 720p, 900p) -> 1920x1080
+    expect(computeGpuSrTargetDimensions(640, 360, 1920, 1080)).toEqual({
+      active: true,
+      width: 1920,
+      height: 1080,
+    });
     expect(computeGpuSrTargetDimensions(854, 480, 1920, 1080)).toEqual({
       active: true,
       width: 1920,
       height: 1080,
     });
-    expect(computeGpuSrTargetDimensions(854, 480, 1280, 720)).toEqual({
+    expect(computeGpuSrTargetDimensions(1280, 720, 1920, 1080)).toEqual({
       active: true,
-      width: 1280,
-      height: 720,
+      width: 1920,
+      height: 1080,
+    });
+    expect(computeGpuSrTargetDimensions(1600, 900, 1920, 1080)).toEqual({
+      active: true,
+      width: 1920,
+      height: 1080,
+    });
+    // Sub-1080p portrait -> 1080x1920; native >=1080p portrait & landscape bypass untouched
+    expect(computeGpuSrTargetDimensions(720, 1280, 1920, 1080)).toEqual({
+      active: true,
+      width: 1080,
+      height: 1920,
+    });
+    expect(computeGpuSrTargetDimensions(1080, 1920, 1920, 1080)).toEqual({
+      active: false,
+      width: 1080,
+      height: 1920,
     });
     expect(computeGpuSrTargetDimensions(1920, 1080, 1920, 1080)).toEqual({
       active: false,
       width: 1920,
       height: 1080,
+    });
+    expect(computeGpuSrTargetDimensions(3840, 2160, 1920, 1080)).toEqual({
+      active: false,
+      width: 3840,
+      height: 2160,
     });
 
     let rafCb: (() => void) | null = null;
@@ -1578,8 +1606,17 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(gl.drawCalls.filter((c) => c.program === 'easu')).toHaveLength(0);
     expect(gl.drawCalls.filter((c) => c.program === 'screen')[0].uniformSamplers.uColorTex).toBe(0);
 
-    // Native 1080p bypasses EASU completely even when SR is 'gpu'.
+    // 720p media also defaults to 1080p (1920x1080) Pass-1 Catmull-Rom upscaling!
     renderer.setParams({ superResolution: 'gpu' });
+    renderer.updateColorTexture({ width: 1280, height: 720 } as unknown as HTMLCanvasElement, 1280, 720);
+    gl.drawCalls = [];
+    rafCb!();
+    const easu720 = gl.drawCalls.filter((c) => c.program === 'easu');
+    expect(easu720).toHaveLength(1);
+    expect(easu720[0].viewport).toEqual([0, 0, 1920, 1080]);
+    expect(gl.drawCalls.filter((c) => c.program === 'screen')[0].uniformSamplers.uColorTex).toBe(14);
+
+    // Native 1080p bypasses EASU completely even when SR is 'gpu'.
     renderer.updateColorTexture({ width: 1920, height: 1080 } as unknown as HTMLCanvasElement, 1920, 1080);
     gl.drawCalls = [];
     rafCb!();

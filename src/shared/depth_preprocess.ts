@@ -657,9 +657,9 @@ export function normalizeDepthMap(
       return norm;
     }
     const bimodalT = Math.max(0, Math.min(1, (activeIqrNorm - 0.36) / (0.62 - 0.36)));
-    const gamma = 0.82 + bimodalT * 0.08;
-    const slope = 4.0 - bimodalT * 1.3;
-    const sigmoidMix = 0.4 - bimodalT * 0.2;
+    const gamma = 0.84 + bimodalT * 0.04;
+    const slope = 3.8 - bimodalT * 0.7;
+    const sigmoidMix = 0.4 - bimodalT * 0.12;
     const gammaExpanded = norm ** gamma;
     const t = (norm - activeMedNorm) * slope;
     const sigmoid = 1 / (1 + Math.exp(-t));

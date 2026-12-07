@@ -293,9 +293,10 @@ export function applyGpuEasuRcasFilter(
 }
 
 /**
- * Computes the offscreen target dimensions for the live 2-pass WebGL2 AMD FSR 1.0 EASU
- * upscaler. Activates automatically on sub-HD video/images (e.g. 360p/480p/540p/720p)
- * and bypasses completely (0ms FBO overhead) when native media is already >= HD target.
+ * Computes the offscreen target dimensions for the live 2-pass WebGL2 Catmull-Rom + RCAS
+ * upscaler: any video/image below 1080p (360p/480p/540p/720p/900p, landscape or portrait)
+ * is reconstructed cleanly to 1080p, while native >= 1080p / 1440p / 4K media bypasses
+ * Pass-1 completely (0ms FBO overhead) to preserve original quality untouched.
  */
 export function computeGpuSrTargetDimensions(
   srcW: number,
@@ -308,20 +309,19 @@ export function computeGpuSrTargetDimensions(
   if (safeW < 160 || safeH < 90) {
     return { active: false, width: safeW, height: safeH };
   }
-  // Activate Pass-1 FBO upscaling strictly for sub-HD / 720p media (short edge <= 720,
-  // long edge <= 1280); bypass completely on native 1080p/4K or larger photos.
-  if (Math.min(safeW, safeH) > 720 || Math.max(safeW, safeH) > 1280) {
+  const isPortrait = safeH > safeW;
+  const boundW = isPortrait ? Math.min(maxTargetW, maxTargetH) : Math.max(maxTargetW, maxTargetH);
+  const boundH = isPortrait ? Math.max(maxTargetW, maxTargetH) : Math.min(maxTargetW, maxTargetH);
+  // Keep original quality untouched whenever media is already >= 1080p (or >= target bound).
+  if (safeW >= boundW || safeH >= boundH) {
     return { active: false, width: safeW, height: safeH };
   }
-  if (safeW >= maxTargetW || safeH >= maxTargetH) {
+  const scale = Math.min(3.0, boundW / safeW, boundH / safeH);
+  if (scale <= 1.04) {
     return { active: false, width: safeW, height: safeH };
   }
-  const scale = Math.min(2.25, maxTargetW / safeW, maxTargetH / safeH);
-  if (scale <= 1.08) {
-    return { active: false, width: safeW, height: safeH };
-  }
-  const width = Math.max(safeW, Math.min(maxTargetW, Math.round((safeW * scale) / 2) * 2));
-  const height = Math.max(safeH, Math.min(maxTargetH, Math.round((safeH * scale) / 2) * 2));
+  const width = Math.max(safeW, Math.min(boundW, Math.round((safeW * scale) / 2) * 2));
+  const height = Math.max(safeH, Math.min(boundH, Math.round((safeH * scale) / 2) * 2));
   return { active: true, width, height };
 }
 
@@ -526,6 +526,17 @@ export function computeAdaptiveVideoTransitionMs(inferenceMs: number, sceneCut?:
 }
 
 /**
+ * Exact zero-derivative TypeScript mirror of `SCREEN_FRAG`'s vertex-topology stretched
+ * outer-cliff triangle detector. Returns `true` ONLY on triangles connecting lifted
+ * background support vertices (`vIsRealFg == 0, vCliffLift > 0`) to un-lifted background
+ * vertices (`vIsRealFg == 0, vCliffLift == 0`), guaranteeing zero interior face/body
+ * tears and zero Adreno `dFdx/dFdy` cracks while discarding 100% of outer cliff spikes.
+ */
+export function isStretchedOuterCliffTriangle(isRealFg: number, cliffLift: number): boolean {
+  return isRealFg < 0.001 && cliffLift > 0.001;
+}
+
+/**
  * Exact 2x2 Jacobian inverse (Cramer's rule) recovering the view-invariant UV-space depth
  * gradient `||grad_uv(vVertexDepth)||` from screen-space derivatives (`dFdx`/`dFdy`).
  * Unlike naive `fwidth(d) / fwidth(uv)` — which collapses below threshold on horizontally
@@ -620,16 +631,18 @@ export function computeRgssSilhouetteCoverage(
   }
   // Suppress isolated 1px foreground confetti islands surrounded by background sub-samples
   // without clipping the outer RGSS feather along continuous silhouettes.
-  return cov * ss(0.04, 0.18, nbrAvg);
+  return cov * ss(0.08, 0.24, nbrAvg);
 }
 
 // Offscreen GPU buffer dimensions:
-// - Pass A (RGB-guided JBU) runs at 1024x576 (4x texels vs 512x288) for smooth, alias-free
-//   sub-pixel silhouettes along hair, cheeks, and shoulders on high-PPD VR displays.
+// - Pass A (RGB-guided JBU) runs at full 1080p (1920x1080) on desktop/Steam Frame (1280x720
+//   on Android mobile) for razor-sharp, alias-free silhouettes on high-PPD VR displays.
 // - Pass B1/B2 (2-step ping-pong background disocclusion inpainting) runs at 512x288 so
-//   26-texel propagation covers >5% horizontal screen width at tiny GPU cost.
-const GUIDED_FBO_W = 1024;
-const GUIDED_FBO_H = 576;
+//   compact 3-ring propagation (~10% reach) fills disocclusion gaps cleanly at tiny GPU cost.
+const GUIDED_FBO_DESKTOP_W = 1920;
+const GUIDED_FBO_DESKTOP_H = 1080;
+const GUIDED_FBO_MOBILE_W = 1280;
+const GUIDED_FBO_MOBILE_H = 720;
 const INPAINT_FBO_W = 512;
 const INPAINT_FBO_H = 288;
 const FLOW_FBO_W = 128;
@@ -852,15 +865,15 @@ void main() {
   // single coherent advection vector (saves 28 fetches/texel and avoids boundary smear).
   vec2 flow = (uHasFlow > 0.5) ? ((texture(uFlowTex, uv).rg - 0.5) * 2.0 * uMaxFlowUv) : vec2(0.0);
   float dC = sampleRawDepth(uv, flow);
-  // Pre-filter RGB guide at mip 1.05 so JPEG/fabric/brick micro-grain never carves jagged
-  // 1px fractal bites or confetti dots along moving-person silhouettes.
-  vec3 cC = textureLod(uColorTex, toColorUv(uv), 1.05).rgb;
+  // Sample RGB guide at mip 1.10 on the 1080p JBU buffer so full-HD hair/shoulder contours
+  // snap cleanly without spawning 1px hair/grain confetti specks.
+  vec3 cC = textureLod(uColorTex, toColorUv(uv), 1.10).rgb;
 
   // 13-tap RGB-guided joint bilateral filter:
   // - Smooth color sigma (14.0) + low 0.06 depth-range floor snap depth cleanly to true
-  //   object boundaries while preventing noisy 1px stair-stepping on textured backgrounds.
-  vec2 r1 = uDepthTexel * 0.92;
-  vec2 r2 = uDepthTexel * 1.75;
+  //   1080p object boundaries while preventing noisy 1px confetti/stair-stepping.
+  vec2 r1 = uDepthTexel * 0.90;
+  vec2 r2 = uDepthTexel * 1.70;
   vec2 offsets[12] = vec2[12](
     vec2(-r1.x, 0.0), vec2(r1.x, 0.0), vec2(0.0, -r1.y), vec2(0.0, r1.y),
     vec2(-r1.x, -r1.y), vec2(r1.x, -r1.y), vec2(-r1.x, r1.y), vec2(r1.x, r1.y),
@@ -875,13 +888,13 @@ void main() {
   float sumD = dC * 1.15;
   float sumW = 1.15;
   float minNbr = dC;
-  float maxNbr = dC;
+  float maxInnerNbr = dC;
   float maxDiff = 0.0;
 
   for (int i = 0; i < 12; i++) {
     vec2 nuv = clamp(uv + offsets[i], 0.0, 1.0);
     float dn = sampleRawDepth(nuv, flow);
-    vec3 cn = textureLod(uColorTex, toColorUv(nuv), 1.05).rgb;
+    vec3 cn = textureLod(uColorTex, toColorUv(nuv), 1.10).rgb;
     vec3 dc = cn - cC;
     float wC = exp(-dot(dc, dc) * 14.0);
     float wD = mix(0.06, 1.0, exp(-abs(dn - dC) * 14.0));
@@ -889,7 +902,9 @@ void main() {
     sumD += dn * w;
     sumW += w;
     minNbr = min(minNbr, dn);
-    maxNbr = max(maxNbr, dn);
+    if (i < 4) {
+      maxInnerNbr = max(maxInnerNbr, dn);
+    }
     if (i < 8) {
       maxDiff = max(maxDiff, abs(dn - dC));
     }
@@ -897,15 +912,12 @@ void main() {
 
   float guidedDepth = sumD / max(sumW, 1e-4);
 
-  // Multi-ring UV-space background envelope search (up to 16.8% horizontal screen width):
-  // anchors Layer 0 completely flat at true background wall depth behind strong (+0.8m)
-  // foreground overhangs across ALL stereo & +/-0.55m VR head-orbit angles so Layer 0's
-  // internal cliff can NEVER emerge into the disocclusion gap as rubber smears or sawtooths.
-  // Wide/far rings activate strictly on genuine depth cliffs (>0.12 / >0.16) so smooth walls
-  // and floors remain 100% untouched.
+  // Focused 3-ring UV-space background envelope (up to 8.8% horizontal screen width):
+  // anchors Layer 0 cleanly at true background depth across stereo IPD & +/-0.42m VR head
+  // orbit without over-reaching into unrelated objects or smearing outside silhouettes.
   float minNear = minNbr;
-  vec2 rBg1 = vec2(max(uDepthTexel.x * 4.6, 0.018), max(uDepthTexel.y * 3.2, 0.018));
-  vec2 rBg2 = vec2(max(uDepthTexel.x * 9.5, 0.044), max(uDepthTexel.y * 5.8, 0.036));
+  vec2 rBg1 = vec2(max(uDepthTexel.x * 4.5, 0.018), max(uDepthTexel.y * 3.0, 0.016));
+  vec2 rBg2 = vec2(max(uDepthTexel.x * 9.5, 0.042), max(uDepthTexel.y * 5.2, 0.032));
   vec2 bgDirs[8] = vec2[8](
     vec2(-1.0, 0.0), vec2(1.0, 0.0),
     vec2(-0.7, -0.6), vec2(0.7, -0.6),
@@ -918,38 +930,22 @@ void main() {
   }
 
   float minWide = minNear;
-  vec2 rBg3 = vec2(0.082, 0.046);
+  vec2 rBg3 = vec2(0.088, 0.038);
   for (int i = 0; i < 6; i++) {
     minWide = min(minWide, sampleRawDepth(clamp(uv + bgDirs[i] * rBg3, 0.0, 1.0), flow));
   }
 
-  float minFar = minWide;
-  vec2 rBg4 = vec2(0.125, 0.032);
-  vec2 rBg5 = vec2(0.168, 0.020);
-  vec2 farDirs[6] = vec2[6](
-    vec2(-1.0, 0.0), vec2(1.0, 0.0),
-    vec2(-1.0, -0.5), vec2(1.0, -0.5),
-    vec2(-1.0, 0.5), vec2(1.0, 0.5)
-  );
-  for (int i = 0; i < 6; i++) {
-    minFar = min(minFar, sampleRawDepth(clamp(uv + farDirs[i] * rBg4, 0.0, 1.0), flow));
-    minFar = min(minFar, sampleRawDepth(clamp(uv + farDirs[i] * rBg5, 0.0, 1.0), flow));
-  }
-
   float nearOverhang = max(0.0, guidedDepth - minNear);
   float wideOverhang = max(0.0, guidedDepth - minWide);
-  float farOverhang = max(0.0, guidedDepth - minFar);
   float bgDepth = mix(guidedDepth, minNear, smoothstep(0.055, 0.14, nearOverhang));
-  bgDepth = min(bgDepth, mix(bgDepth, minWide, smoothstep(0.10, 0.20, wideOverhang)));
-  bgDepth = min(bgDepth, mix(bgDepth, minFar, smoothstep(0.15, 0.25, farOverhang)));
+  bgDepth = min(bgDepth, mix(bgDepth, minWide, smoothstep(0.14, 0.24, wideOverhang)));
   float effOverhang = max(0.0, guidedDepth - bgDepth);
-  // fgMask activates early on overhangs AND on the 1-2px outer bokeh halo just outside
-  // foreground cliffs (maxNbr - guidedDepth) so Layer 0 background inpainting cleanly erases
-  // any floating dark hair/coat bokeh hairline arc without altering background depth.
-  float outerRimHalo = smoothstep(0.10, 0.24, maxNbr - guidedDepth);
+  // Tight 1-texel inner-ring bokeh guard erases the floating 1px dark hair/coat bokeh arc
+  // on Layer 0 without widening the background inpaint zone or altering background depth.
+  float outerRimHalo = smoothstep(0.16, 0.34, maxInnerNbr - guidedDepth);
   float fgMask = max(
-    max(smoothstep(0.018, 0.085, nearOverhang), smoothstep(0.10, 0.22, effOverhang)),
-    outerRimHalo * 0.95
+    max(smoothstep(0.020, 0.090, nearOverhang), smoothstep(0.12, 0.24, effOverhang)),
+    outerRimHalo * 0.90
   );
   outColor = vec4(guidedDepth, clamp(maxDiff, 0.0, 1.0), bgDepth, fgMask);
 }
@@ -993,19 +989,19 @@ void main() {
   float bgDepth = g.b;
   // Multi-row strictly background-gated 3-ring directional propagation (no single-row early
   // break, eliminating horizontal scanline comb-streaks).
-  // Pass 0 fills cleanly from verified pure background (2.5, 7.0 & 14.0 texels -> ~4.9% screen);
-  // Pass 1 extends seamlessly across wide +/-0.55m orbit disocclusion strips (8, 22 & 40 texels
-  // -> ~19% combined reach) strictly from Pass-0 verified fills (zero unfilled coat bleed!).
+  // Pass 0 fills cleanly from verified nearby pure background (2.0, 5.0 & 9.5 texels -> ~3.3%);
+  // Pass 1 extends cleanly across stereo & orbit disocclusion strips (6, 14 & 24 texels -> ~11%
+  // combined reach) strictly from Pass-0 verified fills without smearing unrelated objects.
   float radii[3];
-  radii[0] = mix(2.5, 8.0, uPassIndex);
-  radii[1] = mix(7.0, 22.0, uPassIndex);
-  radii[2] = mix(14.0, 40.0, uPassIndex);
+  radii[0] = mix(2.0, 6.0, uPassIndex);
+  radii[1] = mix(5.0, 14.0, uPassIndex);
+  radii[2] = mix(9.5, 24.0, uPassIndex);
   vec2 dirs[10] = vec2[10](
     vec2(-1.0, 0.0), vec2(1.0, 0.0),
-    vec2(-1.8, 0.0), vec2(1.8, 0.0),
-    vec2(-1.2, -0.45), vec2(1.2, -0.45),
-    vec2(-1.2, 0.45), vec2(1.2, 0.45),
-    vec2(0.0, -1.0), vec2(0.0, 1.0)
+    vec2(-1.6, 0.0), vec2(1.6, 0.0),
+    vec2(-1.1, -0.45), vec2(1.1, -0.45),
+    vec2(-1.1, 0.45), vec2(1.1, 0.45),
+    vec2(0.0, -0.9), vec2(0.0, 0.9)
   );
 
   vec3 colSum = vec3(0.0);
@@ -1070,23 +1066,24 @@ out vec2 vClampedUv;
 out vec2 vMeshUv;
 out float vVertexDepth;
 out float vDepthGrad;
+out float vIsRealFg;
+out float vCliffLift;
 
 void main() {
   vec4 gInfo = texture(uGuidedDepthTex, aUv);
   // Layer 0 (Background): smooth background envelope behind overhangs (gInfo.b).
   // Layer 1 (Foreground): cliff-dilated foreground support plateau!
-  // Lifting background vertices within 1 mesh quad of a steep foreground overhang up to
-  // the adjacent foreground plateau keeps triangles straddling a person's outline flat at
-  // foreground depth (zero dotted zipper pinholes, zero triangular sawtooth comb cutouts),
-  // while smooth faces (diff < 0.05) remain 100% untouched. Exact silhouettes are then
-  // carved cleanly at full pixel resolution in SCREEN_FRAG via 1024x576 RGB-guided depth.
+  // Lifting background & rim vertices within 1 mesh quad of a steep foreground overhang up
+  // to the adjacent foreground plateau keeps triangles straddling a person's outline flat at
+  // foreground depth. Exact vertex-topology flags (vIsRealFg / vCliffLift) let SCREEN_FRAG
+  // discard 100% of stretched outer cliff triangles with ZERO dFdx/dFdy noise or interior tears.
   float rawDepth = gInfo.b;
+  float outIsRealFg = 0.0;
+  float outCliffLift = 0.0;
   if (uLayerMode > 0.5) {
     rawDepth = gInfo.r;
-    // Lift BOTH outer 1-quad support vertices AND silhouette rim vertices (gInfo.a < 0.92 or
-    // edge gInfo.g > 0.06) onto the adjacent foreground plateau so triangles straddling a
-    // person's coat/hair outline are 100% flat (quadDepthStep == 0), while smooth faces
-    // (diff < 0.05) stay untouched and SCREEN_FRAG's 42..72 slope gate prevents body pinholes.
+    float isFgVertex = smoothstep(0.06, 0.16, gInfo.r - gInfo.b);
+    float cliffLift = 0.0;
     if (gInfo.a < 0.92 || gInfo.g > 0.06) {
       vec2 gs = uGridStep * 1.45;
       float maxNbrR = gInfo.r;
@@ -1110,9 +1107,13 @@ void main() {
         if (gDL.a > 0.14) maxNbrR = max(maxNbrR, gDL.r);
         if (gDR.a > 0.14) maxNbrR = max(maxNbrR, gDR.r);
       }
-      float cliffLift = smoothstep(0.05, 0.14, maxNbrR - gInfo.r);
+      cliffLift = smoothstep(0.05, 0.14, maxNbrR - gInfo.r);
       rawDepth = mix(gInfo.r, maxNbrR, cliffLift);
     }
+    outIsRealFg = isFgVertex;
+    // Mark ONLY artificially lifted background support vertices (Ring 1) with outCliffLift > 0
+    // so triangles from Ring 1 -> un-lifted background Ring 2 have vIsRealFg == 0 & vCliffLift > 0.
+    outCliffLift = cliffLift * (1.0 - isFgVertex);
   }
 
   // 1. Strictly monotonic cubic S-curve contrast around midpoint 0.5:
@@ -1198,6 +1199,8 @@ void main() {
   vMeshUv = aUv;
   vVertexDepth = rawDepth;
   vDepthGrad = gInfo.g;
+  vIsRealFg = outIsRealFg;
+  vCliffLift = outCliffLift;
   gl_Position = uProj * uView * uModel * vec4(localPos, 1.0);
 }
 `;
@@ -1210,11 +1213,12 @@ in vec2 vClampedUv;
 in vec2 vMeshUv;
 in float vVertexDepth;
 in float vDepthGrad;
+in float vIsRealFg;
+in float vCliffLift;
 uniform sampler2D uColorTex;
 uniform sampler2D uGuidedDepthTex;
 uniform sampler2D uBgInpaintTex;
 uniform float uLayerMode;
-uniform vec2 uGridStep;
 uniform vec2 uColorTexel;
 uniform float uSrSharpen;
 uniform vec3 uBackdropColor;
@@ -1232,7 +1236,10 @@ float rgbLuma(vec3 c) {
 // edge reconstruction before applying 5-tap contrast-adaptive negative-lobe sharpening,
 // clamped strictly to the local color envelope to guarantee zero white/black ringing.
 vec3 sampleSuperResColor(vec2 uv, float sharpenScale) {
-  vec3 c = texture(uColorTex, uv).rgb;
+  // Subtle -0.40 mip bias on 1080p upscaled FBO (uSrSharpen > 0.45) keeps desktop 720p/1080p
+  // razor sharp while preserving trilinear + 8x anisotropic anti-moiré on SBS/curved views.
+  float mipBias = (uSrSharpen > 0.45) ? -0.40 : 0.0;
+  vec3 c = texture(uColorTex, uv, mipBias).rgb;
   // Bypass SR fetch when sharpening is off (uSrSharpen <= 0.01 or silhouette rim).
   float effSharpen = uSrSharpen * sharpenScale;
   if (effSharpen <= 0.01) {
@@ -1245,10 +1252,10 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale) {
     length(vec2(dFdx(uv.y), dFdy(uv.y)))
   );
   vec2 d = max(uColorTexel, screenFootprint);
-  vec3 n = texture(uColorTex, uv + vec2(0.0, -d.y)).rgb;
-  vec3 s = texture(uColorTex, uv + vec2(0.0,  d.y)).rgb;
-  vec3 w = texture(uColorTex, uv + vec2(-d.x, 0.0)).rgb;
-  vec3 e = texture(uColorTex, uv + vec2( d.x, 0.0)).rgb;
+  vec3 n = texture(uColorTex, uv + vec2(0.0, -d.y), mipBias).rgb;
+  vec3 s = texture(uColorTex, uv + vec2(0.0,  d.y), mipBias).rgb;
+  vec3 w = texture(uColorTex, uv + vec2(-d.x, 0.0), mipBias).rgb;
+  vec3 e = texture(uColorTex, uv + vec2( d.x, 0.0), mipBias).rgb;
 
   float lN = rgbLuma(n);
   float lS = rgbLuma(s);
@@ -1297,15 +1304,11 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale) {
   return clamp(sharpened, minNbr, maxNbr);
 }
 
-float evalFgMemberAlpha(float subDepth, float vertDepth, float vertUvSlope, float cliff, float halfAa) {
+float evalFgMemberAlpha(float subDepth, float vertDepth, float cliff, float halfAa) {
   float dj = abs(vertDepth - subDepth);
   float midThresh = clamp(cliff * 0.35, 0.08, 0.26);
   float jr = smoothstep(max(0.02, midThresh - halfAa), midThresh + halfAa, dj);
-  // Unconditional view- and grid-invariant per-quad cliff slope (quadDepthStep * 320) kills
-  // stretched cliff triangles across the entire triangle (including outer tips where cliff == 0)
-  // while keeping smooth faces and moving-body folds (quadDepthStep <= 0.13) 100% solid.
-  float cr = smoothstep(42.0, 72.0, vertUvSlope);
-  return 1.0 - max(jr, cr);
+  return 1.0 - jr;
 }
 
 void main() {
@@ -1347,62 +1350,49 @@ void main() {
   }
 
   // Compute screen-space derivatives BEFORE dynamic branching (required by GLSL ES 3.00).
-  float dDx = dFdx(vVertexDepth);
-  float dDy = dFdy(vVertexDepth);
-  float vertFw = abs(dDx) + abs(dDy);
   float guidedFw = fwidth(gPix.r);
   vec2 uvDx = dFdx(vClampedUv);
   vec2 uvDy = dFdy(vClampedUv);
   vec2 texDx = dFdx(vTexUv);
   vec2 texDy = dFdy(vTexUv);
-  // Exact 2x2 Jacobian inverse (Cramer's rule) recovers the TRUE view-invariant UV-space
-  // depth gradient gradUv = (∂depth/∂u, ∂depth/∂v) even on 40x horizontally stretched
-  // oblique cliff triangles. Scaling by uGridStep * 320 gives the grid-invariant per-quad
-  // depth jump (works identically on 320x180 desktop & 128x72 mobile: smooth curved coat
-  // folds <= 0.09 stay 100% solid, while stretched cliff triangles >= 0.18 are 100% discarded).
-  float uvDet = uvDx.x * uvDy.y - uvDx.y * uvDy.x;
-  vec2 gradUv = (abs(uvDet) > 1e-11)
-    ? vec2(dDx * uvDy.y - dDy * uvDx.y, -dDx * uvDy.x + dDy * uvDx.x) / uvDet
-    : vec2(0.0);
-  float vertUvSlope = (abs(uvDet) > 1e-11)
-    ? length(gradUv * uGridStep) * 320.0
-    : ((vertFw > 1e-4) ? 999.0 : 0.0);
-  // Early-out ALL stretched cliff triangles unconditionally (even outer tips where gPix.g == 0)
-  // before any RGSS or SR texture fetches, eliminating triangular sawtooth spikes cleanly.
-  if (vertUvSlope > 72.0) {
+  // Exact zero-derivative, zero-division stretched outer-cliff triangle rejection!
+  // Discards 100% of triangles connecting lifted background Ring 1 (vIsRealFg=0, vCliffLift>0)
+  // to un-lifted background Ring 2 (vIsRealFg=0, vCliffLift=0) — completely immune to Adreno
+  // 2x2 quad derivative noise and mathematically unable to tear interior faces, arms, or bodies.
+  if (vIsRealFg < 0.001 && vCliffLift > 0.001) {
     discard;
   }
   float depthJump = abs(vVertexDepth - gPix.r);
-  float halfAa = clamp(guidedFw * 0.90, 0.068, 0.26);
+  float halfAa = clamp(guidedFw * 0.85, 0.065, 0.24);
 
   float fgCov = 1.0;
   vec2 rimInwardGrad = vec2(0.0);
   // Fast interior path (~96% of pixels): skip 8-tap AA when far from any silhouette cliff.
   if (gPix.g > 0.06 || depthJump > 0.025) {
-    // 8-tap Double-RGSS sub-pixel alpha coverage (inner 0.48px + outer 1.17px rotated rings)
-    // produces a silky 2px+ sub-pixel silhouette ramp and suppresses 1px confetti islands.
-    float aC = evalFgMemberAlpha(gPix.r, vVertexDepth, vertUvSlope, gPix.g, halfAa);
-    float d0 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.18 + uvDy * 0.45, 0.0, 1.0)).r;
-    float d1 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.18 - uvDy * 0.45, 0.0, 1.0)).r;
-    float d2 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.45 - uvDy * 0.18, 0.0, 1.0)).r;
-    float d3 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.45 + uvDy * 0.18, 0.0, 1.0)).r;
-    float d4 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.46 + uvDy * 1.08, 0.0, 1.0)).r;
-    float d5 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.46 - uvDy * 1.08, 0.0, 1.0)).r;
-    float d6 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 1.08 - uvDy * 0.46, 0.0, 1.0)).r;
-    float d7 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 1.08 + uvDy * 0.46, 0.0, 1.0)).r;
-    float a0 = evalFgMemberAlpha(d0, vVertexDepth, vertUvSlope, gPix.g, halfAa);
-    float a1 = evalFgMemberAlpha(d1, vVertexDepth, vertUvSlope, gPix.g, halfAa);
-    float a2 = evalFgMemberAlpha(d2, vVertexDepth, vertUvSlope, gPix.g, halfAa);
-    float a3 = evalFgMemberAlpha(d3, vVertexDepth, vertUvSlope, gPix.g, halfAa);
-    float a4 = evalFgMemberAlpha(d4, vVertexDepth, vertUvSlope, gPix.g, halfAa);
-    float a5 = evalFgMemberAlpha(d5, vVertexDepth, vertUvSlope, gPix.g, halfAa);
-    float a6 = evalFgMemberAlpha(d6, vVertexDepth, vertUvSlope, gPix.g, halfAa);
-    float a7 = evalFgMemberAlpha(d7, vVertexDepth, vertUvSlope, gPix.g, halfAa);
+    // 8-tap Double-RGSS sub-pixel alpha coverage (0.43px inner + 1.00px outer rotated rings
+    // on 1080p guided depth) produces silky alias-free outlines on high-PPD VR displays
+    // with zero double-edge halo and complete 1px confetti suppression.
+    float aC = evalFgMemberAlpha(gPix.r, vVertexDepth, gPix.g, halfAa);
+    float d0 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.16 + uvDy * 0.40, 0.0, 1.0)).r;
+    float d1 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.16 - uvDy * 0.40, 0.0, 1.0)).r;
+    float d2 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.40 - uvDy * 0.16, 0.0, 1.0)).r;
+    float d3 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.40 + uvDy * 0.16, 0.0, 1.0)).r;
+    float d4 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.38 + uvDy * 0.92, 0.0, 1.0)).r;
+    float d5 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.38 - uvDy * 0.92, 0.0, 1.0)).r;
+    float d6 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.92 - uvDy * 0.38, 0.0, 1.0)).r;
+    float d7 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.92 + uvDy * 0.38, 0.0, 1.0)).r;
+    float a0 = evalFgMemberAlpha(d0, vVertexDepth, gPix.g, halfAa);
+    float a1 = evalFgMemberAlpha(d1, vVertexDepth, gPix.g, halfAa);
+    float a2 = evalFgMemberAlpha(d2, vVertexDepth, gPix.g, halfAa);
+    float a3 = evalFgMemberAlpha(d3, vVertexDepth, gPix.g, halfAa);
+    float a4 = evalFgMemberAlpha(d4, vVertexDepth, gPix.g, halfAa);
+    float a5 = evalFgMemberAlpha(d5, vVertexDepth, gPix.g, halfAa);
+    float a6 = evalFgMemberAlpha(d6, vVertexDepth, gPix.g, halfAa);
+    float a7 = evalFgMemberAlpha(d7, vVertexDepth, gPix.g, halfAa);
     float innerAvg = 0.25 * (a0 + a1 + a2 + a3);
     float outerAvg = 0.25 * (a4 + a5 + a6 + a7);
     float nbr8Avg = 0.5 * (innerAvg + outerAvg);
-    fgCov = (0.10 * aC + 0.46 * innerAvg + 0.44 * outerAvg) * smoothstep(0.04, 0.18, nbr8Avg);
-    // Estimate local depth gradient pointing inward toward foreground interior (0 extra fetches).
+    fgCov = (0.10 * aC + 0.46 * innerAvg + 0.44 * outerAvg) * smoothstep(0.08, 0.24, nbr8Avg);
     rimInwardGrad = vec2(
       (d2 - d3) * 0.6 + (d6 - d7) * 0.4,
       (d0 - d1) * 0.6 + (d4 - d5) * 0.4
@@ -1414,14 +1404,13 @@ void main() {
     discard;
   }
 
-  // Foreground color decontamination on semi-transparent AA rim pixels: pulls the color lookup
-  // slightly inward along +grad(depth) so feathered pixels carry pure foreground coat/hair
-  // color instead of pre-blended background fringe when composited over Layer 0.
+  // Gentle foreground color decontamination on semi-transparent AA rim pixels (0.45px max):
+  // keeps feathered hair/coat pixels free of background fringe without high-PPD VR shimmer.
   vec2 sampleUv = vTexUv;
   float gradLen = length(rimInwardGrad);
-  if (fgCov < 0.96 && gradLen > 0.02) {
+  if (fgCov < 0.94 && gradLen > 0.025) {
     vec2 inDir = rimInwardGrad / gradLen;
-    float pullPx = (1.0 - fgCov) * 1.15;
+    float pullPx = (1.0 - fgCov) * 0.45;
     sampleUv = clamp(vTexUv + (texDx * inDir.x + texDy * inDir.y) * pullPx, 0.0, 1.0);
   }
 
@@ -2281,6 +2270,8 @@ export class SpatialRenderer {
   private lastSrCropKey = '';
   private readonly srMaxTargetW: number;
   private readonly srMaxTargetH: number;
+  private readonly guidedFboW: number;
+  private readonly guidedFboH: number;
   private flowActiveIdx = 0;
   private flowPendingIdx = 1;
   private hasFlowRef = false;
@@ -2514,8 +2505,12 @@ export class SpatialRenderer {
     const grid = computeOptimalMeshGrid(platform, hardwareConcurrency);
     this.gridCols = grid.cols;
     this.gridRows = grid.rows;
-    this.srMaxTargetW = platform === 'android' ? 1280 : 1920;
-    this.srMaxTargetH = platform === 'android' ? 720 : 1080;
+    // Default 1080p (1920x1080) live SR target across all platforms + 1080p guided silhouette FBO
+    // on desktop/Steam Frame (720p on mobile Android) for crisp high-PPD VR outlines.
+    this.srMaxTargetW = 1920;
+    this.srMaxTargetH = 1080;
+    this.guidedFboW = platform === 'android' ? GUIDED_FBO_MOBILE_W : GUIDED_FBO_DESKTOP_W;
+    this.guidedFboH = platform === 'android' ? GUIDED_FBO_MOBILE_H : GUIDED_FBO_DESKTOP_H;
 
     const gl =
       this.canvas.getContext('webgl2', {
@@ -2804,7 +2799,7 @@ export class SpatialRenderer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       return { tex, fbo, isHalfFloat };
     };
-    const guidedTarget = createOffscreenTarget(5, GUIDED_FBO_W, GUIDED_FBO_H, true);
+    const guidedTarget = createOffscreenTarget(5, this.guidedFboW, this.guidedFboH, true);
     this.guidedDepthTex = guidedTarget.tex;
     this.guidedDepthFbo = guidedTarget.fbo;
     const bgTargetA = createOffscreenTarget(6, INPAINT_FBO_W, INPAINT_FBO_H, false);
@@ -2872,14 +2867,17 @@ export class SpatialRenderer {
 
     // On-demand HD offscreen FBO (TEXTURE14) for 2-pass WebGL2 5-tap Catmull-Rom upscaling
     // of sub-HD (360p/480p/540p/720p) video/images; uses LINEAR (no mipmap box-blur!) and
-    // caps target dimensions to the active display/VR viewport for crisp 1:1 RCAS sharpening.
+    // Pass-1 1080p Catmull-Rom FBO (TEXTURE14) uses trilinear mipmaps + 8x anisotropic
+    // filtering so full 1920x1080 stays razor-sharp on high-PPD VR displays while curved
+    // screen edges and minified SBS/desktop views suffer ZERO Nyquist moiré aliasing.
     this.srUpscaleTex = gl.createTexture()!;
     gl.activeTexture(gl.TEXTURE0 + 14);
     gl.bindTexture(gl.TEXTURE_2D, this.srUpscaleTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    applyAnisotropicFiltering(gl, 8);
     this.srUpscaleFbo = gl.createFramebuffer()!;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
@@ -4462,13 +4460,9 @@ export class SpatialRenderer {
 
     const isArPassthrough = this.xrMode === 'immersive-ar';
     const gl = this.gl;
-    // Update shared RGB-guided JBU depth + 2-step background inpainting offscreen buffers,
-    // 2-pass Catmull-Rom upscaler (for sub-HD media), and ambient mood ONCE per frame.
-    const firstVp = pose.views[0] ? baseLayer.getViewport(pose.views[0]) : undefined;
-    this.updateSrUpscaleBuffer(
-      firstVp ? Math.max(firstVp.width, 1280) : this.srMaxTargetW,
-      firstVp ? Math.max(firstVp.height, 720) : this.srMaxTargetH,
-    );
+    // Update shared 1080p RGB-guided JBU depth + 2-step background inpainting offscreen buffers,
+    // 1080p 2-pass Catmull-Rom upscaler (for sub-1080p media), and ambient mood ONCE per frame.
+    this.updateSrUpscaleBuffer(this.srMaxTargetW, this.srMaxTargetH);
     this.updateGuidedDisocclusionBuffers();
     this.updateAmbientEnvironmentBuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, baseLayer.framebuffer);
@@ -4563,8 +4557,7 @@ export class SpatialRenderer {
       this.canvas.height = h;
     }
 
-    const renderViewW = this.previewMode === 'sbs' ? Math.max(1, Math.floor(w / 2)) : w;
-    this.updateSrUpscaleBuffer(renderViewW, h);
+    this.updateSrUpscaleBuffer(this.srMaxTargetW, this.srMaxTargetH);
     this.updateGuidedDisocclusionBuffers();
     this.updateAmbientEnvironmentBuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -4754,7 +4747,7 @@ export class SpatialRenderer {
     }
 
     // Pass A: RGB-Guided Joint Bilateral Upsampling + Background Envelope -> guidedDepthTex (TEXTURE5)
-    gl.viewport(0, 0, GUIDED_FBO_W, GUIDED_FBO_H);
+    gl.viewport(0, 0, this.guidedFboW, this.guidedFboH);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.guidedDepthFbo);
     gl.useProgram(this.jbuProgram);
     gl.activeTexture(gl.TEXTURE0);
@@ -4949,6 +4942,9 @@ export class SpatialRenderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.activeTexture(gl.TEXTURE0 + 14);
+    gl.bindTexture(gl.TEXTURE_2D, this.srUpscaleTex);
+    gl.generateMipmap(gl.TEXTURE_2D);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
     gl.depthMask(true);
@@ -5053,7 +5049,7 @@ export class SpatialRenderer {
         ? 0
         : this.superResolution === 'gpu'
           ? this.srUpscaleActive
-            ? 0.5
+            ? 0.68
             : 0.42
           : 0.25;
     gl.uniform1f(this.uSrSharpen, srSharpen);

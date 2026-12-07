@@ -71,26 +71,27 @@ export function tuneFromDepthHistogram(depthU8: Uint8Array, width: number, heigh
     };
   }
 
-  // Close-up portrait / foreground subject benefits from behind-screen convergence.
+  // Foreground person / portrait subject: explicit natural pop-out in front of the screen
+  // plane while preserving clinical VAC comfort (never flatten behind screen at 0.76!).
   if (nearRatio > 0.35) {
     return {
       source: 'heuristic',
       sceneType: 'foreground',
-      depthScale: 0.2,
-      convergence: 0.76,
-      curvature: aspect > 1.5 ? 0.18 : 0.12,
-      reason: 'Foreground subject framed comfortably behind screen plane',
+      depthScale: 0.32,
+      convergence: 0.48,
+      curvature: aspect > 1.5 ? 0.14 : 0.1,
+      reason: 'Explicit foreground person 3D separation within VAC comfort zone',
     };
   }
 
-  // Wide landscape / cinematic shot tolerates richer depth + cinema curvature.
+  // Wide landscape / medium-shot room: keep convergence centered so mid-room people pop clearly.
   return {
     source: 'heuristic',
     sceneType: aspect > 1.5 ? 'cinematic' : 'balanced',
-    depthScale: Number(clamp(0.16 + stdDev * 0.35, 0.16, 0.3).toFixed(2)),
-    convergence: Number(clamp(0.62 + mean * 0.16, 0.62, 0.78).toFixed(2)),
-    curvature: aspect > 1.6 ? 0.22 : 0.14,
-    reason: 'VR-comfortable natural depth relief',
+    depthScale: Number(clamp(0.24 + stdDev * 0.35, 0.24, 0.36).toFixed(2)),
+    convergence: Number(clamp(0.48 + mean * 0.14, 0.46, 0.62).toFixed(2)),
+    curvature: aspect > 1.6 ? 0.16 : 0.12,
+    reason: 'Rich balanced 3D depth relief with crisp subject separation',
   };
 }
 

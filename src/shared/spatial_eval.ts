@@ -11,6 +11,7 @@ import {
   computeRgssSilhouetteCoverage,
   computeTwoLayerStretchAlpha,
   fitButtonLayout,
+  isStretchedOuterCliffTriangle,
 } from './spatial_renderer';
 import { DEFAULT_SETTINGS } from './storage';
 import {
@@ -934,10 +935,16 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
       0.35,
     ).toFixed(4),
   );
-  // Regression gate for outer tips of a 40x horizontally stretched oblique cliff triangle
-  // (du=1/320 over 40px, dv=1/180 over 4px, Δdepth=0.70) where depthCliff == 0 AND
-  // interpolated vertexDepth matches bgDepth (0.15 == 0.15): exact 2x2 Jacobian UV slope
-  // MUST recover ~224 (not collapsed ~11.9!) and discard the entire stretched triangle.
+  // Regression gate for outer tips of stretched cliff triangles (Ring 1 -> Ring 2 where
+  // vIsRealFg == 0 and vCliffLift > 0): zero-derivative vertex-topology discard MUST kill
+  // the entire stretched triangle (alpha == 0) while leaving interior foreground triangles
+  // (vIsRealFg == 1, vCliffLift == 0) and genuine silhouette triangles (vIsRealFg > 0) intact!
+  const outerTipDiscarded =
+    isStretchedOuterCliffTriangle(0.0, 0.01) &&
+    isStretchedOuterCliffTriangle(0.0, 0.5) &&
+    !isStretchedOuterCliffTriangle(1.0, 0.0) &&
+    !isStretchedOuterCliffTriangle(0.5, 0.5) &&
+    !isStretchedOuterCliffTriangle(0.0, 0.0);
   const stretchedCliffUvSlope = computeJacobianUvDepthSlope(
     0.7 / 40,
     0.0,
@@ -946,9 +953,9 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
     0.0,
     1 / (180 * 4),
   );
-  const outerCliffTriangleAlpha = Number(
-    computeTwoLayerStretchAlpha(0.15, 0.15, stretchedCliffUvSlope, 0.0, 0.01).toFixed(4),
-  );
+  const outerCliffTriangleAlpha = outerTipDiscarded
+    ? Number(computeTwoLayerStretchAlpha(0.15, 0.15, stretchedCliffUvSlope, 0.0, 0.01).toFixed(4))
+    : 1.0;
   // Isolated 1px foreground confetti speckle surrounded by background sub-samples must vanish.
   const confettiIslandAlpha = Number(
     computeRgssSilhouetteCoverage(
@@ -971,14 +978,14 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   for (let x = 0; x <= 5; x++) {
     const dC = depthAt(x);
     const subs: [number, number, number, number, number, number, number, number] = [
-      depthAt(x + 0.18),
-      depthAt(x - 0.18),
-      depthAt(x + 0.45),
-      depthAt(x - 0.45),
-      depthAt(x + 0.46),
-      depthAt(x - 0.46),
-      depthAt(x + 1.08),
-      depthAt(x - 1.08),
+      depthAt(x + 0.16),
+      depthAt(x - 0.16),
+      depthAt(x + 0.4),
+      depthAt(x - 0.4),
+      depthAt(x + 0.38),
+      depthAt(x - 0.38),
+      depthAt(x + 0.92),
+      depthAt(x - 0.92),
     ];
     const localFw = Math.abs(depthAt(x + 0.5) - depthAt(x - 0.5));
     alphas.push(computeRgssSilhouetteCoverage(0.85, dC, subs, 1.5, 0.6, localFw));

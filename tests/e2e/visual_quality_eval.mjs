@@ -483,8 +483,10 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     let hardStepCount = 0;
     let strongEdgeCount = 0;
     let rimPixels = 0;
-    const xa = clamp(Math.floor(widthLim * (xCenterFrac - 0.065)), 4, widthLim - 5);
-    const xb = clamp(Math.ceil(widthLim * (xCenterFrac + 0.065)), xa + 2, widthLim - 5);
+    // ±8.5% band captures the full hair/shoulder/sleeve silhouette in both center and
+    // parallax-shifted orbit views so strong 3D pop never shifts facial features across the edge.
+    const xa = clamp(Math.floor(widthLim * (xCenterFrac - 0.085)), 4, widthLim - 5);
+    const xb = clamp(Math.ceil(widthLim * (xCenterFrac + 0.085)), xa + 2, widthLim - 5);
     const ya = clamp(Math.floor(heightLim * (by0 + 0.04)), 4, heightLim - 5);
     const yb = clamp(Math.floor(heightLim * Math.min(0.92, by1 - 0.02)), ya + 2, heightLim - 5);
     for (let y = ya; y < yb; y++) {

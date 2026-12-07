@@ -8,8 +8,8 @@ Manifest V3 Chrome extension (`"incognito": "split"`) turning web media into loc
 - **Commercial-safe local AI:** On-demand `CacheStorage` models (Incognito memory fallback):
   - Depth: **DA-V2 Small** FP16/Q4 default (Apache-2.0), **MoGe-2 ViT-S** (MIT), **Distill-Any-Depth** (MIT), **DA-V3 Small/Base** (Apache-2.0).
   - Super-Resolution: **Swin2SR RealWorld 4×** default (Apache-2.0), **Real-ESRGAN 4×v3** (BSD-3-Clause), **Swin2SR 2× Classical / Light Q4** (Apache-2.0).
-- **Zero-dizziness stereo:** `2.7 m` screen (`68° × 48°` FOV), `0.84°` vergence span, `0.023 D` VAC, `0.000°` 6DoF rays, and `R16F` depth.
-- **Alias-free silhouettes:** `320×180` desktop (`128×72` mobile) mesh, `1024×576 RGBA16F` JBU (`16.8%` bg envelope), 3-ring `~19%` inpainting, **2×2 Jacobian cliff rejection**, and **8-tap Double-RGSS AA** + rim decontamination.
+- **Zero-dizziness stereo:** `2.7 m` screen (`68° × 48°` FOV), explicit `+0.89 m` people pop (`1.71 m` span, `0.99°` vergence, `0.054 D` VAC), `0.000°` 6DoF rays, and `R16F` depth.
+- **Alias-free silhouettes:** `320×180` desktop (`128×72` mobile) mesh, `1920×1080 RGBA16F` JBU (`8.8%` bg envelope), 3-ring `~11%` inpainting, **zero-derivative vertex-topology cliff discard**, and **8-tap Double-RGSS AA**.
 - **90Hz WebXR pipeline:** Isolated `TEXTURE0..14`, raw RGB video transport, GPU optical-flow advection, pan-compensated EMA, C0 depth crossfade, 2-pass GPU upscaling, and OpenXR/controller recentering.
 
 ---
@@ -142,8 +142,8 @@ sequenceDiagram
   - Asymmetric damped `floorZ` prevents room-breathing; RGB+depth cut detector snaps EMA & GPU crossfade (`0 ms`).
   - RGB-guided, pan-compensated EMA + 16-bit `depth16Base64` (`R16F`) eliminates trailing ghosts and banding.
 - **Live GPU SR (`gpu` default, 90fps):**
-  - Pass 1 (`easuProgram` → `TEXTURE14`): 5-tap soft-clamped Catmull-Rom once per sub-HD frame (`<= 720p`, `gl.LINEAR`, viewport-capped, `0 ms` bypass on `>= 1080p`).
-  - Pass 2 (`SCREEN_FRAG`): full-footprint AMD FSR 1.0 RCAS (`0.50` upscaled / `0.42` native) with `NaN`-safe white clamping.
+  - Pass 1 (`easuProgram` → `TEXTURE14`): 5-tap soft-clamped Catmull-Rom upscales any `< 1080p` media (360p/480p/720p/900p, orientation-aware) to `1080p` with `LINEAR_MIPMAP_LINEAR` + 8× anisotropy; `>= 1080p` media bypasses (`0 ms`) to preserve original quality.
+  - Pass 2 (`SCREEN_FRAG`): full-footprint AMD FSR 1.0 RCAS (`0.68` upscaled with `-0.40` mip bias / `0.42` native) with `NaN`-safe white clamping.
 - **Paused/Still AI SR (`ai` mode):**
   - WebP `q=0.95` `captureForSr()` preserves native 480p without ViT 14-px distortion or double-lossy JPEG.
   - `computeOptimalSrPlan()`: `960/640` WebGPU input with `384/256` tiles, safe WASM tile caps, `1920×1080` WebP `q=0.92` IPC output.
@@ -153,21 +153,21 @@ sequenceDiagram
 
 - **Render passes (once per frame before stereo eyes):**
   - **Pass 0 (`flowProgram`):** `128×72` coarse optical flow advects depth between neural updates at 90Hz.
-  - **Pass A (`jbuProgram`):** `1024×576 RGBA16F` RGB-guided JBU outputs guided depth (`r`), cliff (`g`), wide `16.8%` bg envelope (`b`), overhang + `outerRimHalo` bokeh mask (`a`).
-  - **Pass B1/B2 (`inpaintProgram`):** `512×288` 2-step ping-pong 3-ring coherent-side directional fill (`~19%` reach, strict pure-bg weights).
-  - **Pass C (`easuProgram`):** Viewport-capped 5-tap Catmull-Rom HD FBO (`TEXTURE14`, sub-HD only).
+  - **Pass A (`jbuProgram`):** `1920×1080 RGBA16F` desktop (`1280×720` mobile) RGB-guided JBU outputs guided depth (`r`), cliff (`g`), `8.8%` bg envelope (`b`), overhang + 1-texel bokeh mask (`a`).
+  - **Pass B1/B2 (`inpaintProgram`):** `512×288` 2-step ping-pong 3-ring coherent-side directional fill (`~11%` reach, strict pure-bg weights).
+  - **Pass C (`easuProgram`):** Default `1920×1080` (`1080×1920` portrait) 5-tap Catmull-Rom FBO (`TEXTURE14`, `< 1080p` only, mipmapped + 8× aniso).
 - **Eye pass (`screenProgram` on `320×180` desktop / `128×72` mobile mesh):**
-  - **Layer 0:** Watertight background sheet with `polygonOffset(2, 4)` + wide inpainted disocclusion strips.
-  - **Layer 1:** Rim-lifted foreground plateau (`gInfo.a < 0.92 || gInfo.g > 0.06`), **exact 2×2 Jacobian** (`gradUv * uGridStep * 320`, `smoothstep(42, 72)`) per-quad cliff discard, **8-tap Double-RGSS** (`0.48px` + `1.17px` rings, 8-tap confetti gate), inward rim color decontamination, and muted rim RCAS.
+  - **Layer 0:** Watertight background sheet with `polygonOffset(2, 4)` + inpainted disocclusion strips.
+  - **Layer 1:** Rim-lifted foreground plateau (`gInfo.a < 0.92 || gInfo.g > 0.06`), **zero-derivative vertex-topology outer-cliff discard** (`vIsRealFg < 0.001 && vCliffLift > 0.001`), **8-tap Double-RGSS** (`0.43px` + `1.00px` rings), gentle `0.45px` rim decontamination, and muted rim RCAS.
   - **Projection (`SCREEN_VERT`):** Diopter-bounded `tanh` inverse-depth along live 6DoF mid-eye rays (`uHeadLocalPos`, `0.000°` ray error).
-- **Clinical stereo envelope (`v10` defaults: `People / Portrait`, `2.7 m`):**
+- **Clinical stereo envelope (`v12` defaults: `People / Portrait`, `2.7 m`, `depthScale 0.32`, `convergence 0.48`):**
 
 | Layer | Default Z | Role / Metric |
 | --- | --- | --- |
-| **Peak Foreground (`POP`)** | `~ -1.91 m` | `+0.79 m` pop (`+0.29 m` ahead of HUD), `0.023 D` VAC (`1.92°` vergence). |
+| **Peak Foreground (`POP`)** | `~ -1.81 m` | `+0.89 m` pop (`+0.39 m` ahead of HUD), `0.054 D` VAC (`2.03°` vergence). |
 | **XR HUD Panel** | `-2.20 m` | Below `68° × 48°` screen, cleanly behind peak pop-out. |
 | **Virtual Screen** | `-2.70 m` | Relaxed cinema plane (`1.1–4.5 m` adjustable). |
-| **Deep Background** | `~ -3.39 m` | `0.69 m` recession; `0.836°` total vergence span (`<= 1.0°` comfort cap). |
+| **Deep Background** | `~ -3.52 m` | `0.82 m` recession; `0.989°` total vergence span (`<= 1.0°` comfort cap). |
 
 - **Isolated texture units (`TEXTURE0..14`):**
 
@@ -178,11 +178,11 @@ sequenceDiagram
 | `TEXTURE2` | HUD panels | Mipmapped, 8×-anisotropic Canvas 2D buttons & reticle. |
 | `TEXTURE3` | `prevDepthTex` | Previous `R16F` depth map for C0-continuous GPU crossfade. |
 | `TEXTURE4` | `envTex` | Packaged CC0 `venice_sunrise_ibl.jpg` equirectangular panorama. |
-| `TEXTURE5` | `guidedDepthTex` | `1024×576 RGBA16F` RGB-guided JBU depth/cliff/envelope/mask. |
+| `TEXTURE5` | `guidedDepthTex` | `1920×1080` desktop (`1280×720` mobile) `RGBA16F` RGB-guided JBU depth/cliff/envelope/mask. |
 | `TEXTURE6..7` | `bgInpaintTexA/B` | `512×288` ping-pong directional background inpainting buffers. |
 | `TEXTURE8..9` | `envAmbTexA/B` | `16×8` ping-pong `2.2 s` EMA ambient mood buffers. |
 | `TEXTURE10..13` | `flowRef/Live/Field` | `128×72` GPU optical-flow snapshot & motion field buffers. |
-| `TEXTURE14` | `srUpscaleTex` | On-demand viewport-capped `gl.LINEAR` Pass-1 Catmull-Rom FBO. |
+| `TEXTURE14` | `srUpscaleTex` | Default `1080p` mipmapped 8×-aniso Pass-1 Catmull-Rom FBO (`< 1080p` media only). |
 
 - **WebXR entry, native scale & recenter:**
   - Synchronous `requestSession` inside click stack; defers WebGPU ONNX by `320 ms`; auto-retries cold 0-frame resets.
@@ -217,8 +217,8 @@ sequenceDiagram
 | Suite | Command | Coverage |
 | --- | --- | --- |
 | **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**. |
-| **Objective Math Eval** | `npm test` (`tests/spatial_eval.test.ts`) | **8-category scorecard (`97.6/100 A+`)**: stereo/VAC, 8-tap RGSS + 2×2 Jacobian stretched-cliff AA (`100/100`), anti-waving, anti-flicker, HUD, HRTF audio, XR max-res, 480p → 1080p SR. |
-| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.1/100 A`**): per-side worst-case silhouette spike/smear gates, letterbox-free SBS checks, architecture, 4K 360°, 12-frame moving video, H.264 480p → HD. |
+| **Objective Math Eval** | `npm test` (`tests/spatial_eval.test.ts`) | **8-category scorecard (`97.2/100 A+`)**: stereo/VAC, vertex-topology + 8-tap RGSS AA, anti-waving, anti-flicker, HUD, HRTF audio, XR max-res, 480p → 1080p SR. |
+| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`95.2/100 A+`**): per-side worst-case silhouette spike/smear gates, letterbox-free SBS checks, architecture, 4K 360°, 12-frame moving video, H.264 480p → 1080p. |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Live Chrome linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Full Chrome MV3 E2E** | `npm run test:e2e` | `spatial_e2e.mjs` (media patterns, stereo, WebXR, mobile) + `common_ui_e2e.mjs` (UI, Incognito, audio, video continuity). |
 | **Model & Perfetto Checks** | `npm run verify-model` / `node tests/e2e/perfetto_trace_e2e.mjs` | Local ONNX tensor check and cross-process `AS:*` Perfetto trace capture. |

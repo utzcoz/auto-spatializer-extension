@@ -8,7 +8,7 @@ import {
 } from './model_cache';
 import type { DepthModelId, ExtensionSettings, SrModelId } from './types';
 
-export const CURRENT_SETTINGS_VERSION = 11;
+export const CURRENT_SETTINGS_VERSION = 12;
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: CURRENT_SETTINGS_VERSION,
@@ -20,9 +20,9 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   superResolution: 'gpu',
   vrEnvironment: 'ambient',
   screenDistance: 2.7,
-  depthScale: 0.28,
+  depthScale: 0.32,
   curvature: 0.1,
-  convergence: 0.54,
+  convergence: 0.48,
   videoResolution: 'quality',
   previewMode: 'parallax',
   temporalMultiFrame: false,
@@ -70,19 +70,22 @@ export async function getSettings(): Promise<ExtensionSettings> {
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;
   }
-  // v9..v10 -> v11: migrate to commercial-licensed DA-V2 Small default (+8 pt VR depth score)
-  // and sanitize any previously persisted non-commercial model IDs.
+  // v9..v11 -> v12: migrate to commercial-licensed DA-V2 Small default + explicit people
+  // depth separation (depthScale 0.32, convergence 0.48) on portrait preset.
   if (
     savedVer < CURRENT_SETTINGS_VERSION ||
     safeDepthModel !== merged.depthModel ||
     safeSrModel !== merged.srModel
   ) {
+    const upgradePortraitDepth = savedVer < 12 && merged.depthPreset === 'portrait' && !merged.comfortMode;
     const migrated: ExtensionSettings = {
       ...merged,
       settingsVersion: CURRENT_SETTINGS_VERSION,
       temporalMultiFrame: false,
       depthModel: savedVer < 11 && safeDepthModel === 'v3-small' ? DEFAULT_DEPTH_MODEL_ID : safeDepthModel,
       srModel: safeSrModel,
+      depthScale: upgradePortraitDepth ? DEFAULT_SETTINGS.depthScale : merged.depthScale,
+      convergence: upgradePortraitDepth ? DEFAULT_SETTINGS.convergence : merged.convergence,
     };
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;

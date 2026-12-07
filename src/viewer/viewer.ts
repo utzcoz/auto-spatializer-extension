@@ -144,6 +144,8 @@ async function init(): Promise<void> {
         mandatory: {
           chromeMediaSource: 'tab',
           chromeMediaSourceId: sessionInfo.streamId,
+          maxWidth: 1920,
+          maxHeight: 1080,
         },
       } as unknown as MediaTrackConstraints,
     };
@@ -415,17 +417,42 @@ async function init(): Promise<void> {
               },
             })) as SceneTuning | null;
             if (tuning && !disposed) {
+              let nextDepthScale = tuning.depthScale;
+              let nextCurvature = tuning.curvature;
+              let nextConvergence = tuning.convergence;
+              if (!settings.comfortMode) {
+                const presetCfg = getDepthPresetConfig(settings.depthPreset);
+                nextDepthScale = Number(
+                  Math.max(
+                    Math.max(0.26, presetCfg.depthScale * 0.88),
+                    Math.min(
+                      presetCfg.depthScale * 1.1,
+                      settings.depthScale * 0.75 + tuning.depthScale * 0.25,
+                    ),
+                  ).toFixed(3),
+                );
+                nextConvergence = Number(
+                  Math.max(
+                    0.4,
+                    Math.min(
+                      Math.max(0.54, presetCfg.convergence + 0.04),
+                      settings.convergence * 0.75 + tuning.convergence * 0.25,
+                    ),
+                  ).toFixed(3),
+                );
+                nextCurvature = Number((settings.curvature * 0.75 + tuning.curvature * 0.25).toFixed(3));
+              }
               settings = {
                 ...settings,
-                depthScale: tuning.depthScale,
-                curvature: tuning.curvature,
-                convergence: tuning.convergence,
+                depthScale: nextDepthScale,
+                curvature: nextCurvature,
+                convergence: nextConvergence,
               };
               syncInputs();
               renderer?.setParams({
-                depthScale: tuning.depthScale,
-                curvature: tuning.curvature,
-                convergence: tuning.convergence,
+                depthScale: nextDepthScale,
+                curvature: nextCurvature,
+                convergence: nextConvergence,
               });
             }
           }
