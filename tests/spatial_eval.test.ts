@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/shared/spatial_eval';
 
 describe('Objective Spatializer Evaluation System', () => {
-  it('passes all 7 quantitative quality gates with overall score >= 90', () => {
+  it('passes all 8 quantitative quality gates with overall score >= 90', () => {
     const report = evaluateSpatializerObjective();
     console.log(formatEvaluationSummary(report));
 
@@ -75,5 +75,14 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(aa.metrics.confettiIslandAlpha).toBeLessThanOrEqual(0.05);
     expect(aa.metrics.maxSinglePixelAlphaStep).toBeLessThanOrEqual(0.78);
     expect(aa.metrics.intermediateAaSamples).toBeGreaterThanOrEqual(1);
+
+    // 8. 480p -> 720p/1080p upscaling quality & strict anti-ringing fidelity
+    const up = report.categories.videoUpscalingQuality;
+    expect(up.passed).toBe(true);
+    expect(up.metrics.psnr720DeltaDb).toBeGreaterThanOrEqual(-0.25);
+    expect(up.metrics.psnr1080DeltaDb).toBeGreaterThanOrEqual(-0.25);
+    expect(up.metrics.acuityGain1080).toBeGreaterThanOrEqual(1.04);
+    expect(up.metrics.ringingOvershootFrac).toBeLessThanOrEqual(0.005);
+    expect(up.metrics.colorBiasU8).toBeLessThanOrEqual(0.8);
   });
 });

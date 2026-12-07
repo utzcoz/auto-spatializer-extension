@@ -191,6 +191,108 @@ export function computeRcasLobe(
 }
 
 /**
+ * Exact TypeScript mirror of `SCREEN_FRAG`'s `sampleSuperResColor()` live-video GPU
+ * super-resolution (edge-directed tangent reconstruction + AMD FSR 1.0 RCAS negative-lobe
+ * sharpening + strict 5-tap anti-ringing envelope clamp), used by the Objective Spatializer
+ * Evaluation framework to verify 480p -> 720p/1080p upscaling acuity, fidelity, and safety.
+ */
+export function applyGpuEasuRcasFilter(
+  srcRgb: Uint8Array,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  srSharpen = 0.42,
+): Uint8Array {
+  const sampleBilinear = (u: number, v: number): [number, number, number] => {
+    const fx = Math.max(0, Math.min(srcW - 1, u * srcW - 0.5));
+    const fy = Math.max(0, Math.min(srcH - 1, v * srcH - 0.5));
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = Math.min(srcW - 1, x0 + 1);
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const wx = fx - x0;
+    const wy = fy - y0;
+    const i00 = (y0 * srcW + x0) * 3;
+    const i10 = (y0 * srcW + x1) * 3;
+    const i01 = (y1 * srcW + x0) * 3;
+    const i11 = (y1 * srcW + x1) * 3;
+    const w00 = (1 - wx) * (1 - wy);
+    const w10 = wx * (1 - wy);
+    const w01 = (1 - wx) * wy;
+    const w11 = wx * wy;
+    return [
+      (srcRgb[i00] * w00 + srcRgb[i10] * w10 + srcRgb[i01] * w01 + srcRgb[i11] * w11) / 255,
+      (srcRgb[i00 + 1] * w00 + srcRgb[i10 + 1] * w10 + srcRgb[i01 + 1] * w01 + srcRgb[i11 + 1] * w11) / 255,
+      (srcRgb[i00 + 2] * w00 + srcRgb[i10 + 2] * w10 + srcRgb[i01 + 2] * w01 + srcRgb[i11 + 2] * w11) / 255,
+    ];
+  };
+  const luma = (c: [number, number, number]) => c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114;
+  const smooth = (e0: number, e1: number, x: number) => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+
+  const out = new Uint8Array(dstW * dstH * 3);
+  const dx = Math.max(1 / srcW, (1 / dstW) * 0.75);
+  const dy = Math.max(1 / srcH, (1 / dstH) * 0.75);
+  const upscaleFactor = smooth(0.92, 0.5, srcW / Math.max(1, dstW));
+
+  for (let y = 0; y < dstH; y++) {
+    const v = (y + 0.5) / dstH;
+    for (let x = 0; x < dstW; x++) {
+      const u = (x + 0.5) / dstW;
+      const c = sampleBilinear(u, v);
+      const di = (y * dstW + x) * 3;
+      if (srSharpen <= 0.01) {
+        out[di] = Math.round(c[0] * 255);
+        out[di + 1] = Math.round(c[1] * 255);
+        out[di + 2] = Math.round(c[2] * 255);
+        continue;
+      }
+      const n = sampleBilinear(u, v - dy);
+      const s = sampleBilinear(u, v + dy);
+      const w = sampleBilinear(u - dx, v);
+      const e = sampleBilinear(u + dx, v);
+      const lN = luma(n);
+      const lS = luma(s);
+      const lW = luma(w);
+      const lE = luma(e);
+
+      let cBase: [number, number, number] = c;
+      if (upscaleFactor > 0.05) {
+        const gx = lE - lW;
+        const gy = lS - lN;
+        const edgeMag = Math.hypot(gx, gy);
+        if (edgeMag > 0.08) {
+          const tx = -gy / edgeMag;
+          const ty = gx / edgeMag;
+          const tA = sampleBilinear(u + tx * dx * 0.65, v + ty * dy * 0.65);
+          const tB = sampleBilinear(u - tx * dx * 0.65, v - ty * dy * 0.65);
+          const dirBlend = 0.14 * upscaleFactor * smooth(0.08, 0.28, edgeMag);
+          cBase = [
+            c[0] * (1 - dirBlend) + 0.5 * (tA[0] + tB[0]) * dirBlend,
+            c[1] * (1 - dirBlend) + 0.5 * (tA[1] + tB[1]) * dirBlend,
+            c[2] * (1 - dirBlend) + 0.5 * (tA[2] + tB[2]) * dirBlend,
+          ];
+        }
+      }
+
+      const lC = luma(cBase);
+      const rcasW = computeRcasLobe(lC, lN, lS, lW, lE, srSharpen, 0);
+      const invDenom = 1 / (1 + 4 * rcasW);
+      for (let ch = 0; ch < 3; ch++) {
+        const sharp = (cBase[ch] + (n[ch] + s[ch] + w[ch] + e[ch]) * rcasW) * invDenom;
+        const lo = Math.min(c[ch], n[ch], s[ch], w[ch], e[ch]);
+        const hi = Math.max(c[ch], n[ch], s[ch], w[ch], e[ch]);
+        out[di + ch] = Math.round(Math.max(0, Math.min(1, Math.max(lo, Math.min(hi, sharp)))) * 255);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Computes the exact C0-continuous starting depth buffer for `prevDepthTex` when a new
  * depth map arrives while a previous GPU cross-fade (`0 < currentLerp < 1`) is still active,
  * preventing discontinuous backward/forward depth snaps between rapid inference updates.
@@ -1990,6 +2092,7 @@ export class SpatialRenderer {
   private xrMode: XrSessionMode | null = null;
   private xrRefSpace: XRReferenceSpace | null = null;
   private xrAnchor: VrAnchor | null = null;
+  private xrAnchorWasDefaultZero = false;
   private xrFramesPresented = 0;
   private hoverControlId: XrControlId | null = null;
   private seekHoverFrac: number | null = null;
@@ -2939,6 +3042,7 @@ export class SpatialRenderer {
 
   public recenter(): void {
     this.xrAnchor = null;
+    this.xrAnchorWasDefaultZero = false;
   }
 
   public get isInXr(): boolean {
@@ -3113,6 +3217,7 @@ export class SpatialRenderer {
     this.xrSession = session;
     this.xrMode = mode;
     this.xrAnchor = null;
+    this.xrAnchorWasDefaultZero = false;
     this.xrFramesPresented = 0;
     this.hudVisible = true;
     this.hudLastInteractionMs = performance.now();
@@ -3181,6 +3286,9 @@ export class SpatialRenderer {
         this.xrRefSpace = await session.requestReferenceSpace('viewer');
       }
     }
+    this.xrRefSpace?.addEventListener?.('reset', () => {
+      this.recenter();
+    });
 
     if (this.disposed || endedDuringSetup) {
       this.xrSession = null;
@@ -3756,6 +3864,7 @@ export class SpatialRenderer {
     let anyButtonOrStickActive = false;
     let hoveredDockArea = false;
     let pendingGamepadClick: { panel: XrControlPanel; u: number } | null = null;
+    let pendingRecenter = false;
     const panels = this.getActiveXrPanels();
 
     if (sources) {
@@ -3763,6 +3872,7 @@ export class SpatialRenderer {
         let sourceButtonActive = false;
         let sourcePrimaryReleased = false;
         let sourceFaceButtonPressed = false;
+        let sourceThumbstickPressed = false;
         const gp = source.gamepad;
         if (gp) {
           const prev = this.prevGamepadButtons.get(source) ?? [];
@@ -3780,6 +3890,9 @@ export class SpatialRenderer {
             const wasActive = Boolean(prev[i]);
             if (i === 0 && wasActive && !active) {
               sourcePrimaryReleased = true;
+            }
+            if (i === 3 && active && !wasActive) {
+              sourceThumbstickPressed = true;
             }
             if ((i === 4 || i === 5) && active && !wasActive) {
               sourceFaceButtonPressed = true;
@@ -3845,6 +3958,12 @@ export class SpatialRenderer {
           this.wakeSuppressedSources.delete(source);
         }
 
+        // Thumbstick click (xr-standard button[3]) recenters screen immediately when not on a panel.
+        if (sourceThumbstickPressed && !sourceBestPanel) {
+          pendingRecenter = true;
+          this.hudLastInteractionMs = now;
+        }
+
         // Gamepad fallback click for HUD buttons when analog trigger / face button doesn't emit `select`.
         if (sourcePrimaryReleased && this.wakeSuppressedSources.has(source)) {
           this.wakeSuppressedSources.delete(source);
@@ -3879,6 +3998,11 @@ export class SpatialRenderer {
       this.executePanelAction(pendingGamepadClick.panel, pendingGamepadClick.u);
       return;
     }
+    if (pendingRecenter) {
+      this.hudLastInteractionMs = now;
+      this.recenter();
+      return;
+    }
 
     if (!this.hudVisible) {
       return;
@@ -3911,11 +4035,28 @@ export class SpatialRenderer {
     }
     this.xrFramesPresented++;
 
-    if (!this.xrAnchor) {
+    const isZeroIdentityPose =
+      Boolean(pose.emulatedPosition) ||
+      (Math.abs(pose.transform.position.x) < 1e-4 &&
+        Math.abs(pose.transform.position.z) < 1e-4 &&
+        Math.abs(pose.transform.orientation.x) < 1e-4 &&
+        Math.abs(pose.transform.orientation.y) < 1e-4 &&
+        Math.abs(pose.transform.orientation.z) < 1e-4);
+    if (
+      !this.xrAnchor ||
+      (this.xrAnchorWasDefaultZero && !isZeroIdentityPose && this.xrFramesPresented <= 15)
+    ) {
       this.xrAnchor = computeAnchorFromViewerTransform(pose.transform.position, pose.transform.orientation);
+      this.xrAnchorWasDefaultZero = isZeroIdentityPose;
     }
 
     this.updateControllerInteractions(frame);
+    // Re-anchor immediately on the same frame if controller RECENTER / thumbstick click
+    // cleared `this.xrAnchor`, preventing a null-anchor crash and keeping the screen centered.
+    if (!this.xrAnchor) {
+      this.xrAnchor = computeAnchorFromViewerTransform(pose.transform.position, pose.transform.orientation);
+      this.xrAnchorWasDefaultZero = isZeroIdentityPose;
+    }
     const modelMatrix = buildAnchorModelMatrixInto(this.xrAnchor, this.anchorModelMat);
     if (this.onXrPoseUpdate) {
       this.onXrPoseUpdate(

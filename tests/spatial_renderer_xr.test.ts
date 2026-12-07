@@ -1380,4 +1380,132 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(gl.drawCalls.filter((c) => c.program === 'flow')).toHaveLength(0);
     renderer.dispose();
   });
+
+  it('handles XR refspace reset, zero-pose startup, HUD gamepad RECENTER, and thumbstick click', async () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    let resetCb: (() => void) | null = null;
+    let xrRaf: ((t: number, f: unknown) => void) | null = null;
+    const thumbBtn = { pressed: false, value: 0 };
+    const faceBtn = { pressed: false, value: 0 };
+    const controllerSource = {
+      targetRayMode: 'tracked-pointer',
+      targetRaySpace: {},
+      gamepad: {
+        buttons: [
+          { pressed: false, value: 0 },
+          { pressed: false, value: 0 },
+          { pressed: false, value: 0 },
+          thumbBtn,
+          faceBtn,
+        ],
+        axes: [],
+      },
+    };
+    const secondController = {
+      targetRayMode: 'tracked-pointer',
+      targetRaySpace: {},
+      gamepad: { buttons: [], axes: [] },
+    };
+    const fakeSession = {
+      renderState: { baseLayer: null as unknown },
+      inputSources: [controllerSource, secondController],
+      updateRenderState: async (s: { baseLayer: unknown }) => {
+        fakeSession.renderState.baseLayer = s.baseLayer;
+      },
+      requestReferenceSpace: async () => ({
+        addEventListener: (ev: string, fn: () => void) => {
+          if (ev === 'reset') resetCb = fn;
+        },
+      }),
+      addEventListener: () => {},
+      requestAnimationFrame: (cb: (t: number, f: unknown) => void) => {
+        xrRaf = cb;
+        return 1;
+      },
+      end: async () => {},
+    };
+    class FakeLayer {
+      public readonly framebuffer = { id: 'xr-fb-recenter' };
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.0;
+      }
+      getViewport() {
+        return { x: 0, y: 0, width: 1024, height: 1024 };
+      }
+    }
+    setGlobal('XRWebGLLayer', FakeLayer);
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/158.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async () => true,
+        requestSession: async () => fakeSession,
+      },
+    });
+
+    const poses: Array<{ screenWorldPos: { x: number; y: number; z: number } }> = [];
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.28,
+      curvature: 0.1,
+      convergence: 0.54,
+      onXrPoseUpdate: (p) => poses.push(p),
+    });
+    await renderer.enterXr('immersive-vr');
+    expect(resetCb).not.toBeNull();
+
+    const makeFrame = (
+      pos: { x: number; y: number; z: number },
+      quat: { x: number; y: number; z: number; w: number },
+    ) => ({
+      getViewerPose: () => ({
+        transform: { position: pos, orientation: quat },
+        views: [
+          {
+            eye: 'left',
+            projectionMatrix: new Float32Array(16),
+            transform: { position: pos, orientation: quat, inverse: { matrix: new Float32Array(16) } },
+          },
+        ],
+      }),
+      getPose: () => ({
+        transform: { position: pos, orientation: quat },
+      }),
+    });
+
+    // 1. Frame 1 delivers zero/identity startup pose; Frame 2 delivers real head turned 90° right.
+    const yawRight90 = { x: 0, y: -Math.SQRT1_2, z: 0, w: Math.SQRT1_2 };
+    xrRaf!(16, makeFrame({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0, w: 1 }));
+    xrRaf!(32, makeFrame({ x: 0, y: 1.6, z: 0 }, yawRight90));
+    // Screen should have re-anchored along +X (not stuck at -Z to the left!).
+    expect(poses[poses.length - 1].screenWorldPos.x).toBeGreaterThan(2.0);
+
+    // 2. OpenXR reference space 'reset' recenters cleanly back to -Z when head faces forward.
+    resetCb!();
+    xrRaf!(48, makeFrame({ x: 0, y: 1.6, z: 0 }, { x: 0, y: 0, z: 0, w: 1 }));
+    expect(poses[poses.length - 1].screenWorldPos.z).toBeLessThan(-2.0);
+    expect(Math.abs(poses[poses.length - 1].screenWorldPos.x)).toBeLessThan(0.1);
+
+    // 3. Thumbstick click (buttons[3]) recenters immediately on the same frame without crashing.
+    thumbBtn.pressed = true;
+    thumbBtn.value = 1;
+    xrRaf!(64, makeFrame({ x: 0, y: 1.6, z: 0 }, yawRight90));
+    expect(poses[poses.length - 1].screenWorldPos.x).toBeGreaterThan(2.0);
+    thumbBtn.pressed = false;
+    thumbBtn.value = 0;
+
+    renderer.dispose();
+  });
 });

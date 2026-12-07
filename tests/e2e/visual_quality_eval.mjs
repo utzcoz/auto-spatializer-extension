@@ -28,7 +28,7 @@
  * rendered screenshots and 2x zoomed silhouette crops for visual inspection.
  */
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -667,8 +667,11 @@ function makeFixturePageHtml(kind) {
         : kind === 'panorama360'
           ? '<img id="eval-target" src="/fixtures/panorama_360.jpg" width="960" height="480" ' +
             'style="width:960px;height:480px;" alt="360 Equirectangular Panorama" />'
-          : '<video id="eval-target" src="/fixtures/moving_person.mp4" ' +
-            'width="960" height="540" muted playsinline preload="auto"></video>';
+          : kind === 'upscale480p'
+            ? '<img id="eval-target" src="/fixtures/arch_480p_crf26.jpg" ' +
+              'width="960" height="540" alt="480p Compressed Video Frame" />'
+            : '<video id="eval-target" src="/fixtures/moving_person.mp4" ' +
+              'width="960" height="540" muted playsinline preload="auto"></video>';
   return `<!DOCTYPE html>
 <html>
 <head>
@@ -702,6 +705,56 @@ async function run() {
   );
   const videoMeta = JSON.parse(fs.readFileSync(path.join(fixturesDir, 'moving_person_meta.json'), 'utf8'));
   const chromeBin = findChromeBinary();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-visual-eval-'));
+
+  // Synthesize a real H.264 CRF-26 854x480 compressed frame from architecture_detail.jpg
+  // so Case 5 evaluates live WebGL2 480p -> HD upscaling on realistic streaming artifacts.
+  const upscale480pFixture = path.join(userDataDir, 'arch_480p_crf26.jpg');
+  const upscale480pMp4 = path.join(userDataDir, 'arch_480p_crf26.mp4');
+  try {
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        path.join(fixturesDir, 'architecture_detail.jpg'),
+        '-vf',
+        'scale=854:480:flags=area',
+        '-c:v',
+        'libx264',
+        '-crf',
+        '26',
+        '-pix_fmt',
+        'yuv420p',
+        '-frames:v',
+        '1',
+        upscale480pMp4,
+      ],
+      { stdio: 'ignore' },
+    );
+    execFileSync(
+      'ffmpeg',
+      [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        upscale480pMp4,
+        '-frames:v',
+        '1',
+        '-q:v',
+        '2',
+        upscale480pFixture,
+      ],
+      { stdio: 'ignore' },
+    );
+  } catch {
+    fs.copyFileSync(path.join(fixturesDir, 'architecture_detail.jpg'), upscale480pFixture);
+  }
 
   const server = http.createServer((req, res) => {
     const reqUrl = (req.url || '/').split('?')[0];
@@ -718,7 +771,9 @@ async function run() {
       const file =
         base === 'panorama_360.jpg'
           ? path.join(publicAssetsDir, 'venice_sunrise_ibl.jpg')
-          : path.join(fixturesDir, base);
+          : base === 'arch_480p_crf26.jpg'
+            ? upscale480pFixture
+            : path.join(fixturesDir, base);
       if (fs.existsSync(file)) {
         const ext = path.extname(file).toLowerCase();
         const mime =
@@ -758,9 +813,11 @@ async function run() {
         ? 'architecture'
         : reqUrl === '/panorama360'
           ? 'panorama360'
-          : reqUrl === '/video'
-            ? 'video'
-            : 'portrait';
+          : reqUrl === '/upscale480p'
+            ? 'upscale480p'
+            : reqUrl === '/video'
+              ? 'video'
+              : 'portrait';
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(makeFixturePageHtml(kind));
   });
@@ -768,7 +825,6 @@ async function run() {
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
 
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-visual-eval-'));
   const chrome = spawn(
     chromeBin,
     [
@@ -1415,6 +1471,29 @@ async function run() {
     }
 
     await clickNode(ovVideo.exitId);
+    await sleep(250);
+
+    // =========================================================================
+    // CASE 5: Compressed 480p -> HD Video Upscaling Fidelity & Anti-Ringing
+    // =========================================================================
+    console.log('\n--- Case 5: Compressed 480p -> HD Upscaling Quality & Anti-Ringing ---');
+    await navigateAndWaitMedia('/upscale480p');
+    await clickButtonForElement('#eval-target');
+    const ovUp480 = await waitForDepthReady();
+    await setVal(ovUp480.previewId, 'parallax', 'change');
+    await sleep(450);
+
+    await setVal(ovUp480.srModeId, 'off', 'change');
+    await sleep(250);
+    const up480MonoOff = await captureCanvas(ovUp480.canvasId, '12_upscale480p_sr_off.png');
+
+    await setVal(ovUp480.srModeId, 'gpu', 'change');
+    await sleep(250);
+    const up480MonoGpu = await captureCanvas(ovUp480.canvasId, '13_upscale480p_sr_gpu.png');
+    const upscale480pSrEval = evaluateSuperResolution(up480MonoOff, up480MonoGpu, [0.1, 0.12, 0.9, 0.88]);
+    console.log(JSON.stringify({ status: ovUp480.status, superResolution480p: upscale480pSrEval }, null, 2));
+
+    await clickNode(ovUp480.exitId);
 
     // Now evaluate every captured frame cleanly offline (zero playback timing skew)
     const perFrameResults = [];
@@ -1533,13 +1612,14 @@ async function run() {
       100,
     );
 
-    // 4. Super-Resolution Real Quality Score (20%)
+    // 4. Super-Resolution Real Quality Score (20%, including 480p -> HD upscaling gate)
     const srAliasDelta = Math.max(0, portraitAliasSbsOff.score - portraitAliasSbsGpu.score);
     const srScore = clamp(
-      portraitSrEval.score * 0.25 +
-        archSrEval.score * 0.3 +
-        panoSrEval.score * 0.25 +
-        videoSrEval.score * 0.2 -
+      portraitSrEval.score * 0.2 +
+        archSrEval.score * 0.2 +
+        panoSrEval.score * 0.2 +
+        videoSrEval.score * 0.15 +
+        upscale480pSrEval.score * 0.25 -
         clamp((srAliasDelta - 4) * 3, 0, 20),
       0,
       100,
@@ -1598,11 +1678,14 @@ async function run() {
         pano360OrbitParallaxMae: Number(panoOrbitMae.toFixed(2)),
         pano360PalaceDispMean: Number(panoPalaceSbs.mean.toFixed(2)),
         videoSrAcuityGain: videoSrEval.acuityGain,
+        upscale480pSrAcuityGain: upscale480pSrEval.acuityGain,
+        upscale480pSrRingingFrac: upscale480pSrEval.ringingFrac,
         maxSrRingingFrac: Math.max(
           portraitSrEval.ringingFrac,
           archSrEval.ringingFrac,
           panoSrEval.ringingFrac,
           videoSrEval.ringingFrac,
+          upscale480pSrEval.ringingFrac,
         ),
         portraitOrbitMeanCurvPx: Number(
           ((portraitAliasOrbitR.meanCurvPx + portraitAliasOrbitL.meanCurvPx) / 2).toFixed(3),
@@ -1658,10 +1741,11 @@ async function run() {
       portraitSrEval.acuityGain >= 1.02 &&
         archSrEval.acuityGain >= 1.05 &&
         panoSrEval.acuityGain >= 1.03 &&
-        videoSrEval.acuityGain >= 1.04,
+        videoSrEval.acuityGain >= 1.04 &&
+        upscale480pSrEval.acuityGain >= 1.05,
       `Super-Resolution failed to sharpen details (portrait=${portraitSrEval.acuityGain}, ` +
         `arch=${archSrEval.acuityGain}, pano360=${panoSrEval.acuityGain}, ` +
-        `video=${videoSrEval.acuityGain})`,
+        `video=${videoSrEval.acuityGain}, upscale480p=${upscale480pSrEval.acuityGain})`,
     );
     assert(
       Math.max(
@@ -1669,8 +1753,13 @@ async function run() {
         archSrEval.ringingFrac,
         panoSrEval.ringingFrac,
         videoSrEval.ringingFrac,
+        upscale480pSrEval.ringingFrac,
       ) < 0.01,
       'Super-Resolution exceeded 1% anti-ringing overshoot limit',
+    );
+    assert(
+      upscale480pSrEval.colorBias < 1.2,
+      `480p -> HD upscaling color bias too high (${upscale480pSrEval.colorBias} >= 1.2)`,
     );
     assert(
       silhouetteScore >= 82,

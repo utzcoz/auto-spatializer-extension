@@ -2,6 +2,7 @@ import { canSafelySpatializeVideoAudio, computeXrAudioPose } from '../content/sp
 import { normalizeDepthMap, type TemporalDepthState } from './depth_preprocess';
 import { computeSafeXrScaleFactor } from './platform_compat';
 import {
+  applyGpuEasuRcasFilter,
   computeContinuousTransitionStart,
   computePanelCanvasSize,
   computeRcasLobe,
@@ -97,6 +98,13 @@ export interface SpatializerEvaluationReport {
       confettiIslandAlpha: number;
       maxSinglePixelAlphaStep: number;
       intermediateAaSamples: number;
+    }>;
+    videoUpscalingQuality: EvalCategoryResult<{
+      psnr720DeltaDb: number;
+      psnr1080DeltaDb: number;
+      acuityGain1080: number;
+      ringingOvershootFrac: number;
+      colorBiasU8: number;
     }>;
   };
 }
@@ -983,6 +991,221 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   };
 }
 
+function rgbPsnr(a: Uint8Array, b: Uint8Array): number {
+  let mse = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    mse += d * d;
+  }
+  const avg = mse / Math.max(1, a.length);
+  return avg <= 1e-6 ? 60 : 10 * Math.log10((255 * 255) / avg);
+}
+
+function areaDownsampleRgb(
+  src: Uint8Array,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): Uint8Array {
+  const out = new Uint8Array(dstW * dstH * 3);
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  for (let y = 0; y < dstH; y++) {
+    const sy0 = Math.floor(y * scaleY);
+    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.ceil((y + 1) * scaleY)));
+    for (let x = 0; x < dstW; x++) {
+      const sx0 = Math.floor(x * scaleX);
+      const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.ceil((x + 1) * scaleX)));
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let cnt = 0;
+      for (let sy = sy0; sy < sy1; sy++) {
+        for (let sx = sx0; sx < sx1; sx++) {
+          const idx = (sy * srcW + sx) * 3;
+          r += src[idx];
+          g += src[idx + 1];
+          b += src[idx + 2];
+          cnt++;
+        }
+      }
+      const di = (y * dstW + x) * 3;
+      out[di] = Math.round(r / cnt);
+      out[di + 1] = Math.round(g / cnt);
+      out[di + 2] = Math.round(b / cnt);
+    }
+  }
+  return out;
+}
+
+export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQuality'] {
+  // Synthesize a 1080p-equivalent ground-truth reference patch (192x108) containing
+  // diagonal silhouettes, architectural stripes, smooth gradients, and bright highlights.
+  const gt1080W = 192;
+  const gt1080H = 108;
+  const gt1080 = new Uint8Array(gt1080W * gt1080H * 3);
+  for (let y = 0; y < gt1080H; y++) {
+    for (let x = 0; x < gt1080W; x++) {
+      const ny = y / gt1080H;
+      let r = 34 + ny * 90;
+      let g = 48 + ny * 72;
+      let b = 72 + (1 - ny) * 110;
+      // Soft anti-aliased diagonal foreground silhouette
+      const diag = x - (38 + y * 0.52);
+      const diagMask = Math.max(0, Math.min(1, diag / 2.2)) * Math.max(0, Math.min(1, (64 - diag) / 2.2));
+      if (diagMask > 0 && y > 12 && y < 98) {
+        const faceR = 186 + Math.sin(x * 0.35 + y * 0.2) * 24;
+        const faceG = 140 + Math.cos(x * 0.28 - y * 0.32) * 20;
+        const faceB = 116 + Math.sin(x * 0.42 + y * 0.42) * 18;
+        r = r * (1 - diagMask) + faceR * diagMask;
+        g = g * (1 - diagMask) + faceG * diagMask;
+        b = b * (1 - diagMask) + faceB * diagMask;
+      }
+      // Realistic architectural stone flutes & foliage texture on right half
+      if (x >= 112 && x < 180 && y >= 14 && y < 96) {
+        const flute = 0.5 + 0.5 * Math.sin((x - 112) * 0.52);
+        const detail = 0.5 + 0.5 * Math.sin(x * 0.65 + y * 0.55) * Math.cos(y * 0.48);
+        r = 74 + flute * 112 + detail * 28;
+        g = 82 + flute * 104 + detail * 26;
+        b = 94 + flute * 96 + detail * 22;
+      }
+      // Specular highlight circle near top-left to test highlight anti-clipping
+      if (Math.hypot(x - 28, y - 24) < 9) {
+        r = 250;
+        g = 248;
+        b = 244;
+      }
+      const i = (y * gt1080W + x) * 3;
+      gt1080[i] = Math.max(0, Math.min(255, Math.round(r)));
+      gt1080[i + 1] = Math.max(0, Math.min(255, Math.round(g)));
+      gt1080[i + 2] = Math.max(0, Math.min(255, Math.round(b)));
+    }
+  }
+
+  // Exact 480p -> 720p (1.5x) and 480p -> 1080p (2.25x) scale ratios
+  const src480W = 85;
+  const src480H = 48;
+  const gt720W = 128;
+  const gt720H = 72;
+  const gt720 = areaDownsampleRgb(gt1080, gt1080W, gt1080H, gt720W, gt720H);
+  const src480 = areaDownsampleRgb(gt1080, gt1080W, gt1080H, src480W, src480H);
+
+  const base720 = applyGpuEasuRcasFilter(src480, src480W, src480H, gt720W, gt720H, 0);
+  const sr720 = applyGpuEasuRcasFilter(src480, src480W, src480H, gt720W, gt720H, 0.42);
+  const base1080 = applyGpuEasuRcasFilter(src480, src480W, src480H, gt1080W, gt1080H, 0);
+  const sr1080 = applyGpuEasuRcasFilter(src480, src480W, src480H, gt1080W, gt1080H, 0.42);
+
+  const psnr720DeltaDb = Number((rgbPsnr(sr720, gt720) - rgbPsnr(base720, gt720)).toFixed(3));
+  const psnr1080DeltaDb = Number((rgbPsnr(sr1080, gt1080) - rgbPsnr(base1080, gt1080)).toFixed(3));
+
+  const lumaOf = (buf: Uint8Array, w: number, x: number, y: number): number => {
+    const i = (y * w + x) * 3;
+    return buf[i] * 0.299 + buf[i + 1] * 0.587 + buf[i + 2] * 0.114;
+  };
+  let gradBaseSum = 0;
+  let gradSrSum = 0;
+  let overshootCount = 0;
+  let lumBaseSum = 0;
+  let lumSrSum = 0;
+  let pxCount = 0;
+  for (let y = 2; y < gt1080H - 2; y++) {
+    for (let x = 2; x < gt1080W - 2; x++) {
+      const gxB =
+        -lumaOf(base1080, gt1080W, x - 1, y - 1) +
+        lumaOf(base1080, gt1080W, x + 1, y - 1) -
+        2 * lumaOf(base1080, gt1080W, x - 1, y) +
+        2 * lumaOf(base1080, gt1080W, x + 1, y) -
+        lumaOf(base1080, gt1080W, x - 1, y + 1) +
+        lumaOf(base1080, gt1080W, x + 1, y + 1);
+      const gyB =
+        -lumaOf(base1080, gt1080W, x - 1, y - 1) -
+        2 * lumaOf(base1080, gt1080W, x, y - 1) -
+        lumaOf(base1080, gt1080W, x + 1, y - 1) +
+        lumaOf(base1080, gt1080W, x - 1, y + 1) +
+        2 * lumaOf(base1080, gt1080W, x, y + 1) +
+        lumaOf(base1080, gt1080W, x + 1, y + 1);
+      const gxS =
+        -lumaOf(sr1080, gt1080W, x - 1, y - 1) +
+        lumaOf(sr1080, gt1080W, x + 1, y - 1) -
+        2 * lumaOf(sr1080, gt1080W, x - 1, y) +
+        2 * lumaOf(sr1080, gt1080W, x + 1, y) -
+        lumaOf(sr1080, gt1080W, x - 1, y + 1) +
+        lumaOf(sr1080, gt1080W, x + 1, y + 1);
+      const gyS =
+        -lumaOf(sr1080, gt1080W, x - 1, y - 1) -
+        2 * lumaOf(sr1080, gt1080W, x, y - 1) -
+        lumaOf(sr1080, gt1080W, x + 1, y - 1) +
+        lumaOf(sr1080, gt1080W, x - 1, y + 1) +
+        2 * lumaOf(sr1080, gt1080W, x, y + 1) +
+        lumaOf(sr1080, gt1080W, x + 1, y + 1);
+      gradBaseSum += Math.hypot(gxB, gyB);
+      gradSrSum += Math.hypot(gxS, gyS);
+
+      let minL = 255;
+      let maxL = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const l = lumaOf(base1080, gt1080W, x + dx, y + dy);
+          if (l < minL) minL = l;
+          if (l > maxL) maxL = l;
+        }
+      }
+      const lS = lumaOf(sr1080, gt1080W, x, y);
+      const lB = lumaOf(base1080, gt1080W, x, y);
+      if (lS < minL - 6 || lS > maxL + 6) {
+        overshootCount++;
+      }
+      lumBaseSum += lB;
+      lumSrSum += lS;
+      pxCount++;
+    }
+  }
+
+  const acuityGain1080 = Number((gradSrSum / Math.max(1e-3, gradBaseSum)).toFixed(4));
+  const ringingOvershootFrac = Number((overshootCount / Math.max(1, pxCount)).toFixed(5));
+  const colorBiasU8 = Number((Math.abs(lumSrSum - lumBaseSum) / Math.max(1, pxCount)).toFixed(3));
+
+  const issues: string[] = [];
+  if (psnr720DeltaDb < -0.25) {
+    issues.push(`480p->720p PSNR regressed by ${psnr720DeltaDb} dB (< -0.25 dB)`);
+  }
+  if (psnr1080DeltaDb < -0.25) {
+    issues.push(`480p->1080p PSNR regressed by ${psnr1080DeltaDb} dB (< -0.25 dB)`);
+  }
+  if (acuityGain1080 < 1.04 || acuityGain1080 > 1.55) {
+    issues.push(`480p->1080p acuity gain (${acuityGain1080}x) outside [1.04, 1.55]`);
+  }
+  if (ringingOvershootFrac > 0.005) {
+    issues.push(`480p->1080p anti-ringing overshoot (${(ringingOvershootFrac * 100).toFixed(2)}%) > 0.5%`);
+  }
+  if (colorBiasU8 > 0.8) {
+    issues.push(`480p->1080p luminance bias (${colorBiasU8} u8) > 0.8`);
+  }
+
+  let score = 100;
+  if (psnr720DeltaDb < -0.1) score -= Math.min(20, (-psnr720DeltaDb - 0.1) * 40);
+  if (psnr1080DeltaDb < -0.1) score -= Math.min(20, (-psnr1080DeltaDb - 0.1) * 40);
+  if (acuityGain1080 < 1.04) score -= Math.min(30, (1.04 - acuityGain1080) * 500);
+  if (acuityGain1080 > 1.55) score -= Math.min(25, (acuityGain1080 - 1.55) * 80);
+  score -= Math.min(35, ringingOvershootFrac * 5000);
+  score -= Math.min(15, Math.max(0, colorBiasU8 - 0.3) * 20);
+
+  return {
+    name: '480p -> 720p/1080p Upscaling Quality',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      psnr720DeltaDb,
+      psnr1080DeltaDb,
+      acuityGain1080,
+      ringingOvershootFrac,
+      colorBiasU8,
+    },
+    issues,
+  };
+}
+
 export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const stereoPopAndDepth = evaluateStereoPopAndDepth();
   const antiWavingAndTemporalStability = evaluateAntiWavingAndTemporalStability();
@@ -991,15 +1214,17 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const spatialAudioFidelity = evaluateSpatialAudioFidelity();
   const xrMaxResolutionUtilization = evaluateXrMaxResolutionUtilization();
   const silhouetteAntiAliasing = evaluateSilhouetteAntiAliasing();
+  const videoUpscalingQuality = evaluateVideoUpscalingQuality();
 
   const weighted =
-    stereoPopAndDepth.score * 0.24 +
-    silhouetteAntiAliasing.score * 0.16 +
-    antiWavingAndTemporalStability.score * 0.2 +
-    antiFlickerSmoothness.score * 0.12 +
-    hudLegibilityAndLayout.score * 0.12 +
+    stereoPopAndDepth.score * 0.22 +
+    silhouetteAntiAliasing.score * 0.14 +
+    antiWavingAndTemporalStability.score * 0.18 +
+    antiFlickerSmoothness.score * 0.1 +
+    hudLegibilityAndLayout.score * 0.1 +
     spatialAudioFidelity.score * 0.08 +
-    xrMaxResolutionUtilization.score * 0.08;
+    xrMaxResolutionUtilization.score * 0.08 +
+    videoUpscalingQuality.score * 0.1;
   const overallScore = clampScore(weighted);
   const allPassed =
     stereoPopAndDepth.passed &&
@@ -1008,7 +1233,8 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
     antiFlickerSmoothness.passed &&
     hudLegibilityAndLayout.passed &&
     spatialAudioFidelity.passed &&
-    xrMaxResolutionUtilization.passed;
+    xrMaxResolutionUtilization.passed &&
+    videoUpscalingQuality.passed;
 
   const grade: SpatializerEvaluationReport['grade'] =
     overallScore >= 97
@@ -1033,6 +1259,7 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
       hudLegibilityAndLayout,
       spatialAudioFidelity,
       xrMaxResolutionUtilization,
+      videoUpscalingQuality,
     },
   };
 }

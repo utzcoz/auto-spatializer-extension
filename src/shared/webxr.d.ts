@@ -65,6 +65,7 @@ interface XRInputSource {
 
 interface XRPose {
   readonly transform: XRRigidTransform;
+  readonly emulatedPosition?: boolean;
 }
 
 interface XRViewerPose extends XRPose {
