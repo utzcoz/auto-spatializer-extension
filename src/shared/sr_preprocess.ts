@@ -276,3 +276,104 @@ export function finalizeSrAccumulatorToRgba(
   }
   return rgba;
 }
+
+export interface OptimalSrExecutionPlan {
+  maxInputDim: number;
+  tileSize: number;
+  overlap: number;
+  maxOutputW: number;
+  maxOutputH: number;
+}
+
+/**
+ * Selects optimal neural SR input resolution, tile size, and output cap for the active
+ * execution backend (`webgpu` vs `wasm`):
+ * - On WebGPU: preserves native 480p (854x480) on 2x models (`maxInputDim = 960`) and
+ *   uses larger `256/384` tiles to cut tile count by ~2.5x vs 192px tiling.
+ * - On WASM CPU: caps input dimensions (`256` for 4x, `384` for 2x) with `192/256` tiles
+ *   so heavy transformers never freeze the offscreen worker for minutes.
+ * - Caps IPC output cleanly at 1080p (`1920x1080`) to cut MV3 transfer bytes by ~44%.
+ */
+export function computeOptimalSrPlan(
+  scale: 2 | 4,
+  backend: 'webgpu' | 'wasm',
+  requestedMaxDim?: number,
+): OptimalSrExecutionPlan {
+  const backendMax = backend === 'webgpu' ? (scale === 4 ? 640 : 960) : scale === 4 ? 256 : 384;
+  const maxInputDim =
+    requestedMaxDim && requestedMaxDim > 0 ? Math.min(backendMax, Math.round(requestedMaxDim)) : backendMax;
+  const tileSize = backend === 'webgpu' ? (scale === 4 ? 256 : 384) : scale === 4 ? 192 : 256;
+  return {
+    maxInputDim,
+    tileSize,
+    overlap: 16,
+    maxOutputW: 1920,
+    maxOutputH: 1080,
+  };
+}
+
+/**
+ * Tames extreme GAN overshoot ringing (e.g. Real-ESRGAN halos) by clamping each upscaled
+ * pixel softly against the local 3x3 source neighborhood `[min - margin, max + margin]`,
+ * preserving crisp recovered edge detail while preventing white/black ringing spikes.
+ */
+export function applySoftAntiRingingClamp(
+  outRgba: Uint8ClampedArray,
+  outW: number,
+  outH: number,
+  srcRgba: Uint8ClampedArray | Uint8Array,
+  srcW: number,
+  srcH: number,
+  marginU8 = 20,
+): Uint8ClampedArray {
+  if (outW <= 0 || outH <= 0 || srcW <= 0 || srcH <= 0) {
+    return outRgba;
+  }
+  const scaleX = srcW / outW;
+  const scaleY = srcH / outH;
+  for (let y = 0; y < outH; y++) {
+    const sy = Math.min(srcH - 1, Math.max(0, Math.floor((y + 0.5) * scaleY)));
+    const y0 = Math.max(0, sy - 1);
+    const y1 = Math.min(srcH - 1, sy + 1);
+    for (let x = 0; x < outW; x++) {
+      const sx = Math.min(srcW - 1, Math.max(0, Math.floor((x + 0.5) * scaleX)));
+      const x0 = Math.max(0, sx - 1);
+      const x1 = Math.min(srcW - 1, sx + 1);
+      let minR = 255;
+      let maxR = 0;
+      let minG = 255;
+      let maxG = 0;
+      let minB = 255;
+      let maxB = 0;
+      for (let ny = y0; ny <= y1; ny++) {
+        const row = ny * srcW;
+        for (let nx = x0; nx <= x1; nx++) {
+          const si = (row + nx) * 4;
+          const r = srcRgba[si];
+          const g = srcRgba[si + 1];
+          const b = srcRgba[si + 2];
+          if (r < minR) minR = r;
+          if (r > maxR) maxR = r;
+          if (g < minG) minG = g;
+          if (g > maxG) maxG = g;
+          if (b < minB) minB = b;
+          if (b > maxB) maxB = b;
+        }
+      }
+      const di = (y * outW + x) * 4;
+      const loR = Math.max(0, minR - marginU8);
+      const hiR = Math.min(255, maxR + marginU8);
+      const loG = Math.max(0, minG - marginU8);
+      const hiG = Math.min(255, maxG + marginU8);
+      const loB = Math.max(0, minB - marginU8);
+      const hiB = Math.min(255, maxB + marginU8);
+      const r = outRgba[di];
+      const g = outRgba[di + 1];
+      const b = outRgba[di + 2];
+      outRgba[di] = Math.max(loR, Math.min(hiR, r));
+      outRgba[di + 1] = Math.max(loG, Math.min(hiG, g));
+      outRgba[di + 2] = Math.max(loB, Math.min(hiB, b));
+    }
+  }
+  return outRgba;
+}

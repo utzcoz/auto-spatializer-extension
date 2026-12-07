@@ -6,6 +6,7 @@ import {
   resolveBestImageUrl,
 } from '../shared/media_patterns';
 import { traceEnd, traceStart } from '../shared/perf_trace';
+import { computeSrInputDimensions } from '../shared/sr_preprocess';
 import { IMAGE_DEPTH_MAX_DIM, type NormalizedRect } from '../shared/types';
 import type { DetectedMedia } from './media_detector';
 
@@ -379,6 +380,59 @@ export class FrameSource {
       width: img.naturalWidth,
       height: img.naturalHeight,
     };
+  }
+
+  /**
+   * Captures a high-fidelity aspect-preserving frame for paused-video / still-image AI SR
+   * (avoiding 14-px ViT depth distortion, timestamp dedupe skips, and lossy low-q JPEG
+   * re-compression by encoding WebP q=0.95 with JPEG q=0.95 fallback).
+   */
+  public async captureForSr(maxDim: number): Promise<CapturedFrame | null> {
+    if (this.disposed) {
+      return null;
+    }
+    const tex = this.getColorTextureSource();
+    if (!tex || tex.width <= 0 || tex.height <= 0) {
+      return null;
+    }
+    const dims = computeSrInputDimensions(tex.width, tex.height, maxDim);
+    try {
+      let dataUrl: string;
+      if (
+        typeof OffscreenCanvas !== 'undefined' &&
+        typeof OffscreenCanvas.prototype.convertToBlob === 'function'
+      ) {
+        const oc = new OffscreenCanvas(dims.width, dims.height);
+        const octx = oc.getContext('2d');
+        if (!octx) {
+          return null;
+        }
+        octx.drawImage(tex.source as CanvasImageSource, 0, 0, dims.width, dims.height);
+        let blob: Blob;
+        try {
+          blob = await oc.convertToBlob({ type: 'image/webp', quality: 0.95 });
+        } catch {
+          blob = await oc.convertToBlob({ type: 'image/jpeg', quality: 0.95 });
+        }
+        if (this.disposed) {
+          return null;
+        }
+        const mime = blob.type || 'image/webp';
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
+      } else {
+        this.resizeCaptureCanvas(dims.width, dims.height);
+        this.captureCtx.clearRect(0, 0, dims.width, dims.height);
+        this.captureCtx.drawImage(tex.source as CanvasImageSource, 0, 0, dims.width, dims.height);
+        dataUrl = this.captureCanvas.toDataURL('image/webp', 0.95);
+        if (!dataUrl.startsWith('data:image/webp')) {
+          dataUrl = this.captureCanvas.toDataURL('image/jpeg', 0.95);
+        }
+      }
+      return { dataUrl, width: dims.width, height: dims.height };
+    } catch {
+      return null;
+    }
   }
 
   public async captureForDepth(maxDim?: number): Promise<DepthCaptureResult> {

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applySoftAntiRingingClamp,
   blendSrTileIntoAccumulator,
+  computeOptimalSrPlan,
   computeSrInputDimensions,
   extractSrTileRgba,
   finalizeSrAccumulatorToRgba,
@@ -148,5 +150,45 @@ describe('sr_preprocess', () => {
       }
     }
     expect(maxErr).toBeLessThanOrEqual(1);
+  });
+
+  it('plans larger WebGPU tiles preserving native 480p and bounds WASM CPU tiling safely', () => {
+    const gpu2x = computeOptimalSrPlan(2, 'webgpu');
+    expect(gpu2x.maxInputDim).toBe(960);
+    expect(gpu2x.tileSize).toBe(384);
+    expect(planSrTiles(854, 480, gpu2x.tileSize, gpu2x.overlap).length).toBeLessThanOrEqual(6);
+
+    const gpu4x = computeOptimalSrPlan(4, 'webgpu');
+    expect(gpu4x.maxInputDim).toBe(640);
+    expect(gpu4x.tileSize).toBe(256);
+    expect(gpu4x.maxOutputW).toBe(1920);
+    expect(gpu4x.maxOutputH).toBe(1080);
+
+    const wasm4x = computeOptimalSrPlan(4, 'wasm');
+    expect(wasm4x.maxInputDim).toBe(256);
+    expect(planSrTiles(256, 144, wasm4x.tileSize, wasm4x.overlap).length).toBeLessThanOrEqual(2);
+  });
+
+  it('clamps extreme GAN ringing halos while preserving clean in-envelope contrast', () => {
+    const srcW = 4;
+    const srcH = 4;
+    const srcRgba = new Uint8ClampedArray(srcW * srcH * 4);
+    for (let i = 0; i < srcW * srcH; i++) {
+      srcRgba[i * 4] = 100;
+      srcRgba[i * 4 + 1] = 100;
+      srcRgba[i * 4 + 2] = 100;
+      srcRgba[i * 4 + 3] = 255;
+    }
+    const outW = 8;
+    const outH = 8;
+    const outRgba = new Uint8ClampedArray(outW * outH * 4).fill(100);
+    // Inject extreme GAN bright & dark ringing spikes + an in-range detail pixel
+    outRgba[0] = 255;
+    outRgba[4] = 0;
+    outRgba[8] = 112;
+    applySoftAntiRingingClamp(outRgba, outW, outH, srcRgba, srcW, srcH, 20);
+    expect(outRgba[0]).toBe(120);
+    expect(outRgba[4]).toBe(80);
+    expect(outRgba[8]).toBe(112);
   });
 });

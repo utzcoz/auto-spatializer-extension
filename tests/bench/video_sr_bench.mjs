@@ -285,7 +285,119 @@ function deblockRgb(src, w, h) {
   return out;
 }
 
-// Mirrors SCREEN_FRAG's edge-directed tangent EASU + AMD FSR 1.0 RCAS GPU shader.
+// Mirrors our live 2-pass WebGL2 GPU upscaler (Pass 1: 5-tap Catmull-Rom, Pass 2: FSR RCAS).
+function runFsr2Pass(src, srcW, srcH, dstW, dstH, sharpen = 0.45) {
+  const sampleBilinear = (u, v) => {
+    const fx = clamp(u * srcW - 0.5, 0, srcW - 1);
+    const fy = clamp(v * srcH - 0.5, 0, srcH - 1);
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = Math.min(srcW - 1, x0 + 1);
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const wx = fx - x0;
+    const wy = fy - y0;
+    const i00 = (y0 * srcW + x0) * 3;
+    const i10 = (y0 * srcW + x1) * 3;
+    const i01 = (y1 * srcW + x0) * 3;
+    const i11 = (y1 * srcW + x1) * 3;
+    const w00 = (1 - wx) * (1 - wy);
+    const w10 = wx * (1 - wy);
+    const w01 = (1 - wx) * wy;
+    const w11 = wx * wy;
+    return [
+      (src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11) / 255,
+      (src[i00 + 1] * w00 + src[i10 + 1] * w10 + src[i01 + 1] * w01 + src[i11 + 1] * w11) / 255,
+      (src[i00 + 2] * w00 + src[i10 + 2] * w10 + src[i01 + 2] * w01 + src[i11 + 2] * w11) / 255,
+    ];
+  };
+  const luma = (c) => c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114;
+  const up = new Float32Array(dstW * dstH * 3);
+  const invW = 1 / srcW;
+  const invH = 1 / srcH;
+  for (let y = 0; y < dstH; y++) {
+    const sampleY = ((y + 0.5) / dstH) * srcH;
+    const tcY = Math.floor(sampleY - 0.5) + 0.5;
+    const fy = sampleY - tcY;
+    const fy2 = fy * fy;
+    const fy3 = fy2 * fy;
+    const wy0 = fy2 - 0.5 * (fy3 + fy);
+    const wy1 = 1.5 * fy3 - 2.5 * fy2 + 1;
+    const wy3 = 0.5 * (fy3 - fy2);
+    const wy2 = 1 - wy0 - wy1 - wy3;
+    const wy12 = wy1 + wy2;
+    const v0 = (tcY - 1) * invH;
+    const v3 = (tcY + 2) * invH;
+    const v12 = (tcY + wy2 / wy12) * invH;
+    for (let x = 0; x < dstW; x++) {
+      const sampleX = ((x + 0.5) / dstW) * srcW;
+      const tcX = Math.floor(sampleX - 0.5) + 0.5;
+      const fx = sampleX - tcX;
+      const fx2 = fx * fx;
+      const fx3 = fx2 * fx;
+      const wx0 = fx2 - 0.5 * (fx3 + fx);
+      const wx1 = 1.5 * fx3 - 2.5 * fx2 + 1;
+      const wx3 = 0.5 * (fx3 - fx2);
+      const wx2 = 1 - wx0 - wx1 - wx3;
+      const wx12 = wx1 + wx2;
+      const u0 = (tcX - 1) * invW;
+      const u3 = (tcX + 2) * invW;
+      const u12 = (tcX + wx2 / wx12) * invW;
+      const s0 = sampleBilinear(u12, v0);
+      const s1 = sampleBilinear(u0, v12);
+      const s2 = sampleBilinear(u12, v12);
+      const s3 = sampleBilinear(u3, v12);
+      const s4 = sampleBilinear(u12, v3);
+      const cw0 = wx12 * wy0;
+      const cw1 = wx0 * wy12;
+      const cw2 = wx12 * wy12;
+      const cw3 = wx3 * wy12;
+      const cw4 = wx12 * wy3;
+      const invSum = 1 / (cw0 + cw1 + cw2 + cw3 + cw4);
+      const di = (y * dstW + x) * 3;
+      for (let ch = 0; ch < 3; ch++) {
+        const val = (s0[ch] * cw0 + s1[ch] * cw1 + s2[ch] * cw2 + s3[ch] * cw3 + s4[ch] * cw4) * invSum;
+        const lo = Math.min(s0[ch], s1[ch], s2[ch], s3[ch], s4[ch]) - 0.015;
+        const hi = Math.max(s0[ch], s1[ch], s2[ch], s3[ch], s4[ch]) + 0.015;
+        up[di + ch] = clamp(clamp(val, lo, hi), 0, 1);
+      }
+    }
+  }
+  const out = new Uint8Array(dstW * dstH * 3);
+  const readE = (ix, iy) => {
+    const idx = (clamp(iy, 0, dstH - 1) * dstW + clamp(ix, 0, dstW - 1)) * 3;
+    return [up[idx], up[idx + 1], up[idx + 2]];
+  };
+  for (let y = 0; y < dstH; y++) {
+    for (let x = 0; x < dstW; x++) {
+      const c = readE(x, y);
+      const n = readE(x, y - 1);
+      const s = readE(x, y + 1);
+      const w = readE(x - 1, y);
+      const e = readE(x + 1, y);
+      const lC = luma(c);
+      const lN = luma(n);
+      const lS = luma(s);
+      const lW = luma(w);
+      const lE = luma(e);
+      const minL = Math.min(lC, lN, lS, lW, lE);
+      const maxL = Math.max(lC, lN, lS, lW, lE);
+      const hitMin = minL / Math.max(4 * maxL, 1e-4);
+      const hitMax = (1 - maxL) / Math.min(4 * minL - 4, -1e-4);
+      const rcasW = clamp(Math.max(-hitMin, hitMax), -0.22, 0) * clamp(sharpen * 1.45, 0, 1);
+      const invD = 1 / (1 + 4 * rcasW);
+      const di = (y * dstW + x) * 3;
+      for (let ch = 0; ch < 3; ch++) {
+        const sharp = (c[ch] + (n[ch] + s[ch] + w[ch] + e[ch]) * rcasW) * invD;
+        const lo = Math.min(c[ch], n[ch], s[ch], w[ch], e[ch]);
+        const hi = Math.max(c[ch], n[ch], s[ch], w[ch], e[ch]);
+        out[di + ch] = clamp(Math.round(clamp(sharp, lo, hi) * 255), 0, 255);
+      }
+    }
+  }
+  return out;
+}
+
+// Mirrors SCREEN_FRAG's single-pass tangent EASU + AMD FSR 1.0 RCAS GPU shader.
 function runEasuRcas(src, srcW, srcH, dstW, dstH, preDeblock = false) {
   const input = preDeblock ? deblockRgb(src, srcW, srcH) : src;
   const up = resizeRgbBicubic(input, srcW, srcH, dstW, dstH);
@@ -549,6 +661,7 @@ function measureBlockiness(rgb, w, h, scaleFactor) {
 
 const METHODS = [
   { id: 'bicubic-baseline', kind: 'shader', mode: 'bicubic', license: 'Built-in', sizeMB: 0, scale: 2 },
+  { id: 'gpu-fsr2pass-easu-rcas', kind: 'shader', mode: 'fsr2pass', license: 'MIT', sizeMB: 0, scale: 2 },
   { id: 'gpu-easu-rcas', kind: 'shader', mode: 'easu', license: 'MIT', sizeMB: 0, scale: 2 },
   { id: 'gpu-deblock-easu-rcas', kind: 'shader', mode: 'deblock', license: 'MIT', sizeMB: 0, scale: 2 },
   {
@@ -689,6 +802,12 @@ async function main() {
               out1080: resizeRgbBicubic(rgb, inW, inH, CROP_1080_W, CROP_1080_H),
             };
           }
+          if (spec.mode === 'fsr2pass') {
+            return {
+              out720: runFsr2Pass(rgb, inW, inH, CROP_720_W, CROP_720_H, 0.5),
+              out1080: runFsr2Pass(rgb, inW, inH, CROP_1080_W, CROP_1080_H, 0.5),
+            };
+          }
           const pre = spec.mode === 'deblock';
           return {
             out720: runEasuRcas(rgb, inW, inH, CROP_720_W, CROP_720_H, pre),
@@ -731,7 +850,16 @@ async function main() {
           const rgb =
             spec.mode === 'bicubic'
               ? resizeRgbBicubic(vidFrames[i], VID_IN_W, VID_IN_H, VID_OUT_W, VID_OUT_H)
-              : runEasuRcas(vidFrames[i], VID_IN_W, VID_IN_H, VID_OUT_W, VID_OUT_H, spec.mode === 'deblock');
+              : spec.mode === 'fsr2pass'
+                ? runFsr2Pass(vidFrames[i], VID_IN_W, VID_IN_H, VID_OUT_W, VID_OUT_H, 0.45)
+                : runEasuRcas(
+                    vidFrames[i],
+                    VID_IN_W,
+                    VID_IN_H,
+                    VID_OUT_W,
+                    VID_OUT_H,
+                    spec.mode === 'deblock',
+                  );
           vOuts.push(rgb);
         } else {
           const res = await runOnnxSrTile(sess, spec, vidFrames[i], VID_IN_W, VID_IN_H);
@@ -759,6 +887,8 @@ async function main() {
         const t0 = performance.now();
         if (spec.mode === 'bicubic') {
           resizeRgbBicubic(full480Rgb, FULL_W, FULL_H, 1280, 720);
+        } else if (spec.mode === 'fsr2pass') {
+          runFsr2Pass(full480Rgb, FULL_W, FULL_H, 1280, 720, 0.45);
         } else {
           runEasuRcas(full480Rgb, FULL_W, FULL_H, 1280, 720, spec.mode === 'deblock');
         }

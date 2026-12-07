@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   computeAdaptiveVideoTransitionMs,
   computeContinuousTransitionStart16,
+  computeGpuSrTargetDimensions,
   computePanelCanvasSize,
   computeTwoLayerStretchAlpha,
   fitButtonLayout,
@@ -90,6 +91,7 @@ class MockWebGL2 {
     'envAmb',
     'flowDownsample',
     'flow',
+    'easu',
   ];
 
   public activeUnit = 0;
@@ -507,8 +509,8 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(gl.cullFaceEnabled).toBe(false);
 
     // Two-Layer rendering issues Layer 0 (inpainted background) + Layer 1 (foreground cutout)
-    // for each eye (2 layers x 2 eyes = 4 draws), binding colorTex (1) on unit 0,
-    // guidedDepthTex on unit 5, and bgInpaintTexB on unit 7.
+    // for each eye (2 layers x 2 eyes = 4 draws); 720p matches the 1024x1024 mock eye cap so
+    // it stays directly on unit 0 isolated from HUD panels on unit 2.
     const screenDraws = gl.drawCalls.filter((c) => c.program === 'screen');
     expect(screenDraws).toHaveLength(4);
 
@@ -1505,6 +1507,84 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(poses[poses.length - 1].screenWorldPos.x).toBeGreaterThan(2.0);
     thumbBtn.pressed = false;
     thumbBtn.value = 0;
+
+    renderer.dispose();
+  });
+
+  it('runs 2-pass WebGL2 FSR EASU FBO once per sub-HD frame and bypasses native 1080p or SR off', () => {
+    expect(computeGpuSrTargetDimensions(854, 480, 1920, 1080)).toEqual({
+      active: true,
+      width: 1920,
+      height: 1080,
+    });
+    expect(computeGpuSrTargetDimensions(854, 480, 1280, 720)).toEqual({
+      active: true,
+      width: 1280,
+      height: 720,
+    });
+    expect(computeGpuSrTargetDimensions(1920, 1080, 1920, 1080)).toEqual({
+      active: false,
+      width: 1920,
+      height: 1080,
+    });
+
+    let rafCb: (() => void) | null = null;
+    setGlobal('requestAnimationFrame', (cb: () => void) => {
+      rafCb = cb;
+      return 1;
+    });
+    setGlobal('cancelAnimationFrame', () => {});
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1920,
+      clientHeight: 1080,
+      width: 1920,
+      height: 1080,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1920, height: 1080 }),
+    } as unknown as HTMLCanvasElement;
+
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.28,
+      curvature: 0.1,
+      convergence: 0.54,
+      superResolution: 'gpu',
+    });
+
+    // Sub-HD 854x480 upload triggers Pass-1 Catmull-Rom once at 1920x1080 on TEXTURE14.
+    renderer.updateColorTexture({ width: 854, height: 480 } as unknown as HTMLCanvasElement, 854, 480);
+    gl.drawCalls = [];
+    rafCb!();
+    const easuFirst = gl.drawCalls.filter((c) => c.program === 'easu');
+    expect(easuFirst).toHaveLength(1);
+    expect(easuFirst[0].viewport).toEqual([0, 0, 1920, 1080]);
+    const screenDraws = gl.drawCalls.filter((c) => c.program === 'screen');
+    expect(screenDraws.length).toBeGreaterThanOrEqual(2);
+    expect(screenDraws[0].uniformSamplers.uColorTex).toBe(14);
+
+    // Unchanged frame skips EASU completely (0 redundant FBO draws).
+    gl.drawCalls = [];
+    rafCb!();
+    expect(gl.drawCalls.filter((c) => c.program === 'easu')).toHaveLength(0);
+
+    // Turning SR off bypasses EASU and routes screen shader back to TEXTURE0.
+    renderer.setParams({ superResolution: 'off' });
+    gl.drawCalls = [];
+    rafCb!();
+    expect(gl.drawCalls.filter((c) => c.program === 'easu')).toHaveLength(0);
+    expect(gl.drawCalls.filter((c) => c.program === 'screen')[0].uniformSamplers.uColorTex).toBe(0);
+
+    // Native 1080p bypasses EASU completely even when SR is 'gpu'.
+    renderer.setParams({ superResolution: 'gpu' });
+    renderer.updateColorTexture({ width: 1920, height: 1080 } as unknown as HTMLCanvasElement, 1920, 1080);
+    gl.drawCalls = [];
+    rafCb!();
+    expect(gl.drawCalls.filter((c) => c.program === 'easu')).toHaveLength(0);
+    expect(gl.drawCalls.filter((c) => c.program === 'screen')[0].uniformSamplers.uColorTex).toBe(0);
 
     renderer.dispose();
   });

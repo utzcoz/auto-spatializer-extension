@@ -1,5 +1,5 @@
 import { base64ToUint8 } from '../shared/depth_preprocess';
-import { formatModelStatusLabel, getDepthModelSpec } from '../shared/model_cache';
+import { formatModelStatusLabel, getDepthModelSpec, getSrModelSpec } from '../shared/model_cache';
 import { traceEnd, traceStart } from '../shared/perf_trace';
 import type { XrSessionMode } from '../shared/platform_compat';
 import {
@@ -878,17 +878,17 @@ export class SpatialOverlay {
     }
     this.srInFlight = true;
     try {
-      const srScale = this.settings.srModel === 'swin2sr-realworld-4x' ? 4 : 2;
-      const srCaptureMaxDim = srScale === 4 ? 448 : 768;
+      const srScale = getSrModelSpec(this.settings.srModel).scale;
+      const srCaptureMaxDim = srScale === 4 ? 640 : 960;
       // Never downscale already high-resolution native video/images (e.g. 1080p/4K) to a
       // small SR input and overwrite crisp native pixels with a blurry hallucinated upscale.
       const nativeTex = this.frameSource.getColorTextureSource();
       const nativeLongest = nativeTex ? Math.max(nativeTex.width, nativeTex.height) : 0;
-      if (nativeLongest >= srCaptureMaxDim * srScale) {
+      if (nativeLongest >= 1920) {
         return;
       }
-      const captured = (await this.frameSource.captureForDepth(srCaptureMaxDim)).frame;
-      if (!captured || this.disposed || this.settings.superResolution !== 'ai') {
+      const captured = await this.frameSource.captureForSr(srCaptureMaxDim);
+      if (!captured?.dataUrl || this.disposed || this.settings.superResolution !== 'ai') {
         return;
       }
       const res = (await chrome.runtime.sendMessage({

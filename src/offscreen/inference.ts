@@ -39,7 +39,9 @@ import {
 } from '../shared/perf_trace';
 import { tuneWithGemmaOrFallback } from '../shared/scene_tuner';
 import {
+  applySoftAntiRingingClamp,
   blendSrTileIntoAccumulator,
+  computeOptimalSrPlan,
   computeSrInputDimensions,
   extractSrTileRgba,
   finalizeSrAccumulatorToRgba,
@@ -938,7 +940,13 @@ async function getSrSession(
   return srSessionPromise;
 }
 
-async function rgbaToJpegDataUrl(rgba: Uint8ClampedArray, width: number, height: number): Promise<string> {
+async function rgbaToEncodedDataUrl(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  maxOutW = 1920,
+  maxOutH = 1080,
+): Promise<{ dataUrl: string; width: number; height: number }> {
   if (!srOutCanvas || !srOutCtx) {
     srOutCanvas = new OffscreenCanvas(width, height);
     srOutCtx = srOutCanvas.getContext('2d');
@@ -951,9 +959,41 @@ async function rgbaToJpegDataUrl(rgba: Uint8ClampedArray, width: number, height:
   }
   const imgData = new ImageData(new Uint8ClampedArray(rgba), width, height);
   srOutCtx.putImageData(imgData, 0, 0);
-  const blob = await srOutCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.95 });
+
+  // Downscale oversized 4x SR output cleanly to 1080p cap (cuts MV3 IPC bytes by ~44%)
+  // and encode via WebP q=0.92 (fallback JPEG q=0.92) for ~35% smaller transfers.
+  let encCanvas = srOutCanvas;
+  let finalW = width;
+  let finalH = height;
+  if (width > maxOutW || height > maxOutH) {
+    const scale = Math.min(maxOutW / width, maxOutH / height);
+    finalW = Math.max(2, Math.round((width * scale) / 2) * 2);
+    finalH = Math.max(2, Math.round((height * scale) / 2) * 2);
+    const scaled = new OffscreenCanvas(finalW, finalH);
+    const sctx = scaled.getContext('2d');
+    if (sctx) {
+      sctx.imageSmoothingEnabled = true;
+      sctx.imageSmoothingQuality = 'high';
+      sctx.drawImage(srOutCanvas, 0, 0, finalW, finalH);
+      encCanvas = scaled;
+    } else {
+      finalW = width;
+      finalH = height;
+    }
+  }
+  let blob: Blob;
+  try {
+    blob = await encCanvas.convertToBlob({ type: 'image/webp', quality: 0.92 });
+  } catch {
+    blob = await encCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
+  }
+  const mime = blob.type || 'image/webp';
   const bytes = new Uint8Array(await blob.arrayBuffer());
-  return `data:image/jpeg;base64,${uint8ToBase64(bytes)}`;
+  return {
+    dataUrl: `data:${mime};base64,${uint8ToBase64(bytes)}`,
+    width: finalW,
+    height: finalH,
+  };
 }
 
 async function runSuperResolution(
@@ -970,8 +1010,8 @@ async function runSuperResolution(
     try {
       let { session, backend, spec } = await getSrSession(srModelBaseUrl, srModelId);
       activeBackend = backend;
-      const defaultMax = backend === 'webgpu' ? (spec.scale === 4 ? 448 : 768) : spec.scale === 4 ? 256 : 384;
-      const maxDim = Math.min(defaultMax, payload.maxDim ?? defaultMax);
+      const plan = computeOptimalSrPlan(spec.scale, backend, payload.maxDim);
+      const maxDim = plan.maxInputDim;
       const cacheKey = `${spec.id}:${backend}:${maxDim}:${imageDataUrl.length}:${hashDataUrl(imageDataUrl)}`;
       const cached = staticSrCache.get(cacheKey);
       if (cached) {
@@ -1014,8 +1054,8 @@ async function runSuperResolution(
         bitmap.close();
       }
 
-      const tileSize = backend === 'webgpu' ? (spec.scale === 4 ? 192 : 256) : 160;
-      const overlap = 16;
+      const tileSize = plan.tileSize;
+      const overlap = plan.overlap;
       const tiles = planSrTiles(srcW, srcH, tileSize, overlap);
 
       let detectedScale: number = spec.scale;
@@ -1065,6 +1105,9 @@ async function runSuperResolution(
                 [session.inputNames[0] ?? inputName]: inputTensor,
               });
             } else {
+              // Evict poisoned WASM session (e.g. upstream symbolic-dim shape mismatch).
+              srSessionPromise = null;
+              loadedSrKey = null;
               throw err;
             }
           }
@@ -1122,9 +1165,17 @@ async function runSuperResolution(
       const outW = srcW * detectedScale;
       const outH = srcH * detectedScale;
       const outRgba = singleOutRgba ?? finalizeSrAccumulatorToRgba(accRgb!, accWeight!, outW, outH);
-      const outDataUrl = await rgbaToJpegDataUrl(outRgba, outW, outH);
+      // Tame GAN overshoot ringing on Real-ESRGAN while preserving crisp recovered edges.
+      if (spec.id === 'realesr-general-x4v3') {
+        applySoftAntiRingingClamp(outRgba, outW, outH, rgba, srcW, srcH, 20);
+      }
+      const encoded = await rgbaToEncodedDataUrl(outRgba, outW, outH, plan.maxOutputW, plan.maxOutputH);
       staticSrCache.delete(cacheKey);
-      staticSrCache.set(cacheKey, { width: outW, height: outH, dataUrl: outDataUrl });
+      staticSrCache.set(cacheKey, {
+        width: encoded.width,
+        height: encoded.height,
+        dataUrl: encoded.dataUrl,
+      });
       if (staticSrCache.size > MAX_STATIC_SR_CACHE_ENTRIES) {
         const oldest = staticSrCache.keys().next().value;
         if (oldest !== undefined) staticSrCache.delete(oldest);
@@ -1138,9 +1189,9 @@ async function runSuperResolution(
       };
       return {
         requestId,
-        dataUrl: outDataUrl,
-        width: outW,
-        height: outH,
+        dataUrl: encoded.dataUrl,
+        width: encoded.width,
+        height: encoded.height,
         scale: detectedScale,
         modelLabel: spec.shortLabel,
         inferenceMs,

@@ -3,6 +3,7 @@ import { normalizeDepthMap, type TemporalDepthState } from './depth_preprocess';
 import { computeSafeXrScaleFactor } from './platform_compat';
 import {
   applyGpuEasuRcasFilter,
+  applyGpuFsr2PassFilter,
   computeContinuousTransitionStart,
   computePanelCanvasSize,
   computeRcasLobe,
@@ -1091,10 +1092,11 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
   const gt720 = areaDownsampleRgb(gt1080, gt1080W, gt1080H, gt720W, gt720H);
   const src480 = areaDownsampleRgb(gt1080, gt1080W, gt1080H, src480W, src480H);
 
+  // Compare live 2-pass WebGL2 Catmull-Rom + RCAS upscaler against SR-off bilinear baseline.
   const base720 = applyGpuEasuRcasFilter(src480, src480W, src480H, gt720W, gt720H, 0);
-  const sr720 = applyGpuEasuRcasFilter(src480, src480W, src480H, gt720W, gt720H, 0.42);
+  const sr720 = applyGpuFsr2PassFilter(src480, src480W, src480H, gt720W, gt720H, 0.5);
   const base1080 = applyGpuEasuRcasFilter(src480, src480W, src480H, gt1080W, gt1080H, 0);
-  const sr1080 = applyGpuEasuRcasFilter(src480, src480W, src480H, gt1080W, gt1080H, 0.42);
+  const sr1080 = applyGpuFsr2PassFilter(src480, src480W, src480H, gt1080W, gt1080H, 0.5);
 
   const psnr720DeltaDb = Number((rgbPsnr(sr720, gt720) - rgbPsnr(base720, gt720)).toFixed(3));
   const psnr1080DeltaDb = Number((rgbPsnr(sr1080, gt1080) - rgbPsnr(base1080, gt1080)).toFixed(3));
