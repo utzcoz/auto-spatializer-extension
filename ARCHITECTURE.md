@@ -114,14 +114,14 @@ sequenceDiagram
 | Layer | Files | Responsibility |
 | --- | --- | --- |
 | **Manifest & Assets** | `public/manifest.json`, `public/assets/venice_sunrise_ibl.jpg` (+ `.license`) | MV3 permissions, split Incognito, WASM CSP, CC0 IBL sky dome + `.license` sidecars. |
-| **Popup & Viewer** | `src/popup/popup.ts`, `src/viewer/viewer.ts` | Settings/model/cache UI and `tabCapture` XR viewer (`Crop: Media` / `Full Tab`). |
+| **Popup & Viewer** | `src/popup/popup.ts`, `src/viewer/viewer.ts` | Settings/model/cache UI and `1080p` `tabCapture` XR viewer (`Crop: Media` / `Full Tab`, preset-safe auto-tune). |
 | **Service Worker** | `src/background/service_worker.ts` | Offscreen lifecycle, CORS proxy, visible-tab crop, capture tokens (`60s`), video resume (`20s`), audio sync. |
 | **Offscreen ORT** | `src/offscreen/inference.ts` | Serialized `WebGPU`/`WASM` queue for depth + tiled AI SR, LRU caches, buffer reuse, tensor disposal, scene tuning. |
 | **Content Discovery** | `src/content/index.ts`, `media_detector.ts`, `dom_visibility.ts` | Open-Shadow DOM scan, occlusion/overflow filtering, video lifecycle hooks, cross-page auto-resume. |
 | **Content Stage** | `src/content/spatial_overlay.ts`, `frame_source.ts`, `video_controller.ts`, `spatial_audio.ts`, `audio_focus.ts` | Shadow DOM stage, direct XR entry + cold retry, raw RGB & WebP SR capture, playback/Next-Prev, HRTF audio, mute focus. |
 | **Preprocessing** | `src/shared/depth_preprocess.ts`, `sr_preprocess.ts`, `media_patterns.ts` | NCHW LUTs, `1/z` & sky-mask decoding, pan-compensated EMA, `computeOptimalSrPlan()`, `applySoftAntiRingingClamp()`. |
-| **XR Renderer** | `src/shared/spatial_renderer.ts`, `vr_comfort.ts`, `ibl_env.ts`, `platform_compat.ts` | `320×180`/`128×72` mesh, 2-pass GPU SR, optical flow, JBU + 3-ring inpainting, 8-tap Double-RGSS + Jacobian AA, 6DoF stereo, IBL floor, recenter, HUD. |
-| **Infra & Eval** | `model_cache.ts`, `scene_tuner.ts`, `security.ts`, `spatial_eval.ts`, `storage.ts`, `perf_trace.ts` | Streaming model cache, SSRF/MIME/prompt guards, 8-gate evaluator, `v10` settings, opt-in `AS:*` Perfetto tracing. |
+| **XR Renderer** | `src/shared/spatial_renderer.ts`, `vr_comfort.ts`, `ibl_env.ts`, `platform_compat.ts` | `320×180`/`128×72` mesh, `1080p` 2-pass GPU SR, optical flow, `1080p` JBU + 3-ring inpainting, vertex-topology cliff discard + 8-tap Double-RGSS AA, 6DoF stereo, IBL floor, recenter, HUD. |
+| **Infra & Eval** | `model_cache.ts`, `scene_tuner.ts`, `security.ts`, `spatial_eval.ts`, `storage.ts`, `perf_trace.ts` | Streaming model cache, people-pop scene tuner, SSRF/MIME/prompt guards, 8-gate evaluator, `v12` settings, opt-in `AS:*` Perfetto tracing. |
 
 ---
 

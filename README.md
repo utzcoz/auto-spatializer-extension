@@ -40,7 +40,7 @@
 | **Crisp Silhouettes & Motion** | `320×180` mesh, `1920×1080 RGBA16F` JBU (`8.8%` bg envelope), 3-ring `~11%` inpainting, **zero-derivative vertex-topology cliff discard** + **8-tap Double-RGSS AA**, 90Hz optical flow. |
 | **VR Environments & Spatial Audio** | **Ambient Mood** (`2.2 s` EMA halo), **Cinema Void**, and CC0 **Venice Twilight** with 6DoF stereo floor + HMD-tracked Web Audio HRTF. |
 | **XR HUD, Recenter & Continuity** | 3s auto-hide frosted HUD; recenter via OpenXR `reset`, HUD `RECENTER`, or thumbstick click; seamless SPA & cross-page next-video auto-resume. |
-| **Fallbacks & Audio Focus** | Visible-tab crop and `viewer.html` (`chrome.tabCapture`) for CORS-protected streams; mutes overlapping page/tab audio and restores cleanly on exit. |
+| **Fallbacks & Audio Focus** | Visible-tab crop and `1080p` `viewer.html` (`chrome.tabCapture`) for CORS-protected streams; mutes overlapping page/tab audio and restores cleanly on exit. |
 
 ---
 
@@ -77,10 +77,10 @@ Outputs `dist/` with ONNX Runtime WebGPU/WASM assets in `dist/ort/` and **zero b
 | **`3D Parallax`** | Pointer/orbit monoscopic 3D view on desktop or mobile. |
 | **`Side-by-Side` / `Anaglyph`** | Stereo SBS (AR glasses / 3D displays) or red/cyan anaglyph. |
 | **`Enter WebXR`** | Enters `immersive-vr` (or `immersive-ar` fallback) directly on click. |
-| **`Open in XR Tab`** | Opens muted `chrome.tabCapture` viewer when CORS/`Permissions-Policy` blocks direct capture. |
-| **`3D Style` / `Focus` / `Dist`** | Presets (`Subtle`..`Extreme 3D`), `FOCUS: POP / MID / DEEP`, and distance (`1.1–4.5 m`, default `2.7 m`). |
+| **`Open in XR Tab`** | Opens muted `1080p` `chrome.tabCapture` viewer when CORS/`Permissions-Policy` blocks direct capture. |
+| **`3D Style` / `Focus` / `Dist`** | Presets (`Subtle`..`Extreme 3D`, default `People / Portrait`), `FOCUS: POP / MID / DEEP`, and distance (`1.1–4.5 m`, default `2.7 m`). |
 | **`ENV` (`Ambient` / `Void` / `Venice`)** | Switches VR backdrop + true 6DoF stereo theater floor. |
-| **`SR` (`Off` / `GPU` / `AI`)** | Live 2-pass WebGL2 Catmull-Rom + RCAS (`GPU`, default) or paused/still ONNX SR (`AI`). |
+| **`SR` (`Off` / `GPU` / `AI`)** | Default `GPU` upscales `< 1080p → 1080p` (keeps `>= 1080p` original quality); `AI` runs paused/still ONNX SR. |
 | **Recenter & 3s HUD Auto-Hide** | Recenter via OpenXR hardware reset, HUD `RECENTER`, or thumbstick click (`buttons[3]`); click empty space to wake HUD. |
 | **`Esc` / `Exit Spatialize`** | Exits 3D / WebXR cleanly and restores original page audio. |
 
@@ -197,7 +197,7 @@ npm run bench:sr             # Runs H.264 CRF-26 480p -> 720p/1080p quality & sp
 | **Real-ESRGAN General 4×v3** | BSD-3-Clause | 4.87 MB | 23.30 dB | 0.8085 | 22.52 dB | 0.7411 | **1.369×** | 15.94% | 46.4% | 0.00 | 24 | 10,454 ms | No (WASM) | 37.4 |
 | **Swin2SR Light 2× FP16** | Apache-2.0 | 7.52 MB | — | — | — | — | — | — | — | — | — | *ORT crash* | Broken | — |
 
-- **Live 90fps playback:** Uses **2-pass WebGL2 Catmull-Rom (`TEXTURE14`) + RCAS** (`< 0.5 ms` GPU, `0%` ringing, `+1.67 dB` PSNR over bilinear, `0 ms` bypass on `>= 1080p`).
+- **Live 90fps playback:** **2-pass WebGL2 Catmull-Rom (`TEXTURE14`, mipmapped + 8× aniso) + RCAS** upscales any `< 1080p` video (360p/480p/720p/900p) to `1080p` (`< 0.5 ms`, `0%` ringing, `+1.67 dB` PSNR over bilinear) and keeps `>= 1080p` original quality untouched (`0 ms` bypass).
 - **WASM neural bottleneck:** Even 240 KB **ESPCN 3×** takes `631 ms/frame` on WASM CPU; neural SR runs only on paused frames and stills.
 - **Paused/still AI SR:** **Swin2SR RealWorld 4×** leads true 720p/1080p fidelity; production adds WebP `captureForSr`, `256/384` WebGPU tiles, WASM tile caps, and 1080p WebP IPC output.
 - **GAN & ONNX guards:** `applySoftAntiRingingClamp()` tames **Real-ESRGAN** halos (`15.94%` raw); `swin2sr-light-2x` uses verified `model_q4.onnx` (avoiding upstream `model_fp16.onnx` ORT crash).
