@@ -1557,6 +1557,9 @@ export class SpatialOverlay {
         return;
       }
       const { frame } = capture;
+      if (isVideo) {
+        this.renderer.captureDepthRefSnapshot();
+      }
 
       const rtSpan = traceStart('AS:depth.requestRoundTrip', 'AutoSpatializer: Pipeline');
       const result = (await chrome.runtime.sendMessage({
@@ -1565,6 +1568,9 @@ export class SpatialOverlay {
           requestId: crypto.randomUUID(),
           sessionId: this.sessionId,
           imageDataUrl: frame.dataUrl,
+          rawRgbBase64: frame.rawRgbBase64,
+          rawWidth: frame.rawRgbBase64 ? frame.width : undefined,
+          rawHeight: frame.rawRgbBase64 ? frame.height : undefined,
           maxDim,
           isVideo,
           comfortMode: this.settings.comfortMode,
@@ -1606,6 +1612,7 @@ export class SpatialOverlay {
         : 0;
       this.renderer.updateDepthMap(depthBytes, result.width, result.height, transitionMs, {
         sceneCut: result.sceneCut,
+        commitRefSnapshot: isVideo,
       });
       const backendLabel = result.backend === 'webgpu' ? 'WebGPU' : 'WASM';
       const mfTag = result.multiFrame ? ' · 2F' : '';
@@ -1615,7 +1622,7 @@ export class SpatialOverlay {
         void this.maybeRunAiSuperResolution();
       }
 
-      if (!this.hasTuned && this.settings.gemmaAutoTune) {
+      if (!this.hasTuned && this.settings.gemmaAutoTune && frame.dataUrl) {
         this.hasTuned = true;
         void this.requestAutoTuning(frame.dataUrl, result.depthBase64, result.width, result.height);
       }

@@ -152,6 +152,16 @@ export const DEPTH_MODEL_CATALOG: Record<DepthModelId, DepthModelSpec> = {
 };
 
 export const SR_MODEL_CATALOG: Record<SrModelId, SrModelSpec> = {
+  'realesr-general-x4v3': {
+    id: 'realesr-general-x4v3',
+    label: 'Real-ESRGAN General 4x (Fast · ~4.9 MB)',
+    shortLabel: 'Real-ESRGAN 4x',
+    baseUrl: 'https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main',
+    file: 'realesr-general-x4v3.onnx',
+    scale: 4,
+    padMultiple: 4,
+    approxMB: 4.9,
+  },
   'apisr-2x': {
     id: 'apisr-2x',
     label: 'APISR RRDB-GAN 2x (FP16 · Real Video · ~8.6 MB)',

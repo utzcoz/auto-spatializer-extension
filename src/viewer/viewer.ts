@@ -1,4 +1,9 @@
-import { base64ToUint8, computeModelDimensions } from '../shared/depth_preprocess';
+import {
+  base64ToUint8,
+  computeModelDimensions,
+  extractRgbU8,
+  uint8ToBase64,
+} from '../shared/depth_preprocess';
 import { formatModelStatusLabel, getDepthModelSpec } from '../shared/model_cache';
 import { initPerfTracingFromStorage, setPerfTracingEnabled } from '../shared/perf_trace';
 import { computeAdaptiveVideoTransitionMs, SpatialRenderer } from '../shared/spatial_renderer';
@@ -51,6 +56,7 @@ let statusPollTimer: number | null = null;
 let lastVideoFrameSeq = -1;
 let presentedVideoFrameSeq = 0;
 let lastUploadedAtMs = 0;
+let rawRgbScratch: Uint8Array | null = null;
 const inferenceSessionId = crypto.randomUUID();
 
 function activeCropRect(): NormalizedRect {
@@ -342,7 +348,24 @@ async function init(): Promise<void> {
         captureCanvas.width = dims.width;
         captureCanvas.height = dims.height;
         captureCtx.drawImage(video, sx, sy, sw, sh, 0, 0, dims.width, dims.height);
-        const dataUrl = captureCanvas.toDataURL('image/jpeg', 0.82);
+        renderer?.captureDepthRefSnapshot();
+
+        const pixelCount = dims.width * dims.height;
+        const needDataUrl = !hasTuned && settings.gemmaAutoTune;
+        let dataUrl = '';
+        let rawRgbBase64: string | undefined;
+        if (pixelCount <= 336 * 224) {
+          const rgba = captureCtx.getImageData(0, 0, dims.width, dims.height).data;
+          if (!rawRgbScratch || rawRgbScratch.length !== pixelCount * 3) {
+            rawRgbScratch = new Uint8Array(pixelCount * 3);
+          }
+          rawRgbBase64 = uint8ToBase64(extractRgbU8(rgba, dims.width, dims.height, rawRgbScratch));
+          if (needDataUrl) {
+            dataUrl = captureCanvas.toDataURL('image/jpeg', 0.82);
+          }
+        } else {
+          dataUrl = captureCanvas.toDataURL('image/jpeg', 0.82);
+        }
 
         const result = (await chrome.runtime.sendMessage({
           type: 'ESTIMATE_DEPTH',
@@ -350,6 +373,9 @@ async function init(): Promise<void> {
             requestId: crypto.randomUUID(),
             sessionId: inferenceSessionId,
             imageDataUrl: dataUrl,
+            rawRgbBase64,
+            rawWidth: rawRgbBase64 ? dims.width : undefined,
+            rawHeight: rawRgbBase64 ? dims.height : undefined,
             maxDim,
             isVideo: true,
             comfortMode: settings.comfortMode,
@@ -368,14 +394,14 @@ async function init(): Promise<void> {
             result.width,
             result.height,
             computeAdaptiveVideoTransitionMs(result.inferenceMs, result.sceneCut),
-            { sceneCut: result.sceneCut },
+            { sceneCut: result.sceneCut, commitRefSnapshot: true },
           );
           const backend = result.backend === 'webgpu' ? 'WebGPU' : 'WASM';
           const mfTag = result.multiFrame ? ' · 2F' : '';
           const modelFamily = getDepthModelSpec(settings.depthModel).familyLabel;
           statusEl.textContent = `${modelFamily} (${backend}${mfTag} · ${result.inferenceMs}ms)`;
 
-          if (!hasTuned && settings.gemmaAutoTune) {
+          if (!hasTuned && settings.gemmaAutoTune && dataUrl) {
             hasTuned = true;
             const tuning = (await chrome.runtime.sendMessage({
               type: 'TUNE_SCENE',

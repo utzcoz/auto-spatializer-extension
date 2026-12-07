@@ -11,7 +11,12 @@ export type DepthModelId =
   | 'v2-base-q4f16'
   | 'v2-base-fp16'
   | 'v2-large-q4f16';
-export type SrModelId = 'apisr-2x' | 'swin2sr-realworld-4x' | 'swin2sr-classical-2x' | 'swin2sr-light-2x';
+export type SrModelId =
+  | 'realesr-general-x4v3'
+  | 'apisr-2x'
+  | 'swin2sr-realworld-4x'
+  | 'swin2sr-classical-2x'
+  | 'swin2sr-light-2x';
 export type SuperResolutionMode = 'off' | 'gpu' | 'ai';
 export type VrEnvironmentMode = 'ambient' | 'void' | 'venice';
 
@@ -70,6 +75,10 @@ export interface DepthEstimatePayload {
   requestId: string;
   sessionId: string;
   imageDataUrl: string;
+  /** Optional zero-JPEG raw 3-channel RGB frame (`width * height * 3` bytes, base64). */
+  rawRgbBase64?: string;
+  rawWidth?: number;
+  rawHeight?: number;
   maxDim: number;
   isVideo: boolean;
   comfortMode?: boolean;

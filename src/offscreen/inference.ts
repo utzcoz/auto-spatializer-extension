@@ -8,7 +8,9 @@ import {
   type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
+  resizeRgbU8,
   rgbaToNchwFloat32,
+  rgbU8ToRgbaClamped,
   type TemporalDepthState,
   uint8ToBase64,
 } from '../shared/depth_preprocess';
@@ -71,6 +73,7 @@ let srOutCtx: OffscreenCanvasRenderingContext2D | null = null;
 let reusableInputBuf: Float32Array | null = null;
 let reusableMultiFrameBuf: Float32Array | null = null;
 let reusableRgbBuf: Uint8Array | null = null;
+let reusableRawRgbaBuf: Uint8ClampedArray | null = null;
 let reusableSrInputBuf: Float32Array | null = null;
 
 let loadedDepthKey: string | null = null;
@@ -430,19 +433,42 @@ async function runDepthInference(
       }
 
       const decodeSpan = traceStart('AS:ort.decodeImage', 'AutoSpatializer: Inference');
-      const { rgba, width, height } = await decodeImageDataUrl(imageDataUrl, effectiveMaxDim);
+      let rgba: Uint8ClampedArray;
+      let width: number;
+      let height: number;
+      let curRgb: Uint8Array | undefined;
+      if (payload.rawRgbBase64 && payload.rawWidth && payload.rawHeight) {
+        const rawBytes = base64ToUint8(payload.rawRgbBase64);
+        const target = computeModelDimensions(payload.rawWidth, payload.rawHeight, effectiveMaxDim);
+        width = target.width;
+        height = target.height;
+        const rgbLen = width * height * 3;
+        if (!reusableRgbBuf || reusableRgbBuf.length !== rgbLen) {
+          reusableRgbBuf = new Uint8Array(rgbLen);
+        }
+        curRgb = resizeRgbU8(rawBytes, payload.rawWidth, payload.rawHeight, width, height, reusableRgbBuf);
+        const rgbaLen = width * height * 4;
+        if (!reusableRawRgbaBuf || reusableRawRgbaBuf.length !== rgbaLen) {
+          reusableRawRgbaBuf = new Uint8ClampedArray(rgbaLen);
+        }
+        rgba = rgbU8ToRgbaClamped(curRgb, width, height, reusableRawRgbaBuf);
+      } else {
+        const decoded = await decodeImageDataUrl(imageDataUrl, effectiveMaxDim);
+        rgba = decoded.rgba;
+        width = decoded.width;
+        height = decoded.height;
+        if (isVideo) {
+          const rgbLen = width * height * 3;
+          if (!reusableRgbBuf || reusableRgbBuf.length !== rgbLen) {
+            reusableRgbBuf = new Uint8Array(rgbLen);
+          }
+          curRgb = extractRgbU8(rgba, width, height, reusableRgbBuf);
+        }
+      }
       // Fast edge-clamped pre-sharpen restores compressed video edges before ViT depth
       // inference ("SR-sharpen before depth") for steadier, crisper 3D silhouettes.
       preSharpenRgbaInPlace(rgba, width, height, 0.28);
       const pixelCount = width * height;
-      let curRgb: Uint8Array | undefined;
-      if (isVideo) {
-        const rgbLen = pixelCount * 3;
-        if (!reusableRgbBuf || reusableRgbBuf.length !== rgbLen) {
-          reusableRgbBuf = new Uint8Array(rgbLen);
-        }
-        curRgb = extractRgbU8(rgba, width, height, reusableRgbBuf);
-      }
       traceEnd(decodeSpan);
 
       const needed = 3 * pixelCount;

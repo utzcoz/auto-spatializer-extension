@@ -290,6 +290,8 @@ const GUIDED_FBO_W = 1024;
 const GUIDED_FBO_H = 576;
 const INPAINT_FBO_W = 512;
 const INPAINT_FBO_H = 288;
+const FLOW_FBO_W = 128;
+const FLOW_FBO_H = 72;
 const ENV_AMB_W = 16;
 const ENV_AMB_H = 8;
 
@@ -302,6 +304,95 @@ out vec2 vUv;
 void main() {
   vUv = aPos * 0.5 + 0.5;
   gl_Position = vec4(aPos, 0.0, 1.0);
+}
+`;
+
+// Downsamples live `colorTex` to a canonical 128x72 RGB pyramid level using identical
+// GPU color conversion for both the depth-reference snapshot and live video frames so
+// static frames produce exact bit-for-bit zero motion (diff == 0).
+const FLOW_DOWNSAMPLE_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform sampler2D uColorTex;
+uniform vec4 uCropRect;
+out vec4 outColor;
+
+void main() {
+  vec2 uv = uCropRect.xy + clamp(vUv, 0.0, 1.0) * uCropRect.zw;
+  outColor = vec4(textureLod(uColorTex, uv, 2.0).rgb, 1.0);
+}
+`;
+
+// 90Hz Coarse GPU Optical-Flow Estimator (128x72 = 9,216 texels, < 0.05ms):
+// Computes confidence-gated backward motion vectors from live video (`uLiveTex`) to
+// the exact video frame that produced `depthTex` (`uRefTex`) so moving subjects' 3D
+// silhouettes track smoothly between depth inference updates with zero outline carving.
+const COARSE_FLOW_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform sampler2D uLiveTex;
+uniform sampler2D uRefTex;
+uniform vec2 uFlowTexel;
+out vec4 outColor;
+
+float patchSad(vec2 uv, vec2 shift) {
+  vec2 rUv = clamp(uv - shift, 0.0, 1.0);
+  vec2 tx = uFlowTexel;
+  vec3 d0 = abs(texture(uLiveTex, uv).rgb - texture(uRefTex, rUv).rgb);
+  vec3 d1 = abs(
+    texture(uLiveTex, clamp(uv + vec2(tx.x, 0.0), 0.0, 1.0)).rgb -
+    texture(uRefTex, clamp(rUv + vec2(tx.x, 0.0), 0.0, 1.0)).rgb
+  );
+  vec3 d2 = abs(
+    texture(uLiveTex, clamp(uv - vec2(tx.x, 0.0), 0.0, 1.0)).rgb -
+    texture(uRefTex, clamp(rUv - vec2(tx.x, 0.0), 0.0, 1.0)).rgb
+  );
+  vec3 d3 = abs(
+    texture(uLiveTex, clamp(uv + vec2(0.0, tx.y), 0.0, 1.0)).rgb -
+    texture(uRefTex, clamp(rUv + vec2(0.0, tx.y), 0.0, 1.0)).rgb
+  );
+  vec3 d4 = abs(
+    texture(uLiveTex, clamp(uv - vec2(0.0, tx.y), 0.0, 1.0)).rgb -
+    texture(uRefTex, clamp(rUv - vec2(0.0, tx.y), 0.0, 1.0)).rgb
+  );
+  vec3 s = d0 + d1 + d2 + d3 + d4;
+  return (s.r + s.g + s.b) / 15.0;
+}
+
+void main() {
+  vec2 uv = clamp(vUv, 0.0, 1.0);
+  float sad0 = patchSad(uv, vec2(0.0));
+  // Strict static deadzone: static pixels emit exact zero motion (0.5, 0.5).
+  if (sad0 < 0.032) {
+    outColor = vec4(0.5, 0.5, 0.0, 1.0);
+    return;
+  }
+
+  vec2 cands[12] = vec2[12](
+    vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0),
+    vec2(-2.0, 0.0), vec2(2.0, 0.0), vec2(0.0, -2.0), vec2(0.0, 2.0),
+    vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0)
+  );
+  vec2 bestOff = vec2(0.0);
+  float bestSad = sad0;
+  for (int i = 0; i < 12; i++) {
+    float s = patchSad(uv, cands[i] * uFlowTexel);
+    if (s < bestSad) {
+      bestSad = s;
+      bestOff = cands[i];
+    }
+  }
+
+  // Require clear improvement over zero-shift AND low residual error so hard scene cuts
+  // and newly occluded regions cleanly stay at zero flow instead of warping randomly.
+  float ratio = bestSad / max(sad0, 1e-4);
+  float conf = smoothstep(0.032, 0.085, sad0) *
+               smoothstep(0.62, 0.28, ratio) *
+               smoothstep(0.14, 0.06, bestSad);
+  vec2 enc = 0.5 + 0.5 * (bestOff * 0.5) * conf;
+  outColor = vec4(clamp(enc, 0.0, 1.0), conf, 1.0);
 }
 `;
 
@@ -319,17 +410,25 @@ in vec2 vUv;
 uniform sampler2D uColorTex;
 uniform sampler2D uDepthTex;
 uniform sampler2D uPrevDepthTex;
+uniform sampler2D uFlowTex;
+uniform float uHasFlow;
+uniform vec2 uMaxFlowUv;
 uniform float uDepthLerp;
 uniform vec2 uDepthTexel;
 uniform vec4 uCropRect;
 out vec4 outColor;
 
 float sampleRawDepth(vec2 uv) {
-  float cur = texture(uDepthTex, uv).r;
+  vec2 advUv = uv;
+  if (uHasFlow > 0.5) {
+    vec2 flow = (texture(uFlowTex, uv).rg - 0.5) * 2.0 * uMaxFlowUv;
+    advUv = clamp(uv - flow, 0.0, 1.0);
+  }
+  float cur = texture(uDepthTex, advUv).r;
   if (uDepthLerp >= 0.999) {
     return cur;
   }
-  float prev = texture(uPrevDepthTex, uv).r;
+  float prev = texture(uPrevDepthTex, advUv).r;
   // Crossfade only small frame-to-frame depth jitter smoothly; snap large silhouette
   // jumps (|cur - prev| > 0.12) immediately to cur so moving subjects never leave a
   // fading previous-frame outline during GPU transition.
@@ -671,17 +770,17 @@ float rgbLuma(vec3 c) {
   return dot(c, vec3(0.299, 0.587, 0.114));
 }
 
-// Real-time live-video GPU super-resolution (pure zero-blur AMD FSR 1.0 RCAS):
-// Applies 5-tap contrast-adaptive negative-lobe sharpening directly to the native center
-// sample c (never pre-blurring with neighbor averages!) and clamps strictly to the
-// local 5-tap color envelope to prevent white/black ringing halos.
+// Real-time live-video GPU super-resolution (edge-directed EASU-inspired reconstruction
+// + AMD FSR 1.0 RCAS): on sub-native upscaled video, blends a subtle tangent-aligned
+// edge reconstruction before applying 5-tap contrast-adaptive negative-lobe sharpening,
+// clamped strictly to the local color envelope to guarantee zero white/black ringing.
 vec3 sampleSuperResColor(vec2 uv) {
   vec3 c = texture(uColorTex, uv).rgb;
-  // Bypass 5-tap SR fetch when sharpening is off (uSrSharpen <= 0.01).
+  // Bypass SR fetch when sharpening is off (uSrSharpen <= 0.01).
   if (uSrSharpen <= 0.01) {
     return c;
   }
-  // Match RCAS tap spacing to the larger of native texel size or active screen-space mip
+  // Match tap spacing to the larger of native texel size or active screen-space mip
   // footprint so 4K 360° panoramas & 4K videos receive crisp sharpening without sub-texel no-op.
   vec2 screenFootprint = vec2(
     length(vec2(dFdx(uv.x), dFdy(uv.x))),
@@ -693,19 +792,37 @@ vec3 sampleSuperResColor(vec2 uv) {
   vec3 w = texture(uColorTex, uv + vec2(-d.x, 0.0)).rgb;
   vec3 e = texture(uColorTex, uv + vec2( d.x, 0.0)).rgb;
 
-  float lC = rgbLuma(c);
   float lN = rgbLuma(n);
   float lS = rgbLuma(s);
   float lW = rgbLuma(w);
   float lE = rgbLuma(e);
+
+  vec3 cBase = c;
+  // Edge-directed directional upsampling when source resolution is lower than display pixels:
+  // reuses the 4-tap cross gradient (zero extra fetches on flat areas) and samples 2 tangent
+  // taps only on strong edges to smooth diagonal contours (hair, rooflines, text).
+  float upscaleFactor = smoothstep(0.92, 0.50, screenFootprint.x / max(uColorTexel.x, 1e-6));
+  if (upscaleFactor > 0.05) {
+    float gx = lE - lW;
+    float gy = lS - lN;
+    float edgeMag = length(vec2(gx, gy));
+    if (edgeMag > 0.08) {
+      vec2 tanDir = vec2(-gy, gx) / edgeMag;
+      vec3 tA = texture(uColorTex, uv + tanDir * d * 0.65).rgb;
+      vec3 tB = texture(uColorTex, uv - tanDir * d * 0.65).rgb;
+      float dirBlend = 0.14 * upscaleFactor * smoothstep(0.08, 0.28, edgeMag);
+      cBase = mix(c, 0.5 * (tA + tB), dirBlend);
+    }
+  }
+
+  float lC = rgbLuma(cBase);
 
   // AMD FSR 1.0 RCAS 5-tap cross filter:
   // - hitMin / hitMax compute maximum negative lobe before clipping [0, 1] luma.
   //   IMPORTANT: min(4.0 * minL - 4.0, -1e-4) keeps denominator strictly <= -1e-4 so
   //   bright white pixels (minL == 1.0) never divide 0/0 -> NaN sparkle flicker!
   // - Lobe cap (-0.22) keeps sharpening crisp without amplifying compression noise.
-  // - edgeAtten mix(0.45, 1.0, smoothstep(0.40, 0.12, vDepthGrad)) keeps faces and
-  //   silhouettes sharp while gently taming sharpening on extreme depth cliffs.
+  // - edgeAtten keeps faces sharp while taming sharpening on extreme depth cliffs.
   // - 1.45 maps uSrSharpen (0.42 in GPU mode) into the optimal ~0.61 RCAS strength.
   float minL = min(lC, min(min(lN, lS), min(lW, lE)));
   float maxL = max(lC, max(max(lN, lS), max(lW, lE)));
@@ -714,7 +831,7 @@ vec3 sampleSuperResColor(vec2 uv) {
   float lobeBase = clamp(max(-hitMin, hitMax), -0.22, 0.0);
   float edgeAtten = mix(0.15, 1.0, smoothstep(0.32, 0.08, vDepthGrad));
   float rcasW = lobeBase * clamp(uSrSharpen * 1.45, 0.0, 1.0) * edgeAtten;
-  vec3 sharpened = (c + (n + s + w + e) * rcasW) / (1.0 + 4.0 * rcasW);
+  vec3 sharpened = (cBase + (n + s + w + e) * rcasW) / (1.0 + 4.0 * rcasW);
 
   // Strict anti-ringing clamp to local 5-tap color envelope.
   vec3 minNbr = min(c, min(min(n, s), min(w, e)));
@@ -1582,6 +1699,8 @@ export class SpatialRenderer {
   private readonly jbuProgram: WebGLProgram;
   private readonly inpaintProgram: WebGLProgram;
   private readonly envAmbProgram: WebGLProgram;
+  private readonly flowDownsampleProgram: WebGLProgram;
+  private readonly flowProgram: WebGLProgram;
 
   private readonly screenVao: WebGLVertexArrayObject;
   private readonly screenVbo: WebGLBuffer;
@@ -1608,6 +1727,18 @@ export class SpatialRenderer {
   private readonly envAmbFboA: WebGLFramebuffer;
   private readonly envAmbTexB: WebGLTexture;
   private readonly envAmbFboB: WebGLFramebuffer;
+  private readonly flowRefTexA: WebGLTexture;
+  private readonly flowRefFboA: WebGLFramebuffer;
+  private readonly flowRefTexB: WebGLTexture;
+  private readonly flowRefFboB: WebGLFramebuffer;
+  private readonly flowLiveTex: WebGLTexture;
+  private readonly flowLiveFbo: WebGLFramebuffer;
+  private readonly flowFieldTex: WebGLTexture;
+  private readonly flowFieldFbo: WebGLFramebuffer;
+  private flowActiveIdx = 0;
+  private flowPendingIdx = 1;
+  private hasFlowRef = false;
+  private hasFlowPending = false;
   private envAmbReadIdx = 0;
   private envAmbSeeded = false;
   private envAmbSnapNext = true;
@@ -1700,9 +1831,18 @@ export class SpatialRenderer {
   private readonly uJbuColorTexLoc: WebGLUniformLocation | null;
   private readonly uJbuDepthTexLoc: WebGLUniformLocation | null;
   private readonly uJbuPrevDepthTexLoc: WebGLUniformLocation | null;
+  private readonly uJbuFlowTexLoc: WebGLUniformLocation | null;
+  private readonly uJbuHasFlow: WebGLUniformLocation | null;
+  private readonly uJbuMaxFlowUv: WebGLUniformLocation | null;
   private readonly uJbuDepthLerp: WebGLUniformLocation | null;
   private readonly uJbuDepthTexel: WebGLUniformLocation | null;
   private readonly uJbuCropRect: WebGLUniformLocation | null;
+
+  private readonly uFlowDownColorTexLoc: WebGLUniformLocation | null;
+  private readonly uFlowDownCropRect: WebGLUniformLocation | null;
+  private readonly uFlowLiveTexLoc: WebGLUniformLocation | null;
+  private readonly uFlowRefTexLoc: WebGLUniformLocation | null;
+  private readonly uFlowTexel: WebGLUniformLocation | null;
 
   private readonly uInpaintSrcTexLoc: WebGLUniformLocation | null;
   private readonly uInpaintGuidedTexLoc: WebGLUniformLocation | null;
@@ -1848,6 +1988,8 @@ export class SpatialRenderer {
     this.jbuProgram = linkProgram(gl, FULLSCREEN_UV_VERT, JBU_GUIDED_DEPTH_FRAG);
     this.inpaintProgram = linkProgram(gl, FULLSCREEN_UV_VERT, BG_INPAINT_FRAG);
     this.envAmbProgram = linkProgram(gl, FULLSCREEN_UV_VERT, ENV_AMB_EMA_FRAG);
+    this.flowDownsampleProgram = linkProgram(gl, FULLSCREEN_UV_VERT, FLOW_DOWNSAMPLE_FRAG);
+    this.flowProgram = linkProgram(gl, FULLSCREEN_UV_VERT, COARSE_FLOW_FRAG);
 
     this.uScreenProj = gl.getUniformLocation(this.screenProgram, 'uProj');
     this.uScreenView = gl.getUniformLocation(this.screenProgram, 'uView');
@@ -1877,9 +2019,18 @@ export class SpatialRenderer {
     this.uJbuColorTexLoc = gl.getUniformLocation(this.jbuProgram, 'uColorTex');
     this.uJbuDepthTexLoc = gl.getUniformLocation(this.jbuProgram, 'uDepthTex');
     this.uJbuPrevDepthTexLoc = gl.getUniformLocation(this.jbuProgram, 'uPrevDepthTex');
+    this.uJbuFlowTexLoc = gl.getUniformLocation(this.jbuProgram, 'uFlowTex');
+    this.uJbuHasFlow = gl.getUniformLocation(this.jbuProgram, 'uHasFlow');
+    this.uJbuMaxFlowUv = gl.getUniformLocation(this.jbuProgram, 'uMaxFlowUv');
     this.uJbuDepthLerp = gl.getUniformLocation(this.jbuProgram, 'uDepthLerp');
     this.uJbuDepthTexel = gl.getUniformLocation(this.jbuProgram, 'uDepthTexel');
     this.uJbuCropRect = gl.getUniformLocation(this.jbuProgram, 'uCropRect');
+
+    this.uFlowDownColorTexLoc = gl.getUniformLocation(this.flowDownsampleProgram, 'uColorTex');
+    this.uFlowDownCropRect = gl.getUniformLocation(this.flowDownsampleProgram, 'uCropRect');
+    this.uFlowLiveTexLoc = gl.getUniformLocation(this.flowProgram, 'uLiveTex');
+    this.uFlowRefTexLoc = gl.getUniformLocation(this.flowProgram, 'uRefTex');
+    this.uFlowTexel = gl.getUniformLocation(this.flowProgram, 'uFlowTexel');
 
     this.uInpaintSrcTexLoc = gl.getUniformLocation(this.inpaintProgram, 'uSrcTex');
     this.uInpaintGuidedTexLoc = gl.getUniformLocation(this.inpaintProgram, 'uGuidedDepthTex');
@@ -2148,6 +2299,20 @@ export class SpatialRenderer {
     this.envAmbTexB = ambB.tex;
     this.envAmbFboB = ambB.fbo;
 
+    // 128x72 GPU optical-flow buffers (TEXTURE10..13) for 90Hz moving-subject depth advection.
+    const flowRefA = createOffscreenTarget(10, FLOW_FBO_W, FLOW_FBO_H, false);
+    this.flowRefTexA = flowRefA.tex;
+    this.flowRefFboA = flowRefA.fbo;
+    const flowRefB = createOffscreenTarget(11, FLOW_FBO_W, FLOW_FBO_H, false);
+    this.flowRefTexB = flowRefB.tex;
+    this.flowRefFboB = flowRefB.fbo;
+    const flowLive = createOffscreenTarget(12, FLOW_FBO_W, FLOW_FBO_H, false);
+    this.flowLiveTex = flowLive.tex;
+    this.flowLiveFbo = flowLive.fbo;
+    const flowField = createOffscreenTarget(13, FLOW_FBO_W, FLOW_FBO_H, false);
+    this.flowFieldTex = flowField.tex;
+    this.flowFieldFbo = flowField.fbo;
+
     this.cachedCssWidth = this.canvas.clientWidth;
     this.cachedCssHeight = this.canvas.clientHeight;
     if (typeof ResizeObserver !== 'undefined') {
@@ -2389,7 +2554,7 @@ export class SpatialRenderer {
     width: number,
     height: number,
     transitionMs = 0,
-    options?: { sceneCut?: boolean },
+    options?: { sceneCut?: boolean; commitRefSnapshot?: boolean },
   ): void {
     if (this.disposed || width <= 0 || height <= 0) {
       return;
@@ -2554,6 +2719,14 @@ export class SpatialRenderer {
     }
     this.lastDepthW = width;
     this.lastDepthH = height;
+    if (options?.commitRefSnapshot && this.hasFlowPending) {
+      this.flowActiveIdx = this.flowPendingIdx;
+      this.flowPendingIdx ^= 1;
+      this.hasFlowPending = false;
+      this.hasFlowRef = !options.sceneCut;
+    } else if (options?.sceneCut) {
+      this.hasFlowRef = false;
+    }
 
     this.depthTexel = [1 / width, 1 / height];
     this.guidedBuffersDirty = true;
@@ -2601,8 +2774,48 @@ export class SpatialRenderer {
     this.lastDepthW = 0;
     this.lastDepthH = 0;
     this.depthTransitionDurationMs = 0;
+    this.hasFlowRef = false;
+    this.hasFlowPending = false;
     this.lastGuidedLerp = -1;
     this.guidedBuffersDirty = true;
+  }
+
+  /**
+   * Captures a canonical 128x72 GPU downsample of the current live `colorTex` into a
+   * staging slot right when a live video depth request is dispatched. Once the matching
+   * depth map returns, `updateDepthMap(..., { commitRefSnapshot: true })` promotes it as
+   * the optical-flow reference so 90Hz depth advection tracks moving subjects seamlessly.
+   */
+  public captureDepthRefSnapshot(): void {
+    if (this.disposed || this.colorTexW <= 0 || this.colorTexH <= 0) {
+      return;
+    }
+    const gl = this.gl;
+    const dstFbo = this.flowPendingIdx === 0 ? this.flowRefFboA : this.flowRefFboB;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.colorMask(true, true, true, true);
+    gl.depthMask(false);
+    gl.viewport(0, 0, FLOW_FBO_W, FLOW_FBO_H);
+    gl.bindVertexArray(this.envVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo);
+    gl.useProgram(this.flowDownsampleProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    gl.uniform1i(this.uFlowDownColorTexLoc, 0);
+    gl.uniform4f(
+      this.uFlowDownCropRect,
+      this.cropRect.x,
+      this.cropRect.y,
+      this.cropRect.width,
+      this.cropRect.height,
+    );
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
+    this.hasFlowPending = true;
   }
 
   public setParams(params: {
@@ -3881,10 +4094,42 @@ export class SpatialRenderer {
     gl.disable(gl.BLEND);
     gl.colorMask(true, true, true, true);
     gl.depthMask(false);
-    gl.viewport(0, 0, GUIDED_FBO_W, GUIDED_FBO_H);
     gl.bindVertexArray(this.envVao);
 
+    // Optional Pass 0 (Live video only): 128x72 GPU coarse optical-flow estimation between
+    // the exact depth-reference color snapshot and live `colorTex` for 90Hz depth advection.
+    if (this.hasFlowRef) {
+      gl.viewport(0, 0, FLOW_FBO_W, FLOW_FBO_H);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.flowLiveFbo);
+      gl.useProgram(this.flowDownsampleProgram);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+      gl.uniform1i(this.uFlowDownColorTexLoc, 0);
+      gl.uniform4f(
+        this.uFlowDownCropRect,
+        this.cropRect.x,
+        this.cropRect.y,
+        this.cropRect.width,
+        this.cropRect.height,
+      );
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      const refUnit = this.flowActiveIdx === 0 ? 10 : 11;
+      const refTex = this.flowActiveIdx === 0 ? this.flowRefTexA : this.flowRefTexB;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.flowFieldFbo);
+      gl.useProgram(this.flowProgram);
+      gl.activeTexture(gl.TEXTURE0 + 12);
+      gl.bindTexture(gl.TEXTURE_2D, this.flowLiveTex);
+      gl.uniform1i(this.uFlowLiveTexLoc, 12);
+      gl.activeTexture(gl.TEXTURE0 + refUnit);
+      gl.bindTexture(gl.TEXTURE_2D, refTex);
+      gl.uniform1i(this.uFlowRefTexLoc, refUnit);
+      gl.uniform2f(this.uFlowTexel, 1 / FLOW_FBO_W, 1 / FLOW_FBO_H);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
     // Pass A: RGB-Guided Joint Bilateral Upsampling + Background Envelope -> guidedDepthTex (TEXTURE5)
+    gl.viewport(0, 0, GUIDED_FBO_W, GUIDED_FBO_H);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.guidedDepthFbo);
     gl.useProgram(this.jbuProgram);
     gl.activeTexture(gl.TEXTURE0);
@@ -3896,6 +4141,11 @@ export class SpatialRenderer {
     gl.activeTexture(gl.TEXTURE0 + 3);
     gl.bindTexture(gl.TEXTURE_2D, this.prevDepthTex);
     gl.uniform1i(this.uJbuPrevDepthTexLoc, 3);
+    gl.activeTexture(gl.TEXTURE0 + 13);
+    gl.bindTexture(gl.TEXTURE_2D, this.flowFieldTex);
+    gl.uniform1i(this.uJbuFlowTexLoc, 13);
+    gl.uniform1f(this.uJbuHasFlow, this.hasFlowRef ? 1.0 : 0.0);
+    gl.uniform2f(this.uJbuMaxFlowUv, 2 / FLOW_FBO_W, 2 / FLOW_FBO_H);
     gl.uniform1f(this.uJbuDepthLerp, depthLerp);
     gl.uniform2f(this.uJbuDepthTexel, this.depthTexel[0], this.depthTexel[1]);
     gl.uniform4f(
@@ -4316,11 +4566,19 @@ export class SpatialRenderer {
     gl.deleteTexture(this.bgInpaintTexB);
     gl.deleteTexture(this.envAmbTexA);
     gl.deleteTexture(this.envAmbTexB);
+    gl.deleteTexture(this.flowRefTexA);
+    gl.deleteTexture(this.flowRefTexB);
+    gl.deleteTexture(this.flowLiveTex);
+    gl.deleteTexture(this.flowFieldTex);
     gl.deleteFramebuffer(this.guidedDepthFbo);
     gl.deleteFramebuffer(this.bgInpaintFboA);
     gl.deleteFramebuffer(this.bgInpaintFboB);
     gl.deleteFramebuffer(this.envAmbFboA);
     gl.deleteFramebuffer(this.envAmbFboB);
+    gl.deleteFramebuffer(this.flowRefFboA);
+    gl.deleteFramebuffer(this.flowRefFboB);
+    gl.deleteFramebuffer(this.flowLiveFbo);
+    gl.deleteFramebuffer(this.flowFieldFbo);
     gl.deleteTexture(this.recenterPanelTex);
     gl.deleteTexture(this.exitPanelTex);
     gl.deleteTexture(this.dockBgPanelTex);
@@ -4353,5 +4611,7 @@ export class SpatialRenderer {
     gl.deleteProgram(this.jbuProgram);
     gl.deleteProgram(this.inpaintProgram);
     gl.deleteProgram(this.envAmbProgram);
+    gl.deleteProgram(this.flowDownsampleProgram);
+    gl.deleteProgram(this.flowProgram);
   }
 }

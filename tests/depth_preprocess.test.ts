@@ -10,7 +10,9 @@ import {
   type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
+  resizeRgbU8,
   rgbaToNchwFloat32,
+  rgbU8ToRgbaClamped,
   uint8ToBase64,
   unpackDepth16ToFloat32,
 } from '../src/shared/depth_preprocess';
@@ -392,10 +394,29 @@ describe('RGB-guided temporal EMA, scene cuts, and 16-bit depth packing', () => 
   });
 });
 
-describe('base64 helpers', () => {
+describe('base64 and raw RGB transport helpers', () => {
   it('round-trips arbitrary uint8 arrays', () => {
     const data = new Uint8Array([0, 1, 127, 128, 254, 255]);
     const roundTripped = base64ToUint8(uint8ToBase64(data));
     expect(Array.from(roundTripped)).toEqual(Array.from(data));
+  });
+
+  it('converts and bilinearly resizes raw RGB uint8 frames accurately', () => {
+    // 2x2 RGB block: red, green / blue, white
+    const src = new Uint8Array([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+    const same = resizeRgbU8(src, 2, 2, 2, 2);
+    expect(Array.from(same)).toEqual(Array.from(src));
+
+    const down = resizeRgbU8(src, 2, 2, 1, 1);
+    expect(down.length).toBe(3);
+    expect(down[0]).toBeGreaterThanOrEqual(126);
+    expect(down[0]).toBeLessThanOrEqual(129);
+    expect(down[1]).toBeGreaterThanOrEqual(126);
+    expect(down[2]).toBeGreaterThanOrEqual(126);
+
+    const rgba = rgbU8ToRgbaClamped(src, 2, 2);
+    expect(rgba.length).toBe(16);
+    expect(Array.from(rgba.slice(0, 4))).toEqual([255, 0, 0, 255]);
+    expect(Array.from(rgba.slice(12, 16))).toEqual([255, 255, 255, 255]);
   });
 });

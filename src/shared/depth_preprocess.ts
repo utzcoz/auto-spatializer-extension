@@ -726,3 +726,73 @@ export function base64ToUint8(base64: string): Uint8Array {
   }
   return out;
 }
+
+/**
+ * Fast bilinear RGB (`width * height * 3`) resize used by the zero-JPEG live video depth
+ * pipeline when Offscreen adaptive resolution differs from the captured raw frame size.
+ */
+export function resizeRgbU8(
+  srcRgb: Uint8Array,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  out?: Uint8Array,
+): Uint8Array {
+  const needed = dstW * dstH * 3;
+  const dst = out && out.length === needed ? out : new Uint8Array(needed);
+  if (srcW === dstW && srcH === dstH) {
+    dst.set(srcRgb.subarray(0, needed));
+    return dst;
+  }
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  const maxX = srcW - 1;
+  const maxY = srcH - 1;
+  for (let y = 0; y < dstH; y++) {
+    const fy = (y + 0.5) * scaleY - 0.5;
+    const y0 = fy <= 0 ? 0 : fy >= maxY ? maxY : fy | 0;
+    const y1 = y0 < maxY ? y0 + 1 : maxY;
+    const wy = fy <= 0 ? 0 : fy >= maxY ? 0 : fy - y0;
+    const iwy = 1 - wy;
+    const row0 = y0 * srcW;
+    const row1 = y1 * srcW;
+    const dstRow = y * dstW;
+    for (let x = 0; x < dstW; x++) {
+      const fx = (x + 0.5) * scaleX - 0.5;
+      const x0 = fx <= 0 ? 0 : fx >= maxX ? maxX : fx | 0;
+      const x1 = x0 < maxX ? x0 + 1 : maxX;
+      const wx = fx <= 0 ? 0 : fx >= maxX ? 0 : fx - x0;
+      const iwx = 1 - wx;
+      const o00 = (row0 + x0) * 3;
+      const o10 = (row0 + x1) * 3;
+      const o01 = (row1 + x0) * 3;
+      const o11 = (row1 + x1) * 3;
+      const d = (dstRow + x) * 3;
+      for (let c = 0; c < 3; c++) {
+        const top = srcRgb[o00 + c] * iwx + srcRgb[o10 + c] * wx;
+        const bot = srcRgb[o01 + c] * iwx + srcRgb[o11 + c] * wx;
+        dst[d + c] = (top * iwy + bot * wy + 0.5) | 0;
+      }
+    }
+  }
+  return dst;
+}
+
+/** Expands compact 3-channel RGB bytes into an opaque 4-channel `Uint8ClampedArray` RGBA buffer. */
+export function rgbU8ToRgbaClamped(
+  rgb: Uint8Array,
+  width: number,
+  height: number,
+  out?: Uint8ClampedArray,
+): Uint8ClampedArray {
+  const count = width * height;
+  const dst = out && out.length === count * 4 ? out : new Uint8ClampedArray(count * 4);
+  for (let i = 0, s = 0, d = 0; i < count; i++, s += 3, d += 4) {
+    dst[d] = rgb[s];
+    dst[d + 1] = rgb[s + 1];
+    dst[d + 2] = rgb[s + 2];
+    dst[d + 3] = 255;
+  }
+  return dst;
+}

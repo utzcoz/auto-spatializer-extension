@@ -80,7 +80,17 @@ class MockWebGL2 {
 
   private nextTextureId = 1;
   private nextProgramId = 0;
-  private readonly programNames = ['screen', 'panel', 'ray', 'env', 'jbu', 'inpaint', 'envAmb'];
+  private readonly programNames = [
+    'screen',
+    'panel',
+    'ray',
+    'env',
+    'jbu',
+    'inpaint',
+    'envAmb',
+    'flowDownsample',
+    'flow',
+  ];
 
   public activeUnit = 0;
   public boundTextures = new Map<number, number | null>([
@@ -1306,6 +1316,68 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     renderer.updateDepthMap(frameB, 16, 16, 100, { sceneCut: false });
     // Only resetDepthState's 2x2 neutral upload should have hit unit 3.
     expect(gl.textureUploads.filter((u) => u.unit === 3)).toHaveLength(1);
+    renderer.dispose();
+  });
+
+  it('runs GPU optical-flow depth advection only after committed video ref snapshot', () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+    let rafCb: (() => void) | null = null;
+    setGlobal('requestAnimationFrame', (cb: () => void) => {
+      rafCb = cb;
+      return 1;
+    });
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.28,
+      curvature: 0.1,
+      convergence: 0.54,
+    });
+    const fakeImg = { width: 320, height: 180 } as unknown as HTMLCanvasElement;
+    const depth = new Uint8Array(16 * 16).fill(128);
+    renderer.updateColorTexture(fakeImg, 320, 180);
+    renderer.updateDepthMap(depth, 16, 16, 0);
+
+    // Static photo without commitRefSnapshot should skip optical-flow advection.
+    gl.drawCalls = [];
+    rafCb!();
+    expect(gl.drawCalls.filter((c) => c.program === 'flow')).toHaveLength(0);
+
+    // Capturing a video ref snapshot + committing depth activates coarse flow pass.
+    gl.drawCalls = [];
+    renderer.captureDepthRefSnapshot();
+    expect(gl.drawCalls.filter((c) => c.program === 'flowDownsample')).toHaveLength(1);
+    renderer.updateDepthMap(depth, 16, 16, 45, { commitRefSnapshot: true });
+    renderer.updateColorTexture(fakeImg, 320, 180);
+    gl.drawCalls = [];
+    rafCb!();
+    expect(gl.drawCalls.filter((c) => c.program === 'flowDownsample')).toHaveLength(1);
+    expect(gl.drawCalls.filter((c) => c.program === 'flow')).toHaveLength(1);
+
+    // Scene cut or resetDepthState clears flow reference so stale motion is never advected.
+    renderer.updateDepthMap(depth, 16, 16, 0, { sceneCut: true, commitRefSnapshot: true });
+    renderer.updateColorTexture(fakeImg, 320, 180);
+    gl.drawCalls = [];
+    rafCb!();
+    expect(gl.drawCalls.filter((c) => c.program === 'flow')).toHaveLength(0);
+
+    renderer.captureDepthRefSnapshot();
+    renderer.updateDepthMap(depth, 16, 16, 45, { commitRefSnapshot: true });
+    renderer.resetDepthState();
+    renderer.updateColorTexture(fakeImg, 320, 180);
+    gl.drawCalls = [];
+    rafCb!();
+    expect(gl.drawCalls.filter((c) => c.program === 'flow')).toHaveLength(0);
     renderer.dispose();
   });
 });

@@ -134,6 +134,11 @@ describe('model_cache', () => {
     expect(DEPTH_MODEL_CATALOG['v2-base-fp16'].approxMB).toBeGreaterThan(180);
     expect(DEPTH_MODEL_CATALOG['v2-large-q4f16'].approxMB).toBeGreaterThan(225);
 
+    expect(getSrModelUrl(undefined, 'realesr-general-x4v3')).toContain(
+      'CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx',
+    );
+    expect(SR_MODEL_CATALOG['realesr-general-x4v3'].scale).toBe(4);
+    expect(SR_MODEL_CATALOG['realesr-general-x4v3'].approxMB).toBeCloseTo(4.9, 1);
     expect(getSrModelUrl(undefined, 'apisr-2x')).toContain(
       '2x_APISR_RRDB_GAN_generator-onnx/resolve/main/onnx/model_fp16.onnx',
     );
