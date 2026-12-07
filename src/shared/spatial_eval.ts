@@ -5,6 +5,7 @@ import {
   computeContinuousTransitionStart,
   computePanelCanvasSize,
   computeRcasLobe,
+  computeRgssSilhouetteCoverage,
   computeTwoLayerStretchAlpha,
   fitButtonLayout,
 } from './spatial_renderer';
@@ -89,6 +90,13 @@ export interface SpatializerEvaluationReport {
       desktopNativeUtilRatio: number;
       androidNativeUtilRatio: number;
       gpuCapRespected: boolean;
+    }>;
+    silhouetteAntiAliasing: EvalCategoryResult<{
+      smoothFaceAlpha: number;
+      cliffStretchAlpha: number;
+      confettiIslandAlpha: number;
+      maxSinglePixelAlphaStep: number;
+      intermediateAaSamples: number;
     }>;
   };
 }
@@ -212,10 +220,10 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   const dockTopTan = -(dockBg.y + dockBg.height * 0.5) / Math.max(0.5, -dockBg.z);
   const hudClearsScreen = dockTopTan >= screenBottomTan - 0.005;
 
-  // Verify Two-Layer disocclusion keeps smooth curved faces 100% solid while discarding
-  // stretched foreground-to-background rubber-wall cliff triangles cleanly.
-  const twoLayerSmoothFaceAlpha = Number(computeTwoLayerStretchAlpha(0.84, 0.85, 0.002, 0.02).toFixed(3));
-  const twoLayerCliffStretchAlpha = Number(computeTwoLayerStretchAlpha(0.55, 0.85, 0.09, 0.45).toFixed(3));
+  // Verify Two-Layer disocclusion keeps smooth curved faces 100% solid (vertUvSlope=1.5) while
+  // discarding stretched foreground-to-background rubber-wall cliff triangles (vertUvSlope=60).
+  const twoLayerSmoothFaceAlpha = Number(computeTwoLayerStretchAlpha(0.84, 0.85, 1.5, 0.02).toFixed(3));
+  const twoLayerCliffStretchAlpha = Number(computeTwoLayerStretchAlpha(0.55, 0.85, 60.0, 0.45).toFixed(3));
 
   const issues: string[] = [];
   // 1. Clinical zero-dizziness binocular fusion protection (total vergence span <= 1.05°
@@ -894,6 +902,87 @@ export function evaluateXrMaxResolutionUtilization(): EvalCategories['xrMaxResol
   };
 }
 
+export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAntiAliasing'] {
+  const smoothFaceAlpha = Number(
+    computeRgssSilhouetteCoverage(0.85, 0.84, [0.85, 0.84, 0.85, 0.84], 1.5, 0.02, 0.01).toFixed(4),
+  );
+  const cliffStretchAlpha = Number(
+    computeRgssSilhouetteCoverage(0.55, 0.85, [0.85, 0.85, 0.85, 0.85], 60.0, 0.45, 0.35).toFixed(4),
+  );
+  // Isolated 1px foreground confetti speckle surrounded by 4 background sub-samples must vanish.
+  const confettiIslandAlpha = Number(
+    computeRgssSilhouetteCoverage(0.85, 0.85, [0.15, 0.15, 0.15, 0.15], 2.0, 0.7, 0.65).toFixed(4),
+  );
+
+  // Sample a steep 0.85 -> 0.15 person outline (spanning 1.5 display pixels) across 1px steps
+  // and verify Tent-RGSS sub-pixel coverage produces a smooth anti-aliased ramp.
+  const depthAt = (x: number): number => {
+    const t = Math.max(0, Math.min(1, (x - 1.0) / 1.5));
+    return 0.85 * (1 - t) + 0.15 * t;
+  };
+  const alphas: number[] = [];
+  for (let x = 0; x <= 4; x++) {
+    const dC = depthAt(x);
+    const subs: [number, number, number, number] = [
+      depthAt(x + 0.28),
+      depthAt(x - 0.28),
+      depthAt(x + 0.72),
+      depthAt(x - 0.72),
+    ];
+    const localFw = Math.abs(depthAt(x + 0.5) - depthAt(x - 0.5));
+    alphas.push(computeRgssSilhouetteCoverage(0.85, dC, subs, 1.5, 0.6, localFw));
+  }
+  let maxSinglePixelAlphaStep = 0;
+  let intermediateAaSamples = 0;
+  for (let i = 0; i < alphas.length; i++) {
+    if (alphas[i] > 0.12 && alphas[i] < 0.88) {
+      intermediateAaSamples++;
+    }
+    if (i > 0) {
+      maxSinglePixelAlphaStep = Math.max(maxSinglePixelAlphaStep, Math.abs(alphas[i] - alphas[i - 1]));
+    }
+  }
+  maxSinglePixelAlphaStep = Number(maxSinglePixelAlphaStep.toFixed(3));
+
+  const issues: string[] = [];
+  if (smoothFaceAlpha < 0.99) {
+    issues.push(`Smooth interior face alpha (${smoothFaceAlpha}) dropped below 0.99`);
+  }
+  if (cliffStretchAlpha > 0.02) {
+    issues.push(`Stretched cliff triangle alpha (${cliffStretchAlpha}) leaked > 0.02`);
+  }
+  if (confettiIslandAlpha > 0.05) {
+    issues.push(`Isolated 1px confetti island alpha (${confettiIslandAlpha}) survived > 0.05`);
+  }
+  if (maxSinglePixelAlphaStep > 0.78) {
+    issues.push(`Steep outline collapsed into hard 1px step (maxStep=${maxSinglePixelAlphaStep} > 0.78)`);
+  }
+  if (intermediateAaSamples < 1) {
+    issues.push('Zero intermediate sub-pixel anti-aliasing samples across steep silhouette cliff');
+  }
+
+  let score = 100;
+  if (smoothFaceAlpha < 0.99) score -= 25;
+  if (cliffStretchAlpha > 0.02) score -= 25;
+  score -= Math.min(25, Math.max(0, confettiIslandAlpha - 0.02) * 120);
+  score -= Math.min(25, Math.max(0, maxSinglePixelAlphaStep - 0.65) * 90);
+  if (intermediateAaSamples < 1) score -= 25;
+
+  return {
+    name: 'Silhouette Sub-Pixel Anti-Aliasing',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      smoothFaceAlpha,
+      cliffStretchAlpha,
+      confettiIslandAlpha,
+      maxSinglePixelAlphaStep,
+      intermediateAaSamples,
+    },
+    issues,
+  };
+}
+
 export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const stereoPopAndDepth = evaluateStereoPopAndDepth();
   const antiWavingAndTemporalStability = evaluateAntiWavingAndTemporalStability();
@@ -901,17 +990,20 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const hudLegibilityAndLayout = evaluateHudLegibilityAndLayout();
   const spatialAudioFidelity = evaluateSpatialAudioFidelity();
   const xrMaxResolutionUtilization = evaluateXrMaxResolutionUtilization();
+  const silhouetteAntiAliasing = evaluateSilhouetteAntiAliasing();
 
   const weighted =
-    stereoPopAndDepth.score * 0.28 +
-    antiWavingAndTemporalStability.score * 0.24 +
-    antiFlickerSmoothness.score * 0.14 +
-    hudLegibilityAndLayout.score * 0.14 +
-    spatialAudioFidelity.score * 0.1 +
-    xrMaxResolutionUtilization.score * 0.1;
+    stereoPopAndDepth.score * 0.24 +
+    silhouetteAntiAliasing.score * 0.16 +
+    antiWavingAndTemporalStability.score * 0.2 +
+    antiFlickerSmoothness.score * 0.12 +
+    hudLegibilityAndLayout.score * 0.12 +
+    spatialAudioFidelity.score * 0.08 +
+    xrMaxResolutionUtilization.score * 0.08;
   const overallScore = clampScore(weighted);
   const allPassed =
     stereoPopAndDepth.passed &&
+    silhouetteAntiAliasing.passed &&
     antiWavingAndTemporalStability.passed &&
     antiFlickerSmoothness.passed &&
     hudLegibilityAndLayout.passed &&
@@ -935,6 +1027,7 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
     passed: allPassed,
     categories: {
       stereoPopAndDepth,
+      silhouetteAntiAliasing,
       antiWavingAndTemporalStability,
       antiFlickerSmoothness,
       hudLegibilityAndLayout,

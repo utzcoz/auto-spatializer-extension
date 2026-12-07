@@ -267,18 +267,49 @@ export function computeAdaptiveVideoTransitionMs(inferenceMs: number, sceneCut?:
 export function computeTwoLayerStretchAlpha(
   vertexDepth: number,
   pixelGuidedDepth: number,
-  depthFwidth: number,
+  vertUvSlope: number,
   depthCliff: number,
+  guidedFw = 0.04,
 ): number {
   const ss = (e0: number, e1: number, x: number): number => {
     const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
     return t * t * (3 - 2 * t);
   };
   const depthJump = Math.abs(vertexDepth - pixelGuidedDepth);
-  const jumpReject = ss(0.045, 0.125, depthJump);
-  const cliffSlopeReject =
-    ss(0.04, 0.1, depthFwidth) * ss(0.1, 0.22, depthCliff) * ss(0.018, 0.055, depthJump);
+  const midThresh = Math.max(0.08, Math.min(0.26, depthCliff * 0.35));
+  const halfAa = Math.max(0.045, Math.min(0.18, guidedFw * 0.6));
+  const jumpReject = ss(Math.max(0.025, midThresh - halfAa), midThresh + halfAa, depthJump);
+  // View-invariant UV-space depth slope rejects stretched rubber-wall cliff triangles
+  // regardless of how many screen pixels they stretch across at extreme orbit/stereo angles.
+  const cliffSlopeReject = ss(12.0, 26.0, vertUvSlope) * ss(0.08, 0.2, depthCliff);
   return 1.0 - Math.max(jumpReject, cliffSlopeReject);
+}
+
+/**
+ * Exact TypeScript mirror of `SCREEN_FRAG`'s 4x Rotated-Grid Supersampled (RGSS)
+ * sub-pixel silhouette coverage filter with 1px confetti suppression.
+ */
+export function computeRgssSilhouetteCoverage(
+  vertexDepth: number,
+  centerDepth: number,
+  subDepths: [number, number, number, number],
+  depthFwidth: number,
+  depthCliff: number,
+  guidedFw: number,
+): number {
+  const ss = (e0: number, e1: number, x: number): number => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+  const aC = computeTwoLayerStretchAlpha(vertexDepth, centerDepth, depthFwidth, depthCliff, guidedFw);
+  const a0 = computeTwoLayerStretchAlpha(vertexDepth, subDepths[0], depthFwidth, depthCliff, guidedFw);
+  const a1 = computeTwoLayerStretchAlpha(vertexDepth, subDepths[1], depthFwidth, depthCliff, guidedFw);
+  const a2 = computeTwoLayerStretchAlpha(vertexDepth, subDepths[2], depthFwidth, depthCliff, guidedFw);
+  const a3 = computeTwoLayerStretchAlpha(vertexDepth, subDepths[3], depthFwidth, depthCliff, guidedFw);
+  const nbrAvg = 0.25 * (a0 + a1 + a2 + a3);
+  const cov = 0.2 * aC + 0.8 * nbrAvg;
+  // Suppress isolated 1px foreground confetti islands surrounded by background sub-samples.
+  return cov * ss(0.04, 0.2, nbrAvg);
 }
 
 // Offscreen GPU buffer dimensions:
@@ -455,15 +486,15 @@ void main() {
   // single coherent advection vector (saves 28 fetches/texel and avoids boundary smear).
   vec2 flow = (uHasFlow > 0.5) ? ((texture(uFlowTex, uv).rg - 0.5) * 2.0 * uMaxFlowUv) : vec2(0.0);
   float dC = sampleRawDepth(uv, flow);
-  vec3 cC = texture(uColorTex, toColorUv(uv)).rgb;
+  // Pre-filter RGB guide at mip 0.75 so single-pixel hair/JPEG grain never flips background
+  // pixels into isolated 1px foreground confetti outside a person's shoulder or hair.
+  vec3 cC = textureLod(uColorTex, toColorUv(uv), 0.75).rgb;
 
   // 13-tap RGB-guided joint bilateral filter:
-  // - Spatial radii: 1.15x depthTexel (8-ring) + 2.2x depthTexel (4-cardinal)
-  // - Color kernel exp(-|ΔRGB|^2 * 22.0): locks depth onto real hair/shoulder contours
-  //   without amplifying video compression macroblocks into jagged silhouette aliasing.
-  // - Depth range kernel: preserves sharp occlusion discontinuities.
-  vec2 r1 = uDepthTexel * 1.15;
-  vec2 r2 = uDepthTexel * 2.2;
+  // - Tighter spatial radii (0.88x + 1.65x depthTexel) + low 0.06 depth-range floor keep
+  //   foreground depth from leaking across steep cliffs onto similar-colored backgrounds.
+  vec2 r1 = uDepthTexel * 0.88;
+  vec2 r2 = uDepthTexel * 1.65;
   vec2 offsets[12] = vec2[12](
     vec2(-r1.x, 0.0), vec2(r1.x, 0.0), vec2(0.0, -r1.y), vec2(0.0, r1.y),
     vec2(-r1.x, -r1.y), vec2(r1.x, -r1.y), vec2(-r1.x, r1.y), vec2(r1.x, r1.y),
@@ -472,21 +503,21 @@ void main() {
   float sWeights[12] = float[12](
     1.0, 1.0, 1.0, 1.0,
     0.7, 0.7, 0.7, 0.7,
-    0.45, 0.45, 0.45, 0.45
+    0.4, 0.4, 0.4, 0.4
   );
 
-  float sumD = dC * 1.1;
-  float sumW = 1.1;
+  float sumD = dC * 1.15;
+  float sumW = 1.15;
   float minNbr = dC;
   float maxDiff = 0.0;
 
   for (int i = 0; i < 12; i++) {
     vec2 nuv = clamp(uv + offsets[i], 0.0, 1.0);
     float dn = sampleRawDepth(nuv, flow);
-    vec3 cn = texture(uColorTex, toColorUv(nuv)).rgb;
+    vec3 cn = textureLod(uColorTex, toColorUv(nuv), 0.75).rgb;
     vec3 dc = cn - cC;
-    float wC = exp(-dot(dc, dc) * 22.0);
-    float wD = mix(0.45, 1.0, exp(-abs(dn - dC) * 10.0));
+    float wC = exp(-dot(dc, dc) * 20.0);
+    float wD = mix(0.06, 1.0, exp(-abs(dn - dC) * 14.0));
     float w = sWeights[i] * wC * wD;
     sumD += dn * w;
     sumW += w;
@@ -560,59 +591,38 @@ void main() {
   }
 
   float bgDepth = g.b;
-  // Pass 0 performs directional horizontal ray-marching first (nearest valid background left
-  // and right at 1.5, 3.5, 6.5, 10.5 texels) so vertical architectural structures (doorframes,
-  // columns, walls) continue crisply up to the silhouette without isotropic blur; Pass 1 then
-  // propagates filled regions deeper behind wide overhangs while preserving crisp Pass-0 edges.
+  // Multi-row strictly background-gated directional propagation (no single-row early break,
+  // which prevents horizontal scanline comb-streaks when hair or shoulder edges vary row-by-row).
+  // Pass 0 fills cleanly from verified nearby background (2.5 & 6.5 texels); Pass 1 extends
+  // deeper behind wider overhangs (6.5 & 15.0 texels) while keeping crisp Pass-0 edge pixels.
+  float rA = mix(2.5, 6.5, uPassIndex);
+  float rB = mix(6.5, 15.0, uPassIndex);
+  vec2 dirs[10] = vec2[10](
+    vec2(-1.0, 0.0), vec2(1.0, 0.0),
+    vec2(-1.5, 0.0), vec2(1.5, 0.0),
+    vec2(-1.0, -0.45), vec2(1.0, -0.45),
+    vec2(-1.0, 0.45), vec2(1.0, 0.45),
+    vec2(0.0, -0.9), vec2(0.0, 0.9)
+  );
+
   vec3 colSum = vec3(0.0);
   float wSum = 0.0;
 
-  if (uPassIndex < 0.5) {
-    float steps[4] = float[4](1.5, 3.5, 6.5, 10.5);
-    for (int side = -1; side <= 1; side += 2) {
-      float fSide = float(side);
-      for (int s = 0; s < 4; s++) {
-        float rad = steps[s];
-        vec2 nuv = clamp(uv + vec2(fSide * rad * uTexel.x, 0.0), 0.0, 1.0);
-        vec4 gn = texture(uGuidedDepthTex, nuv);
-        float depthExcess = max(0.0, gn.r - bgDepth);
-        float wDepth = exp(-depthExcess * 34.0);
-        float wBg = 1.0 - gn.a * 0.92;
-        float wValid = wDepth * wBg;
-        if (wValid > 0.25) {
-          vec4 sn = sampleSrc(nuv);
-          float wDist = 2.4 / (0.25 + rad * rad * 0.18);
-          colSum += sn.rgb * (wValid * wDist);
-          wSum += wValid * wDist;
-          break;
-        }
-      }
-    }
-  }
-
-  float rA = mix(2.5, 6.5, uPassIndex);
-  float rB = mix(6.5, 15.0, uPassIndex);
-  vec2 dirs[8] = vec2[8](
-    vec2(-1.0, 0.0), vec2(1.0, 0.0),
-    vec2(-1.0, -0.35), vec2(1.0, -0.35),
-    vec2(-1.0, 0.35), vec2(1.0, 0.35),
-    vec2(0.0, -0.9), vec2(0.0, 0.9)
-  );
-  float fallbackScale = (uPassIndex < 0.5 && wSum > 0.2) ? 0.18 : 1.0;
-
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < 10; i++) {
     vec2 dir = dirs[i];
-    float horizBias = (i < 2) ? 1.5 : ((i < 6) ? 0.85 : 0.45);
+    float horizBias = (i < 4) ? 1.35 : ((i < 8) ? 1.0 : 0.6);
     for (int ring = 0; ring < 2; ring++) {
       float rad = (ring == 0) ? rA : rB;
       vec2 nuv = clamp(uv + dir * rad * uTexel, 0.0, 1.0);
       vec4 gn = texture(uGuidedDepthTex, nuv);
       vec4 sn = sampleSrc(nuv);
+      // Strictly reject foreground coat/hair rim pixels via steep depth & squared bg mask.
       float depthExcess = max(0.0, gn.r - bgDepth);
-      float wDepth = exp(-depthExcess * 32.0);
-      float wConf = mix(1.0 - gn.a * 0.9, max(0.02, sn.a), uPassIndex);
-      float wDist = horizBias / (0.25 + rad * rad * 0.14);
-      float w = wDepth * wConf * wDist * fallbackScale;
+      float wDepth = exp(-depthExcess * 38.0);
+      float bgPure = max(0.0, 1.0 - gn.a);
+      float wConf = mix(bgPure * bgPure, max(0.02, sn.a), uPassIndex);
+      float wDist = horizBias / (0.3 + rad * rad * 0.14);
+      float w = wDepth * wConf * wDist;
       colSum += sn.rgb * w;
       wSum += w;
     }
@@ -814,10 +824,11 @@ float rgbLuma(vec3 c) {
 // + AMD FSR 1.0 RCAS): on sub-native upscaled video, blends a subtle tangent-aligned
 // edge reconstruction before applying 5-tap contrast-adaptive negative-lobe sharpening,
 // clamped strictly to the local color envelope to guarantee zero white/black ringing.
-vec3 sampleSuperResColor(vec2 uv) {
+vec3 sampleSuperResColor(vec2 uv, float sharpenScale) {
   vec3 c = texture(uColorTex, uv).rgb;
-  // Bypass SR fetch when sharpening is off (uSrSharpen <= 0.01).
-  if (uSrSharpen <= 0.01) {
+  // Bypass SR fetch when sharpening is off (uSrSharpen <= 0.01 or silhouette rim).
+  float effSharpen = uSrSharpen * sharpenScale;
+  if (effSharpen <= 0.01) {
     return c;
   }
   // Match tap spacing to the larger of native texel size or active screen-space mip
@@ -870,13 +881,23 @@ vec3 sampleSuperResColor(vec2 uv) {
   float hitMax = (1.0 - maxL) / min(4.0 * minL - 4.0, -1e-4);
   float lobeBase = clamp(max(-hitMin, hitMax), -0.22, 0.0);
   float edgeAtten = mix(0.15, 1.0, smoothstep(0.32, 0.08, vDepthGrad));
-  float rcasW = lobeBase * clamp(uSrSharpen * 1.45, 0.0, 1.0) * edgeAtten;
+  float rcasW = lobeBase * clamp(effSharpen * 1.45, 0.0, 1.0) * edgeAtten;
   vec3 sharpened = (cBase + (n + s + w + e) * rcasW) / (1.0 + 4.0 * rcasW);
 
   // Strict anti-ringing clamp to local 5-tap color envelope.
   vec3 minNbr = min(c, min(min(n, s), min(w, e)));
   vec3 maxNbr = max(c, max(max(n, s), max(w, e)));
   return clamp(sharpened, minNbr, maxNbr);
+}
+
+float evalFgMemberAlpha(float subDepth, float vertDepth, float vertUvSlope, float cliff, float halfAa) {
+  float dj = abs(vertDepth - subDepth);
+  float midThresh = clamp(cliff * 0.35, 0.08, 0.26);
+  float jr = smoothstep(max(0.025, midThresh - halfAa), midThresh + halfAa, dj);
+  // View-invariant UV-space depth slope kills stretched rubber-wall triangles even when
+  // extreme orbit/stereo parallax stretches a cliff quad across 20+ display pixels.
+  float cr = smoothstep(12.0, 26.0, vertUvSlope) * smoothstep(0.08, 0.20, cliff);
+  return 1.0 - max(jr, cr);
 }
 
 void main() {
@@ -898,7 +919,7 @@ void main() {
     // Layer 0 (Watertight Background Sheet): crisp native video everywhere except behind
     // foreground overhangs (gPix.a > 0.015), where side-coherent background inpainting
     // replaces even the outermost 1px silhouette fringe cleanly with zero residual trace.
-    vec3 nativeRgb = sampleSuperResColor(vTexUv);
+    vec3 nativeRgb = sampleSuperResColor(vTexUv, 1.0);
     vec3 inpaintRgb = texture(uBgInpaintTex, vClampedUv).rgb;
     vec3 bgRgb = mix(nativeRgb, inpaintRgb, smoothstep(0.015, 0.18, gPix.a));
     outColor = vec4(bgRgb, mask);
@@ -917,23 +938,48 @@ void main() {
     discard;
   }
 
-  // Reject stretched rubber-wall triangles bridging steep foreground-to-background depth
-  // jumps via pixel-accurate 1024x576 RGB-guided depth consistency. Gating cliffSlopeReject
-  // by depthJump ensures foreground pixels on a person's outline are never chopped into
-  // triangular sawtooths by triangle-constant fwidth(vVertexDepth).
+  // Compute screen-space derivatives BEFORE dynamic branching (required by GLSL ES 3.00).
+  float vertFw = fwidth(vVertexDepth);
+  float guidedFw = fwidth(gPix.r);
+  vec2 uvDx = dFdx(vClampedUv);
+  vec2 uvDy = dFdy(vClampedUv);
+  float uvFw = max(abs(uvDx.x) + abs(uvDx.y) + abs(uvDy.x) + abs(uvDy.y), 1e-4);
+  float vertUvSlope = vertFw / uvFw;
+  // Early-out stretched rubber-wall triangles before any RGSS or SR texture fetches.
+  if (vertUvSlope > 26.0 && gPix.g > 0.14) {
+    discard;
+  }
   float depthJump = abs(vVertexDepth - gPix.r);
-  float jumpReject = smoothstep(0.045, 0.125, depthJump);
-  float cliffSlopeReject = smoothstep(0.04, 0.10, fwidth(vVertexDepth)) *
-                           smoothstep(0.10, 0.22, gPix.g) *
-                           smoothstep(0.018, 0.055, depthJump);
-  float fgAlpha = (1.0 - max(jumpReject, cliffSlopeReject)) * overhangSupport;
-  if (fgAlpha < 0.03) {
+  float halfAa = clamp(guidedFw * 0.60, 0.045, 0.18);
+
+  float fgCov = 1.0;
+  // Fast interior path (~95% of pixels): skip RGSS taps when far from any silhouette cliff.
+  if (gPix.g > 0.08 || depthJump > 0.03) {
+    // 4x Tent-RGSS sub-pixel alpha coverage eliminates hard 1px binary staircase aliasing
+    // along hair, shoulders, and clothing silhouettes while suppressing 1px confetti islands.
+    float aC = evalFgMemberAlpha(gPix.r, vVertexDepth, vertUvSlope, gPix.g, halfAa);
+    float d0 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.28 + uvDy * 0.72, 0.0, 1.0)).r;
+    float d1 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.28 - uvDy * 0.72, 0.0, 1.0)).r;
+    float d2 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.72 - uvDy * 0.28, 0.0, 1.0)).r;
+    float d3 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.72 + uvDy * 0.28, 0.0, 1.0)).r;
+    float a0 = evalFgMemberAlpha(d0, vVertexDepth, vertUvSlope, gPix.g, halfAa);
+    float a1 = evalFgMemberAlpha(d1, vVertexDepth, vertUvSlope, gPix.g, halfAa);
+    float a2 = evalFgMemberAlpha(d2, vVertexDepth, vertUvSlope, gPix.g, halfAa);
+    float a3 = evalFgMemberAlpha(d3, vVertexDepth, vertUvSlope, gPix.g, halfAa);
+    float nbrAvg = 0.25 * (a0 + a1 + a2 + a3);
+    fgCov = (0.2 * aC + 0.8 * nbrAvg) * smoothstep(0.04, 0.20, nbrAvg);
+  }
+
+  float fgAlpha = fgCov * overhangSupport;
+  if (fgAlpha < 0.02) {
     discard;
   }
 
-  // Keep video RGB color 100% pure and depth-invariant so per-frame depth updates
-  // never cause luminance/contrast shimmer on video content.
-  vec3 colorRgb = sampleSuperResColor(vTexUv);
+  // Attenuate RCAS sharpening on the 1-2px anti-aliased silhouette rim so GPU SR keeps
+  // faces/text razor sharp without sharpening outline transitions into hard staircases.
+  float rimSrAtten = mix(0.08, 1.0, smoothstep(0.24, 0.06, max(vDepthGrad, gPix.g))) *
+                     smoothstep(0.65, 0.98, fgCov);
+  vec3 colorRgb = sampleSuperResColor(vTexUv, rimSrAtten);
   outColor = vec4(colorRgb, fgAlpha);
 }
 `;

@@ -534,8 +534,8 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(screenDraws[3].eyeProjMatrixFirstElem).toBeCloseTo(1.2, 4);
 
     // Two-layer cliff rejection helper keeps smooth curved faces 100% solid and rejects stretched walls.
-    expect(computeTwoLayerStretchAlpha(0.84, 0.85, 0.002, 0.02)).toBe(1);
-    expect(computeTwoLayerStretchAlpha(0.55, 0.85, 0.08, 0.45)).toBe(0);
+    expect(computeTwoLayerStretchAlpha(0.84, 0.85, 1.5, 0.02)).toBe(1);
+    expect(computeTwoLayerStretchAlpha(0.55, 0.85, 60.0, 0.45)).toBe(0);
 
     // Both eyes must render HUD panels (9 per eye without video, including dock-bg &
     // env-mode) on dedicated TEXTURE2 with BLEND enabled.

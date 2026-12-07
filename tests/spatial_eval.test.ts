@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/shared/spatial_eval';
 
 describe('Objective Spatializer Evaluation System', () => {
-  it('passes all 6 quantitative quality gates with overall score >= 90', () => {
+  it('passes all 7 quantitative quality gates with overall score >= 90', () => {
     const report = evaluateSpatializerObjective();
     console.log(formatEvaluationSummary(report));
 
@@ -66,5 +66,14 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(res.passed).toBe(true);
     expect(res.metrics.desktopNativeUtilRatio).toBe(1);
     expect(res.metrics.androidNativeUtilRatio).toBe(1);
+
+    // 7. Sub-pixel silhouette anti-aliasing & 1px confetti suppression
+    const aa = report.categories.silhouetteAntiAliasing;
+    expect(aa.passed).toBe(true);
+    expect(aa.metrics.smoothFaceAlpha).toBeGreaterThanOrEqual(0.99);
+    expect(aa.metrics.cliffStretchAlpha).toBeLessThanOrEqual(0.02);
+    expect(aa.metrics.confettiIslandAlpha).toBeLessThanOrEqual(0.05);
+    expect(aa.metrics.maxSinglePixelAlphaStep).toBeLessThanOrEqual(0.78);
+    expect(aa.metrics.intermediateAaSamples).toBeGreaterThanOrEqual(1);
   });
 });

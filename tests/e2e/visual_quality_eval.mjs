@@ -410,53 +410,95 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
   const shiftedHf = bandHighFreqEnergy(shiftedImg, w, h);
   const aliasExcessRatio = shiftedHf / Math.max(0.5, centerHf);
 
-  // 3. Dedicated Interior Zipper / Pinhole Detector:
-  //    In `shiftedImg`, bright background bleed dots or triangular sawtooth comb-teeth
-  //    inside the foreground person's dark hair/coat rim show up as sharp isolated high-luma
-  //    spikes (> +28 luma above their 5x5 local median/neighbors along the inner rim).
-  let pinholeCount = 0;
-  let rimPixels = 0;
-  const innerBands = [
-    [bx0 + 0.005, bx0 + 0.045],
-    [bx1 - 0.045, bx1 - 0.005],
-  ];
-  for (const [f0, f1] of innerBands) {
-    const xa = clamp(Math.floor(w * f0), 4, w - 5);
-    const xb = clamp(Math.ceil(w * f1), xa + 2, w - 5);
-    const ya = clamp(Math.floor(h * (by0 + 0.1)), 4, h - 5);
-    const yb = clamp(Math.floor(h * Math.min(0.92, by1 - 0.06)), ya + 2, h - 5);
-    for (let y = ya; y < yb; y++) {
-      for (let x = xa; x < xb; x++) {
-        const c = lumaAt(shiftedImg, x, y);
-        const l2 = lumaAt(shiftedImg, x - 2, y);
-        const r2 = lumaAt(shiftedImg, x + 2, y);
-        const u2 = lumaAt(shiftedImg, x, y - 2);
-        const d2 = lumaAt(shiftedImg, x, y + 2);
-        const nbrMax = Math.max(l2, r2, u2, d2);
-        const nbrMin = Math.min(l2, r2, u2, d2);
-        // Isolated bright/dark puncture spike strictly surrounded by opposite-tone coat/hair
-        if (c > nbrMax + 26 || c < nbrMin - 26) {
-          pinholeCount++;
+  // 3. Dedicated Rim Artifact Detectors (Confetti Speckles, Horizontal Comb-Streaks,
+  //    and Binary 1px Hard-Step Staircases) compared directly against the clean center frame!
+  const measureRimArtifacts = (im, widthLim, heightLim) => {
+    let pinholeCount = 0;
+    let streakTearCount = 0;
+    let hardStepCount = 0;
+    let strongEdgeCount = 0;
+    let rimPixels = 0;
+    const bands = [
+      [bx0 - 0.045, bx0 + 0.045],
+      [bx1 - 0.045, bx1 + 0.045],
+    ];
+    for (const [f0, f1] of bands) {
+      const xa = clamp(Math.floor(widthLim * f0), 4, widthLim - 5);
+      const xb = clamp(Math.ceil(widthLim * f1), xa + 2, widthLim - 5);
+      const ya = clamp(Math.floor(heightLim * (by0 + 0.08)), 4, heightLim - 5);
+      const yb = clamp(Math.floor(heightLim * Math.min(0.92, by1 - 0.05)), ya + 2, heightLim - 5);
+      for (let y = ya; y < yb; y++) {
+        for (let x = xa; x < xb; x++) {
+          const c = lumaAt(im, x, y);
+          const l1 = lumaAt(im, x - 1, y);
+          const r1 = lumaAt(im, x + 1, y);
+          const u1 = lumaAt(im, x, y - 1);
+          const d1 = lumaAt(im, x, y + 1);
+          const l2 = lumaAt(im, x - 2, y);
+          const r2 = lumaAt(im, x + 2, y);
+          const u2 = lumaAt(im, x, y - 2);
+          const d2 = lumaAt(im, x, y + 2);
+          const nbrMax = Math.max(l2, r2, u2, d2);
+          const nbrMin = Math.min(l2, r2, u2, d2);
+          // Isolated bright/dark confetti dot strictly outside surrounding 2px neighborhood
+          if (c > nbrMax + 24 || c < nbrMin - 24) {
+            pinholeCount++;
+          }
+          // Horizontal comb-streak tear: flat along horizontal scanline, sharp jump vertically
+          const gx = Math.abs(r1 - l1);
+          const gy = Math.abs(d1 - u1);
+          if (gy > 26 && gx < 9) {
+            streakTearCount++;
+          }
+          // Binary 1px hard-step staircase detector on high-contrast silhouette edges
+          const localSpan = Math.max(l2, l1, c, r1, r2) - Math.min(l2, l1, c, r1, r2);
+          if (localSpan >= 45) {
+            strongEdgeCount++;
+            const max1px = Math.max(Math.abs(c - l1), Math.abs(r1 - c));
+            if (max1px / localSpan > 0.78) {
+              hardStepCount++;
+            }
+          }
+          rimPixels++;
         }
-        rimPixels++;
       }
     }
-  }
-  const zipperPinholeFrac = pinholeCount / Math.max(1, rimPixels);
+    return {
+      confettiFrac: pinholeCount / Math.max(1, rimPixels),
+      streakTearFrac: streakTearCount / Math.max(1, rimPixels),
+      hardStepFrac: strongEdgeCount > 0 ? hardStepCount / strongEdgeCount : 0,
+    };
+  };
 
-  // Score 0..100: penalize contour sawtooth spikes, high 2nd-derivative jitter, elevated
-  // diagonal alias energy, and interior dotted zipper pinholes.
-  const curvPenalty = clamp((meanCurvPx - 0.55) * 28, 0, 35);
-  const sawPenalty = clamp((sawtoothFrac - 0.08) * 140, 0, 30);
-  const hfPenalty = clamp((aliasExcessRatio - 1.08) * 65, 0, 30);
-  const pinholePenalty = clamp((zipperPinholeFrac - 0.0015) * 4500, 0, 45);
-  const score = clamp(100 - curvPenalty - sawPenalty - hfPenalty - pinholePenalty, 0, 100);
+  const centerRim = measureRimArtifacts(centerImg, cw, ch);
+  const shiftedRim = measureRimArtifacts(shiftedImg, w, h);
+  const zipperPinholeFrac = shiftedRim.confettiFrac;
+  const confettiSpeckleExcess = (shiftedRim.confettiFrac + 0.0008) / (centerRim.confettiFrac + 0.0008);
+  const streakTearExcess = (shiftedRim.streakTearFrac + 0.002) / (centerRim.streakTearFrac + 0.002);
+  const hardStepExcess = (shiftedRim.hardStepFrac + 0.04) / (centerRim.hardStepFrac + 0.04);
+
+  // Score 0..100: penalize contour sawtooth spikes, elevated diagonal alias energy,
+  // isolated rim confetti speckles, horizontal comb-streak tearing, and binary 1px hard steps.
+  const curvPenalty = clamp((meanCurvPx - 0.55) * 24, 0, 28);
+  const sawPenalty = clamp((sawtoothFrac - 0.08) * 120, 0, 24);
+  const hfPenalty = clamp((aliasExcessRatio - 1.08) * 65, 0, 24);
+  const confettiPenalty = clamp((confettiSpeckleExcess - 1.2) * 35, 0, 25);
+  const streakPenalty = clamp((streakTearExcess - 1.15) * 40, 0, 30);
+  const hardStepPenalty = clamp((hardStepExcess - 1.12) * 35, 0, 20);
+  const score = clamp(
+    100 - curvPenalty - sawPenalty - hfPenalty - confettiPenalty - streakPenalty - hardStepPenalty,
+    0,
+    100,
+  );
 
   return {
     score: Number(score.toFixed(1)),
     meanCurvPx: Number(meanCurvPx.toFixed(3)),
     sawtoothFrac: Number(sawtoothFrac.toFixed(3)),
     zipperPinholeFrac: Number(zipperPinholeFrac.toFixed(5)),
+    confettiSpeckleExcess: Number(confettiSpeckleExcess.toFixed(3)),
+    streakTearExcess: Number(streakTearExcess.toFixed(3)),
+    hardStepExcess: Number(hardStepExcess.toFixed(3)),
     centerHf: Number(centerHf.toFixed(3)),
     shiftedHf: Number(shiftedHf.toFixed(3)),
     aliasExcessRatio: Number(aliasExcessRatio.toFixed(3)),
@@ -1514,9 +1556,9 @@ async function run() {
     const overallScore = Number(
       (
         stereoScore * 0.2 +
-        silhouetteScore * 0.25 +
-        ghostScore * 0.25 +
-        srScore * 0.2 +
+        silhouetteScore * 0.3 +
+        ghostScore * 0.22 +
+        srScore * 0.18 +
         stabilityScore * 0.1
       ).toFixed(1),
     );
@@ -1571,6 +1613,23 @@ async function run() {
         portraitOrbitAliasExcessRatio: Number(
           ((portraitAliasOrbitR.aliasExcessRatio + portraitAliasOrbitL.aliasExcessRatio) / 2).toFixed(3),
         ),
+        maxPortraitStreakTearExcess: Number(
+          Math.max(portraitAliasOrbitR.streakTearExcess, portraitAliasOrbitL.streakTearExcess).toFixed(3),
+        ),
+        maxPortraitConfettiExcess: Number(
+          Math.max(
+            portraitAliasOrbitR.confettiSpeckleExcess,
+            portraitAliasOrbitL.confettiSpeckleExcess,
+            portraitAliasSbsGpu.confettiSpeckleExcess,
+          ).toFixed(3),
+        ),
+        maxPortraitHardStepExcess: Number(
+          Math.max(
+            portraitAliasOrbitR.hardStepExcess,
+            portraitAliasOrbitL.hardStepExcess,
+            portraitAliasSbsGpu.hardStepExcess,
+          ).toFixed(3),
+        ),
         meanWakeGhostRatio: Number(meanWakeGhostRatio.toFixed(3)),
         maxWakeGhostRatio: Number(maxWakeGhostRatio.toFixed(3)),
         postCutGhostRatio: Number(postCutGhostRatio.toFixed(3)),
@@ -1614,8 +1673,22 @@ async function run() {
       'Super-Resolution exceeded 1% anti-ringing overshoot limit',
     );
     assert(
-      silhouetteScore >= 75,
-      `Silhouette anti-aliasing score too low (${silhouetteScore.toFixed(1)} < 75)`,
+      silhouetteScore >= 82,
+      `Silhouette anti-aliasing score too low (${silhouetteScore.toFixed(1)} < 82)`,
+    );
+    assert(
+      Math.max(portraitAliasOrbitR.streakTearExcess, portraitAliasOrbitL.streakTearExcess) < 1.35,
+      `Horizontal comb-streak tear exceeded limit (R=${portraitAliasOrbitR.streakTearExcess}, ` +
+        `L=${portraitAliasOrbitL.streakTearExcess})`,
+    );
+    assert(
+      Math.max(
+        portraitAliasOrbitR.confettiSpeckleExcess,
+        portraitAliasOrbitL.confettiSpeckleExcess,
+        portraitAliasSbsGpu.confettiSpeckleExcess,
+      ) < 1.4,
+      `Outline confetti speckle exceeded limit (R=${portraitAliasOrbitR.confettiSpeckleExcess}, ` +
+        `L=${portraitAliasOrbitL.confettiSpeckleExcess}, SBS=${portraitAliasSbsGpu.confettiSpeckleExcess})`,
     );
     assert(ghostScore >= 75, `Moving-video residual ghost score too low (${ghostScore.toFixed(1)} < 75)`);
     assert(overallScore >= 82, `Overall visual quality score ${overallScore} < 82`);
