@@ -212,32 +212,31 @@ npm run bench:sr             # Runs H.264 CRF-26 480p -> 720p/1080p quality & sp
 
 ## Release Process
 
-Cut a release with **one final release commit** that bumps the version and records release notes, then push a matching `vX.Y.Z` tag:
+Cut a release with **one final version-bump commit**, then push a matching `vX.Y.Z` tag — release notes and the Chrome Web Store summary are generated automatically from the git diff since the previous tag:
 
 1. **Bump version (Chrome Web Store format: 1–4 integers `0..65535`, non-zero):**
    - Run `npm version X.Y.Z --no-git-tag-version` (updates [`package.json`](package.json) and `package-lock.json`).
    - Update `"version": "X.Y.Z"` in [`public/manifest.json`](public/manifest.json).
-2. **Update release notes in [`CHANGELOG.md`](CHANGELOG.md):**
-   - Move items from `## [Unreleased]` into a new `## [vX.Y.Z] - YYYY-MM-DD` section.
-3. **Verify locally (optional sanity check):**
+2. **Verify & preview tag-diff summary locally (optional):**
    ```bash
    npm run lint && npm run typecheck && npm test && npm run build:release
    (cd dist && zip -r -9 /tmp/cws-check.zip . -x '*.map' '*.DS_Store' '__MACOSX/*' 'Thumbs.db')
    npm run verify:cws -- /tmp/cws-check.zip && rm -f /tmp/cws-check.zip
+   npm run release:summary -- --tag vX.Y.Z
    ```
-4. **Commit, tag, and push:**
+3. **Commit, tag, and push:**
    ```bash
-   git add package.json package-lock.json public/manifest.json CHANGELOG.md
+   git add package.json package-lock.json public/manifest.json
    git commit -m "chore(release): vX.Y.Z"
    git tag vX.Y.Z
    git push origin main --tags
    ```
-5. **Automated GitHub Release ([`.github/workflows/release.yml`](.github/workflows/release.yml)):**
+4. **Automated GitHub Release ([`.github/workflows/release.yml`](.github/workflows/release.yml)):**
    - Runs lint, typecheck, unit tests, and `npm run build:release` (no `.map` files, no `sourceMappingURL`, trimmed JSEP ORT runtime `~8.6 MB`).
    - Syncs `dist/manifest.json` version from the tag (`scripts/sync-manifest-version.mjs`), validates Chrome Web Store ZIP compliance (`scripts/verify-cws-zip.mjs`), signs `.crx` (`CRX_PRIVATE_KEY` secret), and computes `SHA256SUMS.txt`.
-   - Publishes the GitHub Release using the matching `CHANGELOG.md` section (falling back to GitHub auto-generated notes if absent) and writes a copy-pasteable CWS upload & What's New summary to the Actions job summary (`npm run release:summary -- --tag vX.Y.Z` locally).
-6. **Upload to Chrome Web Store:**
-   - Download `auto-spatializer-extension-vX.Y.Z.zip` from the GitHub Release assets and upload it directly in the Chrome Web Store Developer Dashboard.
+   - Generates GitHub Release notes and the Actions job summary (including copy-paste CWS upload info) automatically from the `prevTag..vX.Y.Z` commit diff (`scripts/generate-release-summary.mjs`).
+5. **Upload to Chrome Web Store:**
+   - Download `auto-spatializer-extension-vX.Y.Z.zip` from the GitHub Release assets and upload it directly in the Chrome Web Store Developer Dashboard (using the generated Actions summary for What’s New / upload fields).
 
 ---
 
@@ -255,7 +254,7 @@ Cut a release with **one final release commit** that bumps the version and recor
 ```text
 auto-spatializer-extension/
 ├── public/                 # MV3 manifest, venice_sunrise_ibl.jpg (+ .license), popup/offscreen/viewer HTML, icons
-├── scripts/                # Build, lint, CWS ZIP verifier, version sync, release notes, CRX3 packer, benchmarks
+├── scripts/                # Build, lint, CWS ZIP verifier, version sync, tag-diff release summary, CRX3 packer
 ├── src/
 │   ├── background/         # Offscreen lifecycle, CORS proxy, tabCapture/crop fallback, video resume, audio sync
 │   ├── content/            # MediaDetector, DomVisibility, FrameSource, VideoController, SpatialAudio, Overlay
@@ -268,7 +267,6 @@ auto-spatializer-extension/
 │   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & 480p SR E2E, Pixel & Perfetto E2E
 │   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (92 tests)
 ├── ARCHITECTURE.md         # Diagrams, shader passes, stereo math, and subsystem reference
-├── CHANGELOG.md            # Per-version updates & GitHub Release notes source
 ├── LICENSE                 # MIT License
 └── README.md
 ```
