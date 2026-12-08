@@ -509,11 +509,11 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(gl.drawCalls.filter((c) => c.program === 'env')).toHaveLength(2);
     expect(gl.cullFaceEnabled).toBe(false);
 
-    // Two-Layer rendering issues Layer 0 (inpainted background) + Layer 1 (foreground cutout)
-    // for each eye (2 layers x 2 eyes = 4 draws); native 1080p bypasses Pass-1 SR and stays
-    // directly on unit 0 isolated from HUD panels on unit 2.
+    // Two-Layer depth-safe rendering issues Layer 0 (inpainted background) + Layer 1a (solid
+    // core) + Layer 1b (depth-read-only AA rim) per eye (3 passes x 2 eyes = 6 draws); native
+    // 1080p bypasses Pass-1 SR and stays directly on unit 0 isolated from HUD panels on unit 2.
     const screenDraws = gl.drawCalls.filter((c) => c.program === 'screen');
-    expect(screenDraws).toHaveLength(4);
+    expect(screenDraws).toHaveLength(6);
 
     for (const draw of screenDraws) {
       expect(draw.texUnit0).toBe(1);
@@ -529,12 +529,16 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(screenDraws[0].eyeProjMatrixFirstElem).toBeCloseTo(1.1, 4);
     expect(screenDraws[1].viewport).toEqual([0, 0, 1024, 1024]);
     expect(screenDraws[1].eyeProjMatrixFirstElem).toBeCloseTo(1.1, 4);
+    expect(screenDraws[2].viewport).toEqual([0, 0, 1024, 1024]);
+    expect(screenDraws[2].eyeProjMatrixFirstElem).toBeCloseTo(1.1, 4);
 
-    expect(screenDraws[2].viewport).toEqual([1024, 0, 1024, 1024]);
-    expect(screenDraws[2].scissor).toEqual([1024, 0, 1024, 1024]);
-    expect(screenDraws[2].eyeProjMatrixFirstElem).toBeCloseTo(1.2, 4);
     expect(screenDraws[3].viewport).toEqual([1024, 0, 1024, 1024]);
+    expect(screenDraws[3].scissor).toEqual([1024, 0, 1024, 1024]);
     expect(screenDraws[3].eyeProjMatrixFirstElem).toBeCloseTo(1.2, 4);
+    expect(screenDraws[4].viewport).toEqual([1024, 0, 1024, 1024]);
+    expect(screenDraws[4].eyeProjMatrixFirstElem).toBeCloseTo(1.2, 4);
+    expect(screenDraws[5].viewport).toEqual([1024, 0, 1024, 1024]);
+    expect(screenDraws[5].eyeProjMatrixFirstElem).toBeCloseTo(1.2, 4);
 
     // Two-layer cliff rejection helper keeps smooth curved faces 100% solid and rejects stretched walls.
     expect(computeTwoLayerStretchAlpha(0.84, 0.85, 1.5, 0.02)).toBe(1);
@@ -670,7 +674,7 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     });
 
     const screenDraws = gl.drawCalls.filter((c) => c.program === 'screen');
-    expect(screenDraws).toHaveLength(4);
+    expect(screenDraws).toHaveLength(6);
     for (const d of screenDraws) {
       expect(d.texUnit0).toBe(1);
       expect(d.uniformSamplers.uGuidedDepthTex).toBe(5);
