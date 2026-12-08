@@ -37,32 +37,14 @@ jobs:
           npm test
 
       - name: Build production extension
-        run: npm run build
+        run: npm run build:release
 
       - name: Sync dist/manifest.json version with tag
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const tag = process.env.TAG || "";
-            const manifestPath = "dist/manifest.json";
-            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-            const match = tag.replace(/^v/i, "").match(/^(\d+(?:\.\d+){0,3})/);
-            if (match) {
-              const parts = match[1].split(".").map(Number);
-              if (parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 65535)) {
-                manifest.version = parts.join(".");
-              }
-            }
-            if (tag && tag !== manifest.version) {
-              manifest.version_name = tag;
-            }
-            fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-            console.log(`Manifest version synced: version=${manifest.version}${manifest.version_name ? `, version_name=${manifest.version_name}` : ""}`);
-          '
+        run: node scripts/sync-manifest-version.mjs --manifest dist/manifest.json --tag "${TAG}"
 
-      - name: Package extension archive (.zip), signed CRX3 (.crx), and checksums
+      - name: Package & verify Chrome Web Store ZIP, signed CRX3, and checksums
         env:
           TAG: ${{ github.ref_name }}
           CRX_PRIVATE_KEY: ${{ secrets.CRX_PRIVATE_KEY }}
@@ -75,7 +57,9 @@ jobs:
           ARCHIVE_NAME="auto-spatializer-extension-${SAFE_TAG}.zip"
           CRX_NAME="auto-spatializer-extension-${SAFE_TAG}.crx"
           mkdir -p release
-          (cd dist && zip -r -9 "../release/${ARCHIVE_NAME}" . -x '*.map')
+          (cd dist && zip -r -9 "../release/${ARCHIVE_NAME}" . \
+            -x '*.map' '*.DS_Store' '__MACOSX/*' 'Thumbs.db')
+          node scripts/verify-cws-zip.mjs "release/${ARCHIVE_NAME}"
           node scripts/pack-crx.mjs --zip "release/${ARCHIVE_NAME}" --out "release/${CRX_NAME}"
           (cd release && sha256sum "${ARCHIVE_NAME}" "${CRX_NAME}" > SHA256SUMS.txt)
           echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"

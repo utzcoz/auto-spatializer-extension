@@ -41,5 +41,10 @@ jobs:
       - name: Unit tests & Objective Eval
         run: npm test
 
-      - name: Build extension
-        run: npm run build
+      - name: Build & verify Chrome Web Store ZIP
+        run: |
+          npm run build:release
+          (cd dist && zip -r -9 /tmp/auto-spatializer-cws-check.zip . \
+            -x '*.map' '*.DS_Store' '__MACOSX/*' 'Thumbs.db')
+          node scripts/verify-cws-zip.mjs /tmp/auto-spatializer-cws-check.zip
+          rm -f /tmp/auto-spatializer-cws-check.zip

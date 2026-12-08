@@ -1,0 +1,211 @@
+import { describe, expect, it } from 'vitest';
+import { isValidCwsVersion, syncManifestVersionObject } from '../scripts/sync-manifest-version.mjs';
+import { validateCwsZipBuffer } from '../scripts/verify-cws-zip.mjs';
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function makeMinimalPng(width, height) {
+  const ihdr = Buffer.alloc(17);
+  ihdr.write('IHDR', 0, 'ascii');
+  ihdr.writeUInt32BE(width, 4);
+  ihdr.writeUInt32BE(height, 8);
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(13, 0);
+  return Buffer.concat([PNG_SIG, len, ihdr, Buffer.alloc(4)]);
+}
+
+/**
+ * Builds an uncompressed (Store, method 0) PKZIP buffer in memory for testing.
+ */
+function buildTestZip(files) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const [name, content] of Object.entries(files)) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 8); // Store
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(local, nameBuf, dataBuf);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 10);
+    cd.writeUInt32LE(dataBuf.length, 20);
+    cd.writeUInt32LE(dataBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    cdParts.push(cd, nameBuf);
+
+    offset += local.length + nameBuf.length + dataBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  const entryCount = Object.keys(files).length;
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entryCount, 8);
+  eocd.writeUInt16LE(entryCount, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function makeValidManifest(overrides = {}) {
+  return {
+    manifest_version: 3,
+    name: 'Auto Spatializer — Local 2D to 3D WebXR',
+    version: '1.0.0',
+    description: 'Convert 2D web videos and images into 3D WebXR views locally.',
+    icons: {
+      16: 'icons/icon16.png',
+      48: 'icons/icon48.png',
+      128: 'icons/icon128.png',
+    },
+    background: { service_worker: 'background.js', type: 'module' },
+    action: {
+      default_popup: 'popup.html',
+      default_icon: {
+        16: 'icons/icon16.png',
+        48: 'icons/icon48.png',
+        128: 'icons/icon128.png',
+      },
+    },
+    content_scripts: [
+      {
+        matches: ['http://*/*', 'https://*/*', 'file:///*'],
+        js: ['content.js'],
+      },
+    ],
+    web_accessible_resources: [
+      {
+        resources: ['assets/venice_sunrise_ibl.jpg'],
+        matches: ['http://*/*', 'https://*/*'],
+      },
+    ],
+    content_security_policy: {
+      extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+    },
+    ...overrides,
+  };
+}
+
+function makeValidZipFiles(manifestOverrides = {}, extraFiles = {}) {
+  return {
+    'manifest.json': JSON.stringify(makeValidManifest(manifestOverrides), null, 2),
+    'background.js': 'console.log("ok");\n',
+    'content.js': 'console.log("ok");\n',
+    'popup.html': '<!doctype html><html></html>',
+    'assets/venice_sunrise_ibl.jpg': Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+    'icons/icon16.png': makeMinimalPng(16, 16),
+    'icons/icon48.png': makeMinimalPng(48, 48),
+    'icons/icon128.png': makeMinimalPng(128, 128),
+    ...extraFiles,
+  };
+}
+
+describe('Chrome Web Store version syncing', () => {
+  it('accepts valid CWS version strings and rejects leading zeros or all-zeros', () => {
+    expect(isValidCwsVersion('1.0.0')).toBe(true);
+    expect(isValidCwsVersion('0.0.1')).toBe(true);
+    expect(isValidCwsVersion('1.2.3.65535')).toBe(true);
+    expect(isValidCwsVersion('0.0.0')).toBe(false);
+    expect(isValidCwsVersion('01.0.0')).toBe(false);
+    expect(isValidCwsVersion('1.0.65536')).toBe(false);
+    expect(isValidCwsVersion('1.2.3.4.5')).toBe(false);
+  });
+
+  it('syncs clean semver tags without redundant version_name and preserves prerelease suffix', () => {
+    const clean = syncManifestVersionObject({ version: '1.0.0', version_name: 'old' }, 'v0.0.3');
+    expect(clean.version).toBe('0.0.3');
+    expect(clean.version_name).toBeUndefined();
+
+    const beta = syncManifestVersionObject({ version: '1.0.0' }, 'v1.2.0-beta.1');
+    expect(beta.version).toBe('1.2.0');
+    expect(beta.version_name).toBe('v1.2.0-beta.1');
+
+    const normalized = syncManifestVersionObject({ version: '1.0.0' }, 'v01.02.03');
+    expect(normalized.version).toBe('1.2.3');
+  });
+
+  it('rejects all-zero or out-of-range release tags', () => {
+    expect(() => syncManifestVersionObject({ version: '1.0.0' }, 'v0.0.0')).toThrow(/all-zero/i);
+    expect(() => syncManifestVersionObject({ version: '1.0.0' }, 'v1.70000.0')).toThrow(/outside 0..65535/);
+  });
+});
+
+describe('Chrome Web Store ZIP validator', () => {
+  it('passes a clean MV3 extension ZIP', () => {
+    const zip = buildTestZip(makeValidZipFiles());
+    const result = validateCwsZipBuffer(zip);
+    expect(result.ok).toBe(true);
+    expect(result.errors).toEqual([]);
+  });
+
+  it('rejects descriptions longer than 132 characters', () => {
+    const zip = buildTestZip(makeValidZipFiles({ description: 'A'.repeat(133) }));
+    const result = validateCwsZipBuffer(zip);
+    expect(result.ok).toBe(false);
+    expect(result.errors.some((e) => e.includes('132-char'))).toBe(true);
+  });
+
+  it('rejects invalid file://*/* match patterns in content_scripts and web_accessible_resources', () => {
+    const zip = buildTestZip(
+      makeValidZipFiles({
+        content_scripts: [{ matches: ['http://*/*', 'file://*/*'], js: ['content.js'] }],
+        web_accessible_resources: [{ resources: ['assets/venice_sunrise_ibl.jpg'], matches: ['file://*/*'] }],
+      }),
+    );
+    const result = validateCwsZipBuffer(zip);
+    expect(result.ok).toBe(false);
+    expect(result.errors.some((e) => e.includes('content_scripts[0]'))).toBe(true);
+    expect(result.errors.some((e) => e.includes('web_accessible_resources[0]'))).toBe(true);
+  });
+
+  it('rejects nested manifest.json, source maps, dangling sourceMappingURL, and key/update_url', () => {
+    const nestedZip = buildTestZip({ 'dist/manifest.json': JSON.stringify(makeValidManifest()) });
+    expect(validateCwsZipBuffer(nestedZip).ok).toBe(false);
+
+    const mapZip = buildTestZip(
+      makeValidZipFiles(
+        { key: 'MIIBIjAN...', update_url: 'https://example.com/updates.xml' },
+        {
+          'content.js': 'console.log(1);\n//# sourceMappingURL=content.js.map\n',
+          'content.js.map': '{}',
+        },
+      ),
+    );
+    const result = validateCwsZipBuffer(mapZip);
+    expect(result.ok).toBe(false);
+    expect(result.errors.some((e) => e.includes('source map'))).toBe(true);
+    expect(result.errors.some((e) => e.includes('sourceMappingURL'))).toBe(true);
+    expect(result.errors.some((e) => e.includes('manifest.key'))).toBe(true);
+    expect(result.errors.some((e) => e.includes('manifest.update_url'))).toBe(true);
+  });
+
+  it('rejects wrong icon dimensions and external CDN references', () => {
+    const zip = buildTestZip(
+      makeValidZipFiles(
+        {},
+        {
+          'icons/icon128.png': makeMinimalPng(64, 64),
+          'background.js': 'const url = "https://cdn.jsdelivr.net/npm/foo";\n',
+        },
+      ),
+    );
+    const result = validateCwsZipBuffer(zip);
+    expect(result.ok).toBe(false);
+    expect(result.errors.some((e) => e.includes('64x64, expected 128x128'))).toBe(true);
+    expect(result.errors.some((e) => e.includes('remote CDN'))).toBe(true);
+  });
+});

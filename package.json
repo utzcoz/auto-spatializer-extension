@@ -8,6 +8,8 @@
     "download-model": "node scripts/download-model.mjs",
     "generate-icons": "node scripts/generate-icons.mjs",
     "build": "node scripts/build.mjs",
+    "build:release": "node scripts/build.mjs --no-sourcemap",
+    "verify:cws": "node scripts/verify-cws-zip.mjs",
     "lint": "biome check . && node scripts/check-line-length.mjs",
     "lint:fix": "biome check --write . && node scripts/check-line-length.mjs",
     "format": "biome format --write .",

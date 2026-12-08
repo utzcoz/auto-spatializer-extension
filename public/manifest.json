@@ -3,7 +3,7 @@
   "name": "Auto Spatializer — Local 2D to 3D WebXR",
   "version": "1.0.0",
   "incognito": "split",
-  "description": "Convert 2D web videos and images into 3D WebXR experiences using a local Depth Anything model (downloaded on first use) and optional Gemma tuning.",
+  "description": "Convert 2D web videos and images into 3D WebXR views using local ONNX depth estimation and optional Gemma tuning.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -29,7 +29,7 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*", "file://*/*"],
+      "matches": ["http://*/*", "https://*/*", "file:///*"],
       "js": ["content.js"],
       "all_frames": true,
       "match_about_blank": true,
@@ -39,7 +39,7 @@
   "web_accessible_resources": [
     {
       "resources": ["assets/venice_sunrise_ibl.jpg"],
-      "matches": ["http://*/*", "https://*/*", "file://*/*"]
+      "matches": ["http://*/*", "https://*/*"]
     }
   ]
 }
