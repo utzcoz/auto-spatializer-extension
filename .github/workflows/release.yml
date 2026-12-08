@@ -39,10 +39,16 @@ jobs:
       - name: Build production extension
         run: npm run build:release
 
-      - name: Sync dist/manifest.json version with tag
+      - name: Sync dist/manifest.json version and bundle release-notes.json with tag
         env:
           TAG: ${{ github.ref_name }}
-        run: node scripts/sync-manifest-version.mjs --manifest dist/manifest.json --tag "${TAG}"
+        run: |
+          node scripts/sync-manifest-version.mjs --manifest dist/manifest.json --tag "${TAG}"
+          node scripts/generate-release-summary.mjs \
+            --json \
+            --manifest dist/manifest.json \
+            --tag "${TAG}" \
+            --out dist/release-notes.json
 
       - name: Package & verify Chrome Web Store ZIP, signed CRX3, and checksums
         env:

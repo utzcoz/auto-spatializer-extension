@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildCwsPlainTextReleaseNotes,
+  buildReleaseNotesPayload,
   buildTagDiffNotesMarkdown,
   buildTagDiffSummaryMarkdown,
   formatCwsPlainBullets,
@@ -214,6 +215,31 @@ describe('Chrome Web Store ZIP validator', () => {
     expect(result.errors.some((e) => e.includes('64x64, expected 128x128'))).toBe(true);
     expect(result.errors.some((e) => e.includes('remote CDN'))).toBe(true);
   });
+
+  it('validates bundled release-notes.json version match and notes array', () => {
+    const goodPayload = buildReleaseNotesPayload({
+      version: '1.0.0',
+      tag: 'v1.0.0',
+      prevTag: 'v0.0.3',
+      commits: ['- chore(release): v1.0.0 (1111111)', '- Add Material 3 What’s New card (2222222)'],
+    });
+    expect(goodPayload.notes).toEqual(['Add Material 3 What’s New card']);
+
+    const validZip = buildTestZip(
+      makeValidZipFiles({}, { 'release-notes.json': JSON.stringify(goodPayload) }),
+    );
+    expect(validateCwsZipBuffer(validZip).ok).toBe(true);
+
+    const mismatchZip = buildTestZip(
+      makeValidZipFiles(
+        { version: '1.0.1' },
+        { 'release-notes.json': JSON.stringify({ version: '1.0.0', notes: ['Old'] }) },
+      ),
+    );
+    const mismatchResult = validateCwsZipBuffer(mismatchZip);
+    expect(mismatchResult.ok).toBe(false);
+    expect(mismatchResult.errors.some((e) => e.includes('does not match manifest.version'))).toBe(true);
+  });
 });
 
 describe('Tag-diff release notes & CWS summary generation', () => {
@@ -276,5 +302,35 @@ describe('Tag-diff release notes & CWS summary generation', () => {
     expect(cwsText).not.toContain('chore(release)');
     expect(cwsText).not.toContain('459fa12');
     expect(cwsText.length).toBeLessThanOrEqual(16000);
+  });
+
+  it('caps bundled popup release notes to 5 recent versions and 8 items for latest', () => {
+    const commits = Array.from({ length: 12 }, (_, i) => `- Feature ${i} (abcdef${i % 10})`);
+    const sixReleases = Array.from({ length: 6 }, (_, i) => ({
+      version: `0.0.${6 - i}`,
+      tag: `v0.0.${6 - i}`,
+      date: `2026-12-0${6 - i}`,
+      notes: i === 0 ? [commits[0], ...commits] : [`Update for v0.0.${6 - i}`],
+    }));
+    const payload = buildReleaseNotesPayload({
+      version: '0.0.6',
+      tag: 'v0.0.6',
+      commits,
+      releases: sixReleases,
+    });
+    expect(payload.version).toBe('0.0.6');
+    expect(payload.tag).toBe('v0.0.6');
+    expect(payload.notes.length).toBe(8);
+    expect(payload.notes[0]).toBe('Feature 0');
+    expect(payload.releases.length).toBe(5);
+    expect(payload.releases.map((r) => r.tag)).toEqual(['v0.0.6', 'v0.0.5', 'v0.0.4', 'v0.0.3', 'v0.0.2']);
+
+    const cwsText = buildCwsPlainTextReleaseNotes({
+      tag: 'v0.0.6',
+      releases: payload.releases,
+    });
+    expect(cwsText).toContain("What's New in v0.0.6 (2026-12-06):");
+    expect(cwsText).toContain("What's New in v0.0.2 (2026-12-02):");
+    expect(cwsText).not.toContain('v0.0.1');
   });
 });

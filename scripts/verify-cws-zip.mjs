@@ -422,6 +422,52 @@ export function validateCwsZipBuffer(zipBuffer) {
     }
   }
 
+  // Validate bundled in-extension release-notes.json when present
+  const releaseNotesBuf = fileEntries.get('release-notes.json');
+  if (releaseNotesBuf) {
+    try {
+      const notesJson = JSON.parse(releaseNotesBuf.toString('utf8'));
+      if (notesJson.version !== manifest.version) {
+        errors.push(
+          `release-notes.json version "${notesJson.version}" ` +
+            `does not match manifest.version "${manifest.version}".`,
+        );
+      }
+      if (
+        !Array.isArray(notesJson.notes) ||
+        notesJson.notes.length === 0 ||
+        notesJson.notes.some((item) => typeof item !== 'string' || item.trim().length === 0)
+      ) {
+        errors.push('release-notes.json must contain a non-empty string array in "notes".');
+      }
+      if (notesJson.releases !== undefined) {
+        if (
+          !Array.isArray(notesJson.releases) ||
+          notesJson.releases.length === 0 ||
+          notesJson.releases.length > 5
+        ) {
+          errors.push('release-notes.json "releases" must contain 1 to 5 recent version entries.');
+        } else {
+          for (const rel of notesJson.releases) {
+            if (
+              !rel ||
+              typeof rel.tag !== 'string' ||
+              rel.tag.trim().length === 0 ||
+              !Array.isArray(rel.notes) ||
+              rel.notes.length === 0
+            ) {
+              errors.push('Each entry in release-notes.json "releases" needs non-empty tag & notes.');
+              break;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`release-notes.json is not valid JSON: ${msg}`);
+    }
+  }
+
   const totalUncompressedBytes = [...fileEntries.values()].reduce((sum, b) => sum + b.length, 0);
   return {
     ok: errors.length === 0,

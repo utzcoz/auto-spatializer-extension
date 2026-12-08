@@ -1,7 +1,12 @@
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
+import {
+  buildReleaseNotesPayload,
+  collectRecentVersionReleases,
+  collectTagDiff,
+} from './generate-release-summary.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = join(ROOT, 'dist');
@@ -20,6 +25,26 @@ const REQUIRED_ORT_FILES = ['ort-wasm-simd-threaded.jsep.mjs', 'ort-wasm-simd-th
 rmSync(DIST, { recursive: true, force: true });
 mkdirSync(DIST, { recursive: true });
 cpSync(PUBLIC_DIR, DIST, { recursive: true });
+
+// Bundle recent 5 versions' tag-diff release notes into dist/release-notes.json
+// so the popup displays "What's New" automatically after extension updates.
+const manifestJson = JSON.parse(readFileSync(join(DIST, 'manifest.json'), 'utf8'));
+const targetTag = process.env.TAG || `v${manifestJson.version}`;
+const diff = collectTagDiff('HEAD', null, ROOT);
+const recentReleases = collectRecentVersionReleases({
+  targetRef: 'HEAD',
+  tag: targetTag,
+  version: manifestJson.version,
+  cwd: ROOT,
+});
+const releaseNotesPayload = buildReleaseNotesPayload({
+  version: manifestJson.version,
+  tag: targetTag,
+  prevTag: diff.prevTag,
+  commits: diff.commits,
+  releases: recentReleases,
+});
+writeFileSync(join(DIST, 'release-notes.json'), `${JSON.stringify(releaseNotesPayload, null, 2)}\n`);
 
 // Keep ONNX model weights out of dist/ — downloaded on first use and cached
 // locally in browser Cache Storage. Bundle only the active ORT JSEP runtime.

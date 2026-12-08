@@ -5,6 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const MAX_CWS_DETAILED_DESC_CHARS = 16000;
+const MAX_POPUP_RELEASE_NOTES = 8;
+const MAX_RECENT_RELEASES = 5;
+const MAX_PREV_VERSION_NOTES = 5;
 const CWS_BASE_DESCRIPTION = [
   'Turn any 2D web video, image, canvas, SVG, or CSS background into real-time stereoscopic 3D',
   'and 6DoF WebXR — 100% locally on your device without modifying host web pages.',
@@ -73,7 +76,8 @@ export function formatCwsPlainBullets(commits = []) {
       .replace(/^\s*[-*]\s*/, '')
       .replace(/\s+\([0-9a-f]{7,12}\)$/i, '')
       .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-      .replace(/[`*_]/g, '')
+      .replace(/[`*]/g, '')
+      .replace(/(^|\s)_([^_\n]+)_(?=\s|[.,!?;:]|$)/g, '$1$2')
       .trim();
     if (!text || /^chore\(release\):/i.test(text)) {
       continue;
@@ -83,14 +87,121 @@ export function formatCwsPlainBullets(commits = []) {
   return cleaned.length > 0 ? cleaned : ['- Stability and performance improvements.'];
 }
 
+function normalizeReleaseNotesList(commits, maxItems) {
+  const bullets = formatCwsPlainBullets(commits)
+    .map((line) => line.replace(/^\s*-\s*/, '').trim())
+    .filter(Boolean);
+  const deduped = [...new Set(bullets)].slice(0, maxItems);
+  return deduped.length > 0 ? deduped : ['Stability and performance improvements.'];
+}
+
 /**
- * Builds plain-text Chrome Web Store listing text (base description + What's New)
- * directly pasteable into Chrome Web Store Detailed Description (no Markdown, <= 16,000 chars).
+ * Collects up to `maxVersions` (default 5) recent version changelogs from git
+ * tag history, starting with the current target release and walking previous tags.
  */
-export function buildCwsPlainTextReleaseNotes({ tag, commits = [] }) {
+export function collectRecentVersionReleases({
+  targetRef = 'HEAD',
+  tag = '',
+  version = '',
+  maxVersions = MAX_RECENT_RELEASES,
+  cwd = process.cwd(),
+} = {}) {
+  const limit = Math.max(1, Math.min(MAX_RECENT_RELEASES, maxVersions));
+  const rawTags = runGit(['tag', '--merged', targetRef, '--sort=-creatordate'], cwd);
+  const reachableTags = rawTags
+    .split('\n')
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  const currentTag = tag.trim() || (version ? `v${version}` : reachableTags[0] || 'v1.0.0');
+  const currentVersion = version || currentTag.replace(/^v/i, '');
+  const olderTags = reachableTags.filter((t) => t !== currentTag);
+
+  const releases = [];
+  const currentPrev = olderTags[0] ?? null;
+  const currentDiff = collectTagDiff(targetRef, currentPrev, cwd);
+  const currentDate = runGit(['log', '-1', '--format=%cs', targetRef], cwd) || null;
+  releases.push({
+    version: currentVersion,
+    tag: currentTag,
+    date: currentDate,
+    prevTag: currentPrev,
+    notes: normalizeReleaseNotesList(currentDiff.commits, MAX_POPUP_RELEASE_NOTES),
+  });
+
+  for (let i = 0; i < olderTags.length && releases.length < limit; i++) {
+    const verTag = olderTags[i];
+    const prevTag = olderTags[i + 1] ?? null;
+    const diff = collectTagDiff(verTag, prevTag, cwd);
+    const date = runGit(['log', '-1', '--format=%cs', verTag], cwd) || null;
+    releases.push({
+      version: verTag.replace(/^v/i, ''),
+      tag: verTag,
+      date,
+      prevTag,
+      notes: normalizeReleaseNotesList(diff.commits, MAX_PREV_VERSION_NOTES),
+    });
+  }
+
+  return releases;
+}
+
+/**
+ * Builds the compact JSON payload bundled into `dist/release-notes.json` so
+ * the extension popup can display the recent 5 versions' "What's New" history.
+ */
+export function buildReleaseNotesPayload({ version, tag, prevTag = null, commits = [], releases = null }) {
+  const normalizedVersion = String(version || '0.0.0');
+  const normalizedTag = tag || `v${normalizedVersion}`;
+  const currentNotes = normalizeReleaseNotesList(commits, MAX_POPUP_RELEASE_NOTES);
+  const recentReleases =
+    Array.isArray(releases) && releases.length > 0
+      ? releases.slice(0, MAX_RECENT_RELEASES).map((rel, idx) => ({
+          version: String(rel.version || rel.tag?.replace(/^v/i, '') || normalizedVersion),
+          tag: String(rel.tag || `v${rel.version || normalizedVersion}`),
+          date: typeof rel.date === 'string' && rel.date ? rel.date : null,
+          notes: normalizeReleaseNotesList(
+            Array.isArray(rel.notes) ? rel.notes : [],
+            idx === 0 ? MAX_POPUP_RELEASE_NOTES : MAX_PREV_VERSION_NOTES,
+          ),
+        }))
+      : [
+          {
+            version: normalizedVersion,
+            tag: normalizedTag,
+            date: null,
+            notes: currentNotes,
+          },
+        ];
+
+  return {
+    version: normalizedVersion,
+    tag: normalizedTag,
+    prevTag: prevTag || null,
+    notes: recentReleases[0].notes,
+    releases: recentReleases,
+  };
+}
+
+/**
+ * Builds plain-text Chrome Web Store listing text (base description + recent
+ * up to 5 versions' What's New) directly pasteable into Detailed Description
+ * (no Markdown, <= 16,000 chars).
+ */
+export function buildCwsPlainTextReleaseNotes({ tag, commits = [], releases = null }) {
   const label = tag || 'Latest';
-  const bullets = formatCwsPlainBullets(commits);
-  const whatsNew = [`What's New in ${label}:`, ...bullets].join('\n');
+  let whatsNew;
+  if (Array.isArray(releases) && releases.length > 0) {
+    const sections = releases.slice(0, MAX_RECENT_RELEASES).map((rel) => {
+      const header = rel.date ? `What's New in ${rel.tag} (${rel.date}):` : `What's New in ${rel.tag}:`;
+      const items = formatCwsPlainBullets(rel.notes || []);
+      return [header, ...items].join('\n');
+    });
+    whatsNew = sections.join('\n\n');
+  } else {
+    const bullets = formatCwsPlainBullets(commits);
+    whatsNew = [`What's New in ${label}:`, ...bullets].join('\n');
+  }
   const fullListing = `${CWS_BASE_DESCRIPTION}\n\n${whatsNew}`;
   if (fullListing.length <= MAX_CWS_DETAILED_DESC_CHARS) {
     return `${fullListing}\n`;
@@ -135,11 +246,16 @@ export function buildTagDiffSummaryMarkdown({
   archiveName = null,
   zipBytes = null,
   repoSlug = null,
+  releases = null,
 }) {
   const label = tag || `v${manifest?.version ?? 'unknown'}`;
   const rangeLabel = prevTag ? `\`${prevTag}..${label}\`` : `\`${label}\``;
   const bullets = commits.length > 0 ? commits : ['- Maintenance release.'];
-  const cwsListingText = buildCwsPlainTextReleaseNotes({ tag: label, commits }).trimEnd();
+  const cwsListingText = buildCwsPlainTextReleaseNotes({
+    tag: label,
+    commits,
+    releases,
+  }).trimEnd();
 
   const sizeLabel =
     typeof zipBytes === 'number' && zipBytes > 0 ? `${(zipBytes / (1024 * 1024)).toFixed(2)} MB` : 'n/a';
@@ -191,13 +307,15 @@ function parseRepoSlug(cwd) {
 }
 
 function parseArgs(argv) {
-  const args = { summary: false, cwsText: false };
+  const args = { summary: false, cwsText: false, json: false };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--summary') {
       args.summary = true;
     } else if (token === '--cws-text') {
       args.cwsText = true;
+    } else if (token === '--json') {
+      args.json = true;
     } else if (
       token === '--tag' ||
       token === '--prev-tag' ||
@@ -221,15 +339,45 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const repoSlug = parseRepoSlug(cwd);
 
   let output;
-  if (args.cwsText) {
+  if (args.json) {
+    const manifestPath =
+      args.manifest || (fs.existsSync('dist/manifest.json') ? 'dist/manifest.json' : 'public/manifest.json');
+    const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, 'utf8')) : {};
+    const recentReleases = collectRecentVersionReleases({
+      targetRef,
+      tag: tag || `v${manifest.version || '1.0.0'}`,
+      version: manifest.version || '1.0.0',
+      cwd,
+    });
+    const payload = buildReleaseNotesPayload({
+      version: manifest.version || '1.0.0',
+      tag: tag || `v${manifest.version || '1.0.0'}`,
+      prevTag: diff.prevTag,
+      commits: diff.commits,
+      releases: recentReleases,
+    });
+    output = `${JSON.stringify(payload, null, 2)}\n`;
+  } else if (args.cwsText) {
+    const recentReleases = collectRecentVersionReleases({
+      targetRef,
+      tag: tag || targetRef,
+      cwd,
+    });
     output = buildCwsPlainTextReleaseNotes({
       tag: tag || targetRef,
       commits: diff.commits,
+      releases: recentReleases,
     });
   } else if (args.summary) {
     const manifestPath =
       args.manifest || (fs.existsSync('dist/manifest.json') ? 'dist/manifest.json' : 'public/manifest.json');
     const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, 'utf8')) : {};
+    const recentReleases = collectRecentVersionReleases({
+      targetRef,
+      tag: tag || `v${manifest.version || 'next'}`,
+      version: manifest.version || '',
+      cwd,
+    });
     const zipStat = args.zip && fs.existsSync(args.zip) ? fs.statSync(args.zip) : null;
     output = buildTagDiffSummaryMarkdown({
       tag: tag || `v${manifest.version || 'next'}`,
@@ -240,6 +388,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       archiveName: args.zip ? path.basename(args.zip) : null,
       zipBytes: zipStat ? zipStat.size : null,
       repoSlug,
+      releases: recentReleases,
     });
   } else {
     output = buildTagDiffNotesMarkdown({

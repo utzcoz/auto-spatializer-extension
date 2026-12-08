@@ -178,6 +178,96 @@
         line-height: 1.4;
         margin-top: 5px;
       }
+      details.release-card {
+        padding: 10px 14px;
+      }
+      details.release-card[data-unseen="true"] {
+        border-color: rgba(208, 188, 255, 0.48);
+        background: linear-gradient(180deg, rgba(49, 39, 77, 0.94), rgba(26, 21, 41, 0.96));
+      }
+      details.release-card summary {
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        cursor: pointer;
+        user-select: none;
+      }
+      details.release-card summary::-webkit-details-marker { display: none; }
+      .release-title {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        color: var(--m3-on-surface);
+        font-weight: 600;
+        font-size: 12.5px;
+      }
+      .release-new-pill {
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: var(--m3-primary);
+        color: var(--m3-on-primary);
+      }
+      .release-chevron {
+        color: var(--m3-on-surface-var);
+        font-size: 11px;
+        transition: transform 160ms ease;
+      }
+      details.release-card[open] .release-chevron {
+        transform: rotate(180deg);
+      }
+      .release-versions {
+        margin-top: 8px;
+        max-height: 210px;
+        overflow-y: auto;
+        padding-right: 4px;
+      }
+      .release-version-block + .release-version-block {
+        margin-top: 10px;
+        padding-top: 8px;
+        border-top: 1px solid rgba(218, 208, 238, 0.14);
+      }
+      .release-version-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 4px;
+      }
+      .release-version-tag {
+        font-size: 10.5px;
+        font-weight: 700;
+        padding: 1px 8px;
+        border-radius: 999px;
+        background: var(--m3-secondary-container);
+        color: var(--m3-on-secondary-container);
+      }
+      .release-version-date {
+        font-size: 10.5px;
+        color: #9e95b0;
+      }
+      .release-list {
+        margin: 0;
+        padding-left: 16px;
+        color: var(--m3-on-surface-var);
+        font-size: 11.5px;
+        line-height: 1.45;
+      }
+      .release-list li {
+        margin: 3px 0;
+      }
+      .release-actions {
+        display: flex;
+        justify-content: flex-end;
+        margin-top: 8px;
+      }
+      .release-actions button {
+        padding: 4px 12px;
+        font-size: 11px;
+      }
     </style>
   </head>
   <body>
@@ -185,6 +275,20 @@
       <span>Auto Spatializer 3D</span>
       <span class="badge" id="model-badge">Checking cache...</span>
     </h1>
+
+    <details class="card release-card" id="whats-new-card" hidden>
+      <summary>
+        <span class="release-title">
+          <span id="whats-new-heading">What's New</span>
+          <span class="release-new-pill" id="whats-new-badge" hidden>NEW</span>
+        </span>
+        <span class="release-chevron" aria-hidden="true">▾</span>
+      </summary>
+      <div class="release-versions" id="whats-new-list"></div>
+      <div class="release-actions" id="whats-new-actions" hidden>
+        <button type="button" class="primary" id="whats-new-dismiss">Got it</button>
+      </div>
+    </details>
 
     <div class="card">
       <div class="row">

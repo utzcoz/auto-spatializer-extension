@@ -46,6 +46,156 @@ const modelBadgeEl = document.getElementById('model-badge') as HTMLSpanElement;
 const preloadBtn = document.getElementById('preload-model') as HTMLButtonElement;
 const clearBtn = document.getElementById('clear-cache') as HTMLButtonElement;
 const incognitoStatusEl = document.getElementById('incognito-status') as HTMLDivElement | null;
+const whatsNewCardEl = document.getElementById('whats-new-card') as HTMLDetailsElement | null;
+const whatsNewHeadingEl = document.getElementById('whats-new-heading') as HTMLSpanElement | null;
+const whatsNewBadgeEl = document.getElementById('whats-new-badge') as HTMLSpanElement | null;
+const whatsNewListEl = document.getElementById('whats-new-list') as HTMLDivElement | null;
+const whatsNewActionsEl = document.getElementById('whats-new-actions') as HTMLDivElement | null;
+const whatsNewDismissBtn = document.getElementById('whats-new-dismiss') as HTMLButtonElement | null;
+
+const LAST_SEEN_RELEASE_NOTES_KEY = 'lastSeenReleaseNotesVersion';
+
+interface ReleaseVersionEntry {
+  version: string;
+  tag: string;
+  date?: string | null;
+  notes: string[];
+}
+
+interface BundledReleaseNotes {
+  version: string;
+  tag?: string;
+  notes: string[];
+  releases?: ReleaseVersionEntry[];
+}
+
+async function initWhatsNewCard(): Promise<void> {
+  if (!whatsNewCardEl || !whatsNewHeadingEl || !whatsNewListEl) {
+    return;
+  }
+  let payload: BundledReleaseNotes | null = null;
+  try {
+    const url = chrome.runtime?.getURL?.('release-notes.json');
+    if (!url) {
+      return;
+    }
+    const res = await fetch(url);
+    if (!res.ok) {
+      return;
+    }
+    const parsed = (await res.json()) as Partial<BundledReleaseNotes>;
+    if (typeof parsed.version === 'string' && Array.isArray(parsed.notes) && parsed.notes.length > 0) {
+      const parsedReleases = Array.isArray(parsed.releases)
+        ? parsed.releases
+            .filter(
+              (rel): rel is ReleaseVersionEntry =>
+                !!rel && typeof rel.tag === 'string' && Array.isArray(rel.notes) && rel.notes.length > 0,
+            )
+            .slice(0, 5)
+        : undefined;
+      payload = {
+        version: parsed.version,
+        tag: typeof parsed.tag === 'string' ? parsed.tag : undefined,
+        notes: parsed.notes.filter((item): item is string => typeof item === 'string' && item.length > 0),
+        releases: parsedReleases,
+      };
+    }
+  } catch {
+    return;
+  }
+  if (!payload || payload.notes.length === 0) {
+    return;
+  }
+
+  const label = payload.tag || `v${payload.version}`;
+  const releases: ReleaseVersionEntry[] =
+    payload.releases && payload.releases.length > 0
+      ? payload.releases
+      : [{ version: payload.version, tag: label, date: null, notes: payload.notes }];
+
+  whatsNewHeadingEl.textContent = `What's New in ${label}`;
+  whatsNewListEl.textContent = '';
+  for (let idx = 0; idx < releases.length; idx++) {
+    const rel = releases[idx];
+    const block = document.createElement('div');
+    block.className = 'release-version-block';
+
+    if (releases.length > 1 || rel.date) {
+      const meta = document.createElement('div');
+      meta.className = 'release-version-meta';
+      const tagPill = document.createElement('span');
+      tagPill.className = 'release-version-tag';
+      tagPill.textContent = idx === 0 ? `${rel.tag} · Current` : rel.tag;
+      meta.appendChild(tagPill);
+      if (rel.date) {
+        const dateEl = document.createElement('span');
+        dateEl.className = 'release-version-date';
+        dateEl.textContent = rel.date;
+        meta.appendChild(dateEl);
+      }
+      block.appendChild(meta);
+    }
+
+    const ul = document.createElement('ul');
+    ul.className = 'release-list';
+    for (const note of rel.notes) {
+      const li = document.createElement('li');
+      li.textContent = note;
+      ul.appendChild(li);
+    }
+    block.appendChild(ul);
+    whatsNewListEl.appendChild(block);
+  }
+
+  let lastSeen = '';
+  try {
+    const stored = await chrome.storage?.local?.get?.(LAST_SEEN_RELEASE_NOTES_KEY);
+    if (typeof stored?.[LAST_SEEN_RELEASE_NOTES_KEY] === 'string') {
+      lastSeen = stored[LAST_SEEN_RELEASE_NOTES_KEY];
+    }
+  } catch {
+    lastSeen = '';
+  }
+
+  const markSeen = () => {
+    if (!payload) {
+      return;
+    }
+    whatsNewCardEl.dataset.unseen = 'false';
+    if (whatsNewBadgeEl) {
+      whatsNewBadgeEl.hidden = true;
+    }
+    if (whatsNewActionsEl) {
+      whatsNewActionsEl.hidden = true;
+    }
+    try {
+      void chrome.storage?.local?.set?.({ [LAST_SEEN_RELEASE_NOTES_KEY]: payload.version });
+    } catch {
+      // Ignore storage write failure in restricted contexts.
+    }
+  };
+
+  const unseen = lastSeen !== payload.version;
+  whatsNewCardEl.hidden = false;
+  whatsNewCardEl.dataset.unseen = unseen ? 'true' : 'false';
+  whatsNewCardEl.open = unseen;
+  if (whatsNewBadgeEl) {
+    whatsNewBadgeEl.hidden = !unseen;
+  }
+  if (whatsNewActionsEl) {
+    whatsNewActionsEl.hidden = !unseen;
+  }
+
+  whatsNewDismissBtn?.addEventListener('click', () => {
+    markSeen();
+    whatsNewCardEl.open = false;
+  });
+  whatsNewCardEl.addEventListener('toggle', () => {
+    if (!whatsNewCardEl.open && whatsNewCardEl.dataset.unseen === 'true') {
+      markSeen();
+    }
+  });
+}
 
 function updateModelHeadings(): void {
   const depthSpec = getDepthModelSpec((depthModelEl?.value ?? DEFAULT_DEPTH_MODEL_ID) as DepthModelId);
@@ -214,7 +364,7 @@ async function init(): Promise<void> {
     });
   }
 
-  await refreshModelStatus();
+  await Promise.all([refreshModelStatus(), initWhatsNewCard()]);
 }
 
 void init();
