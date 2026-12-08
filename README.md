@@ -217,10 +217,12 @@ Cut a release with **one final version-bump commit** (with curated `- ...` relea
 1. **Bump version (Chrome Web Store format: 1–4 integers `0..65535`, non-zero):**
    - Run `npm version X.Y.Z --no-git-tag-version` (updates [`package.json`](package.json) and `package-lock.json`).
    - Update `"version": "X.Y.Z"` in [`public/manifest.json`](public/manifest.json).
-2. **Draft & review release notes (optional AI agent helper):**
-   - Auto-draft polished bullets via your local agent CLI (`agy` / `claude` / `RELEASE_NOTES_AGENT_CMD`):
+2. **Draft & review release notes (optional `agy` agent helper):**
+   - Auto-draft polished bullets via `agy` (or select another CLI via `--agent "<cmd>"` / `RELEASE_NOTES_AGENT_CMD`):
      ```bash
      npm run release:notes:agent -- --tag vX.Y.Z --out /tmp/release-msg.txt
+     # Or explicitly select agy / custom CLI:
+     npm run release:notes:agent -- --agent agy --tag vX.Y.Z --out /tmp/release-msg.txt
      # Or print only the diff prompt for an active agent session:
      npm run release:notes:prompt -- --tag vX.Y.Z
      ```

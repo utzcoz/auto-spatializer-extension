@@ -230,52 +230,40 @@ export function parseAgentBulletOutput(rawOutput) {
 
 /**
  * Resolves the agent CLI invocation for `--agent [spec]`.
- * Supports `auto` (checks `RELEASE_NOTES_AGENT_CMD`, then `agy`, `claude`, `gemini`),
- * preset names (`agy`, `claude`, `gemini`), or custom command strings.
+ * Built-in preset supports `agy` (`--agent` / `--agent agy`), and also allows
+ * selecting a custom agent CLI via `--agent "<command>"` or `RELEASE_NOTES_AGENT_CMD`.
  */
-export function resolveAgentInvocation(agentSpec = 'auto', existsFn = commandExists) {
-  const spec = typeof agentSpec === 'string' && agentSpec.trim().length > 0 ? agentSpec.trim() : 'auto';
+export function resolveAgentInvocation(agentSpec = 'agy', existsFn = commandExists) {
+  const spec = typeof agentSpec === 'string' && agentSpec.trim().length > 0 ? agentSpec.trim() : 'agy';
   const envCmd = process.env.RELEASE_NOTES_AGENT_CMD?.trim();
 
-  if (spec === 'auto') {
-    if (envCmd) {
+  if (spec === 'auto' || spec === 'agy') {
+    if (spec === 'auto' && envCmd) {
       const parts = envCmd.split(/\s+/).filter(Boolean);
       return { cmd: parts[0], args: parts.slice(1) };
     }
     if (existsFn('agy')) {
       return { cmd: 'agy', args: ['-p', '--disable-slash-commands', '--output-format', 'text'] };
     }
-    if (existsFn('claude')) {
-      return { cmd: 'claude', args: ['-p'] };
-    }
-    if (existsFn('gemini')) {
-      return { cmd: 'gemini', args: ['-p'] };
-    }
     return null;
   }
 
-  if (spec === 'agy') {
-    return { cmd: 'agy', args: ['-p', '--disable-slash-commands', '--output-format', 'text'] };
-  }
-  if (spec === 'claude') {
-    return { cmd: 'claude', args: ['-p'] };
-  }
-  if (spec === 'gemini') {
-    return { cmd: 'gemini', args: ['-p'] };
-  }
   const parts = spec.split(/\s+/).filter(Boolean);
-  return parts.length > 0 ? { cmd: parts[0], args: parts.slice(1) } : null;
+  if (parts.length === 0) {
+    return null;
+  }
+  return existsFn(parts[0]) ? { cmd: parts[0], args: parts.slice(1) } : null;
 }
 
 /**
  * Invokes the resolved agent CLI with the release prompt and returns sanitized bullets.
  */
-export function generateNotesWithAgent(prompt, agentSpec = 'auto', cwd = process.cwd()) {
+export function generateNotesWithAgent(prompt, agentSpec = 'agy', cwd = process.cwd()) {
   const invocation = resolveAgentInvocation(agentSpec);
   if (!invocation) {
     throw new Error(
-      'No agent CLI found (tried RELEASE_NOTES_AGENT_CMD, agy, claude, gemini). ' +
-        'Use --agent-prompt to inspect the prompt or set --agent "<command>".',
+      `Agent CLI "${agentSpec}" not found (built-in preset: agy). ` +
+        'Install agy, pass --agent "<command>", set RELEASE_NOTES_AGENT_CMD, or use --agent-prompt.',
     );
   }
   const stdout = execFileSync(invocation.cmd, [...invocation.args, prompt], {

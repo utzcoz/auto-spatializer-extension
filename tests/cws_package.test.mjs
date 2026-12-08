@@ -381,14 +381,16 @@ describe('Tag-diff release notes & CWS summary generation', () => {
       cmd: 'agy',
       args: ['-p', '--disable-slash-commands', '--output-format', 'text'],
     });
-    expect(resolveAgentInvocation('auto', (c) => c === 'claude')).toEqual({
-      cmd: 'claude',
-      args: ['-p'],
+    expect(resolveAgentInvocation('agy', (c) => c === 'agy')).toEqual({
+      cmd: 'agy',
+      args: ['-p', '--disable-slash-commands', '--output-format', 'text'],
     });
-    expect(resolveAgentInvocation('my-agent --fast')).toEqual({
+    expect(resolveAgentInvocation('auto', () => false)).toBeNull();
+    expect(resolveAgentInvocation('my-agent --fast', (c) => c === 'my-agent')).toEqual({
       cmd: 'my-agent',
       args: ['--fast'],
     });
+    expect(resolveAgentInvocation('missing-agent', () => false)).toBeNull();
     expect(buildReleaseCommitMessage({ tag: 'v0.0.4', bullets: parsed })).toBe(
       'chore(release): v0.0.4\n\n- Material 3 UI polish\n- Faster WebXR rendering\n',
     );
