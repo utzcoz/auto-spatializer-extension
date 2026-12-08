@@ -10,10 +10,13 @@ import {
   buildReleaseNotesPayload,
   buildTagDiffNotesMarkdown,
   buildTagDiffSummaryMarkdown,
+  buildVersionReleaseNoteMarkdown,
   collectRecentVersionReleases,
+  findVersionReleaseNoteFile,
   formatCwsPlainBullets,
   parseAgentBulletOutput,
   parseCuratedBulletLines,
+  readVersionReleaseNoteFile,
   resolveAgentInvocation,
 } from '../scripts/generate-release-summary.mjs';
 import { isValidCwsVersion, syncManifestVersionObject } from '../scripts/sync-manifest-version.mjs';
@@ -443,6 +446,71 @@ describe('Tag-diff release notes & CWS summary generation', () => {
       expect(releases[0].notes).toEqual(['Annotated tag curated note']);
       expect(releases[1].notes).toEqual(['Curated commit body highlight']);
       expect(releases[2].notes).toEqual(['Initial raw commit']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('matches per-version release-notes/<version>*.md by version prefix without false matches', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-release-files-'));
+    try {
+      const notesDir = path.join(dir, 'release-notes');
+      fs.mkdirSync(notesDir, { recursive: true });
+      fs.writeFileSync(path.join(notesDir, 'v0.0.40.md'), '## v0.0.40\n\n- Wrong version\n');
+      expect(findVersionReleaseNoteFile({ tag: 'v0.0.4', cwd: dir })).toBeNull();
+
+      const prefixedPath = path.join(notesDir, '0.0.4-highlights.md');
+      fs.writeFileSync(prefixedPath, '## v0.0.4\n\n- Prefixed file note\n');
+      expect(findVersionReleaseNoteFile({ tag: 'v0.0.4', cwd: dir })).toBe(prefixedPath);
+
+      const exactPath = path.join(notesDir, 'v0.0.4.md');
+      fs.writeFileSync(
+        exactPath,
+        buildVersionReleaseNoteMarkdown({
+          tag: 'v0.0.4',
+          bullets: ['- Exact version file highlight'],
+        }),
+      );
+      expect(findVersionReleaseNoteFile({ tag: 'v0.0.4', cwd: dir })).toBe(exactPath);
+      const read = readVersionReleaseNoteFile({ tag: 'v0.0.4', cwd: dir });
+      expect(read?.bullets).toEqual(['- Exact version file highlight']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers per-version release-notes file over annotated tag and raw commits', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-release-priority-'));
+    const git = (args) =>
+      execFileSync('git', args, {
+        cwd: dir,
+        stdio: 'ignore',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+      });
+    try {
+      git(['init']);
+      fs.mkdirSync(path.join(dir, 'release-notes'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'release-notes', 'v0.0.4.md'),
+        '## v0.0.4\n\n- File-curated highlight\n',
+      );
+      git(['add', 'release-notes/v0.0.4.md']);
+      git(['commit', '-m', 'chore(release): v0.0.4\n\n- Commit body fallback']);
+      git(['tag', '-a', 'v0.0.4', '-m', 'Release v0.0.4\n\n- Tag fallback']);
+
+      const releases = collectRecentVersionReleases({
+        targetRef: 'v0.0.4',
+        tag: 'v0.0.4',
+        version: '0.0.4',
+        cwd: dir,
+      });
+      expect(releases[0].notes).toEqual(['File-curated highlight']);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

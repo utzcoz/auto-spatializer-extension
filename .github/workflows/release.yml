@@ -46,6 +46,7 @@ jobs:
           node scripts/sync-manifest-version.mjs --manifest dist/manifest.json --tag "${TAG}"
           node scripts/generate-release-summary.mjs \
             --json \
+            --require-version-file \
             --manifest dist/manifest.json \
             --tag "${TAG}" \
             --out dist/release-notes.json
@@ -72,20 +73,23 @@ jobs:
           echo "CRX_NAME=${CRX_NAME}" >> "$GITHUB_ENV"
           ls -lh "release/${ARCHIVE_NAME}" "release/${CRX_NAME}" release/SHA256SUMS.txt
 
-      - name: Generate release notes & CWS summary from version/tag diff
+      - name: Generate release notes & CWS summary from version-prefixed release note file
         env:
           TAG: ${{ github.ref_name }}
         run: |
           node scripts/generate-release-summary.mjs \
+            --require-version-file \
             --tag "${TAG}" \
             --out release/RELEASE_NOTES.md
           node scripts/generate-release-summary.mjs \
             --cws-text \
+            --require-version-file \
             --tag "${TAG}" \
             --out release/CWS_RELEASE_NOTES.txt
           cat release/RELEASE_NOTES.md
           node scripts/generate-release-summary.mjs \
             --summary \
+            --require-version-file \
             --manifest dist/manifest.json \
             --tag "${TAG}" \
             --zip "release/${ARCHIVE_NAME}" >> "$GITHUB_STEP_SUMMARY"

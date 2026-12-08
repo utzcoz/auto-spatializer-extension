@@ -9,6 +9,7 @@ const MAX_POPUP_RELEASE_NOTES = 8;
 const MAX_RECENT_RELEASES = 5;
 const MAX_PREV_VERSION_NOTES = 5;
 const AGENT_TIMEOUT_MS = 90000;
+const DEFAULT_RELEASE_NOTES_DIR = 'release-notes';
 
 const CWS_BASE_DESCRIPTION = [
   'Turn any 2D web video, image, canvas, SVG, or CSS background into real-time stereoscopic 3D',
@@ -80,12 +81,97 @@ export function parseCuratedBulletLines(messageText) {
 }
 
 /**
- * Reads curated release notes for `tag`/`targetRef` with priority:
- *   1) Annotated git tag message (`refs/tags/<tag>`)
- *   2) Target commit message body (`git log -1 --format=%b <ref>`)
- * Returns `{ source, bullets }` or `null` when no curated bullets are found.
+ * Finds a per-version release note file inside `notesDir` whose filename uses
+ * the version/tag as its prefix (e.g. `v0.0.4.md`, `0.0.4.md`, `v0.0.4-notes.md`).
+ * Ensures `v0.0.4` does not falsely match `v0.0.40.md`.
  */
-export function readCuratedNotesFromGit({ tag = '', targetRef = 'HEAD', cwd = process.cwd() } = {}) {
+export function findVersionReleaseNoteFile({
+  tag = '',
+  version = '',
+  notesDir = DEFAULT_RELEASE_NOTES_DIR,
+  cwd = process.cwd(),
+} = {}) {
+  const absDir = path.isAbsolute(notesDir) ? notesDir : path.join(cwd, notesDir);
+  if (!fs.existsSync(absDir)) {
+    return null;
+  }
+  const raw = (tag || version || '').trim();
+  if (!raw) {
+    return null;
+  }
+  const bare = raw.replace(/^v/i, '');
+  const prefixes = [...new Set([raw, `v${bare}`, bare])].map((p) => p.toLowerCase());
+  const entries = fs
+    .readdirSync(absDir)
+    .filter((name) => /\.(?:md|txt)$/i.test(name))
+    .sort();
+
+  let fallbackMatch = null;
+  for (const name of entries) {
+    const stem = name.replace(/\.(?:md|txt)$/i, '').toLowerCase();
+    for (const prefix of prefixes) {
+      if (stem === prefix) {
+        return path.join(absDir, name);
+      }
+      if (!fallbackMatch && stem.startsWith(prefix) && /^[-_.]/.test(stem.slice(prefix.length))) {
+        fallbackMatch = path.join(absDir, name);
+      }
+    }
+  }
+  return fallbackMatch;
+}
+
+/**
+ * Reads curated bullets from a per-version `release-notes/<version>*.md` file.
+ * Returns `{ source: 'file', filePath, bullets }` or `null`.
+ */
+export function readVersionReleaseNoteFile({
+  tag = '',
+  version = '',
+  notesDir = DEFAULT_RELEASE_NOTES_DIR,
+  cwd = process.cwd(),
+} = {}) {
+  const filePath = findVersionReleaseNoteFile({ tag, version, notesDir, cwd });
+  if (!filePath) {
+    return null;
+  }
+  const content = fs.readFileSync(filePath, 'utf8');
+  const bullets = parseCuratedBulletLines(content);
+  if (bullets.length === 0) {
+    return null;
+  }
+  return { source: 'file', filePath, bullets };
+}
+
+/**
+ * Formats a standalone per-version release note file (`release-notes/<version>.md`)
+ * using ONLY the version prefix heading and clean `- ...` bullets.
+ */
+export function buildVersionReleaseNoteMarkdown({ tag, bullets = [] }) {
+  const label = tag || 'v1.0.0';
+  const cleanBullets = formatCwsPlainBullets(bullets);
+  return `## ${label}\n\n${cleanBullets.join('\n')}\n`;
+}
+
+/**
+ * Reads curated release notes for `tag`/`targetRef` with priority:
+ *   1) Per-version file in `release-notes/` matching version prefix (e.g. `v0.0.4.md`)
+ *   2) Annotated git tag message (`refs/tags/<tag>`)
+ *   3) Target commit message body (`git log -1 --format=%b <ref>`)
+ * Returns `{ source, bullets, filePath? }` or `null` when none are found.
+ */
+export function readCuratedNotesFromGit({
+  tag = '',
+  version = '',
+  targetRef = 'HEAD',
+  notesDir = DEFAULT_RELEASE_NOTES_DIR,
+  cwd = process.cwd(),
+} = {}) {
+  const fromFile = readVersionReleaseNoteFile({ tag, version, notesDir, cwd });
+  if (fromFile) {
+    return fromFile;
+  }
+
   const trimmedTag = typeof tag === 'string' ? tag.trim() : '';
   if (trimmedTag) {
     const objType = runGit(['for-each-ref', '--format=%(objecttype)', `refs/tags/${trimmedTag}`], cwd);
@@ -305,6 +391,7 @@ export function collectRecentVersionReleases({
   version = '',
   maxVersions = MAX_RECENT_RELEASES,
   curatedCurrentBullets = null,
+  notesDir = DEFAULT_RELEASE_NOTES_DIR,
   cwd = process.cwd(),
 } = {}) {
   const limit = Math.max(1, Math.min(MAX_RECENT_RELEASES, maxVersions));
@@ -327,7 +414,13 @@ export function collectRecentVersionReleases({
   const currentCurated =
     Array.isArray(curatedCurrentBullets) && curatedCurrentBullets.length > 0
       ? { source: 'agent', bullets: curatedCurrentBullets }
-      : readCuratedNotesFromGit({ tag: currentTag, targetRef, cwd });
+      : readCuratedNotesFromGit({
+          tag: currentTag,
+          version: currentVersion,
+          targetRef,
+          notesDir,
+          cwd,
+        });
   const currentDate = runGit(['log', '-1', '--format=%cs', targetRef], cwd) || null;
   releases.push({
     version: currentVersion,
@@ -344,7 +437,13 @@ export function collectRecentVersionReleases({
     const verTag = olderTags[i];
     const prevTag = olderTags[i + 1] ?? null;
     const diff = collectTagDiff(verTag, prevTag, cwd);
-    const curated = readCuratedNotesFromGit({ tag: verTag, targetRef: verTag, cwd });
+    const curated = readCuratedNotesFromGit({
+      tag: verTag,
+      version: verTag.replace(/^v/i, ''),
+      targetRef: verTag,
+      notesDir,
+      cwd,
+    });
     const date = runGit(['log', '-1', '--format=%cs', verTag], cwd) || null;
     releases.push({
       version: verTag.replace(/^v/i, ''),
@@ -535,6 +634,9 @@ function parseArgs(argv) {
     agent: null,
     agentPrompt: false,
     commitMsg: false,
+    writeVersionNote: false,
+    requireVersionFile: false,
+    notesDir: DEFAULT_RELEASE_NOTES_DIR,
   };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -548,6 +650,10 @@ function parseArgs(argv) {
       args.agentPrompt = true;
     } else if (token === '--commit-msg') {
       args.commitMsg = true;
+    } else if (token === '--write-version-note') {
+      args.writeVersionNote = true;
+    } else if (token === '--require-version-file') {
+      args.requireVersionFile = true;
     } else if (token === '--agent') {
       const next = argv[i + 1];
       if (next && !next.startsWith('-')) {
@@ -556,6 +662,8 @@ function parseArgs(argv) {
       } else {
         args.agent = 'auto';
       }
+    } else if (token === '--notes-dir') {
+      args.notesDir = argv[++i];
     } else if (
       token === '--tag' ||
       token === '--prev-tag' ||
@@ -577,6 +685,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const targetRef = args.ref || (tag && runGit(['rev-parse', '-q', '--verify', tag], cwd) ? tag : 'HEAD');
   const diff = collectTagDiff(targetRef, args['prev-tag'] || null, cwd);
   const repoSlug = parseRepoSlug(cwd);
+  const notesDir = args.notesDir || DEFAULT_RELEASE_NOTES_DIR;
 
   if (args.agentPrompt) {
     const prompt = buildAgentReleasePrompt({
@@ -609,11 +718,31 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 
   const gitCurated = agentBullets
     ? { source: 'agent', bullets: agentBullets }
-    : readCuratedNotesFromGit({ tag, targetRef, cwd });
+    : readCuratedNotesFromGit({ tag, targetRef, notesDir, cwd });
+  if (args.requireVersionFile && gitCurated?.source !== 'file') {
+    const label = tag || targetRef;
+    throw new Error(
+      `Missing generated release note file for "${label}" in ${notesDir}/ ` +
+        `(expected filename prefixed with "${label}" or "${label.replace(/^v/i, '')}"). ` +
+        `Generate it before tagging: npm run release:notes:agent -- --tag ${label}`,
+    );
+  }
   const activeBullets = gitCurated ? gitCurated.bullets : diff.commits;
 
   let output;
-  if (args.commitMsg) {
+  let outPath = args.out || null;
+  if (args.writeVersionNote) {
+    if (!tag) {
+      throw new Error('Missing --tag <vX.Y.Z> for --write-version-note.');
+    }
+    output = buildVersionReleaseNoteMarkdown({
+      tag,
+      bullets: activeBullets,
+    });
+    if (!outPath) {
+      outPath = path.join(notesDir, `${tag}.md`);
+    }
+  } else if (args.commitMsg) {
     output = buildReleaseCommitMessage({
       tag: tag || 'v1.0.0',
       bullets: activeBullets,
@@ -627,6 +756,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       tag: tag || `v${manifest.version || '1.0.0'}`,
       version: manifest.version || '1.0.0',
       curatedCurrentBullets: agentBullets,
+      notesDir,
       cwd,
     });
     const payload = buildReleaseNotesPayload({
@@ -642,6 +772,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       targetRef,
       tag: tag || targetRef,
       curatedCurrentBullets: agentBullets,
+      notesDir,
       cwd,
     });
     output = buildCwsPlainTextReleaseNotes({
@@ -658,6 +789,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       tag: tag || `v${manifest.version || 'next'}`,
       version: manifest.version || '',
       curatedCurrentBullets: agentBullets,
+      notesDir,
       cwd,
     });
     const zipStat = args.zip && fs.existsSync(args.zip) ? fs.statSync(args.zip) : null;
@@ -672,6 +804,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       repoSlug,
       releases: recentReleases,
     });
+  } else if (gitCurated?.source === 'file') {
+    // Release job uses the generated per-version file with version as prefix only.
+    output = buildVersionReleaseNoteMarkdown({
+      tag: tag || targetRef,
+      bullets: gitCurated.bullets,
+    });
   } else {
     output = buildTagDiffNotesMarkdown({
       tag: tag || targetRef,
@@ -682,9 +820,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     });
   }
 
-  if (args.out) {
-    fs.mkdirSync(path.dirname(path.resolve(args.out)), { recursive: true });
-    fs.writeFileSync(args.out, output);
+  if (outPath) {
+    fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+    fs.writeFileSync(outPath, output);
+    if (args.writeVersionNote) {
+      console.log(`Generated version release note: ${outPath}`);
+    }
   } else {
     process.stdout.write(output);
   }
