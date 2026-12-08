@@ -21,6 +21,7 @@
     <a href="#platform--webxr-support">Platforms</a> &middot;
     <a href="#perfetto-tracing--profiling">Perfetto</a> &middot;
     <a href="#verification--benchmarks">Benchmarks</a> &middot;
+    <a href="#release-process">Release</a> &middot;
     <a href="#security--privacy">Security</a> &middot;
     <a href="#license">License</a> &middot;
     <a href="ARCHITECTURE.md">Architecture</a>
@@ -149,7 +150,7 @@ Opt-in cross-process `blink.user_timing` tracing with **zero overhead when disab
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**, **8-gate Objective Eval (`97.8/100 A+`, 5/8 at `100/100`)**. |
+| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build:release` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **CWS ZIP check** (`verify:cws`), **16 Vitest suites (91 tests)**, **8-gate Objective Eval (`97.8/100 A+`, 5/8 at `100/100`)**. |
 | **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.3/100 A`**, 38% tear/silhouette weight): `100` stereo, `100` ghost/cut (`0.000` wake/cut ghost), `99.8` SR, `99.1` SBS GPU (`1.079` confetti), `96.8/96.1` orbit silhouettes, `0.778` video interior tear. |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Sub-pixel center-eye linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (media patterns, stereo modes, WebXR, mobile) + [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (UI, Incognito, audio, video continuity). |
@@ -209,6 +210,37 @@ npm run bench:sr             # Runs H.264 CRF-26 480p -> 720p/1080p quality & sp
 
 ---
 
+## Release Process
+
+Cut a release with **one final release commit** that bumps the version and records release notes, then push a matching `vX.Y.Z` tag:
+
+1. **Bump version (Chrome Web Store format: 1–4 integers `0..65535`, non-zero):**
+   - Run `npm version X.Y.Z --no-git-tag-version` (updates [`package.json`](package.json) and `package-lock.json`).
+   - Update `"version": "X.Y.Z"` in [`public/manifest.json`](public/manifest.json).
+2. **Update release notes in [`CHANGELOG.md`](CHANGELOG.md):**
+   - Move items from `## [Unreleased]` into a new `## [vX.Y.Z] - YYYY-MM-DD` section.
+3. **Verify locally (optional sanity check):**
+   ```bash
+   npm run lint && npm run typecheck && npm test && npm run build:release
+   (cd dist && zip -r -9 /tmp/cws-check.zip . -x '*.map' '*.DS_Store' '__MACOSX/*' 'Thumbs.db')
+   npm run verify:cws -- /tmp/cws-check.zip && rm -f /tmp/cws-check.zip
+   ```
+4. **Commit, tag, and push:**
+   ```bash
+   git add package.json package-lock.json public/manifest.json CHANGELOG.md
+   git commit -m "chore(release): vX.Y.Z"
+   git tag vX.Y.Z
+   git push origin main --tags
+   ```
+5. **Automated GitHub Release ([`.github/workflows/release.yml`](.github/workflows/release.yml)):**
+   - Runs lint, typecheck, unit tests, and `npm run build:release` (no `.map` files, no `sourceMappingURL`, trimmed JSEP ORT runtime `~8.6 MB`).
+   - Syncs `dist/manifest.json` version from the tag (`scripts/sync-manifest-version.mjs`), validates Chrome Web Store ZIP compliance (`scripts/verify-cws-zip.mjs`), signs `.crx` (`CRX_PRIVATE_KEY` secret), and computes `SHA256SUMS.txt`.
+   - Publishes the GitHub Release using the matching `CHANGELOG.md` section (falling back to GitHub auto-generated notes if absent).
+6. **Upload to Chrome Web Store:**
+   - Download `auto-spatializer-extension-vX.Y.Z.zip` from the GitHub Release assets and upload it directly in the Chrome Web Store Developer Dashboard.
+
+---
+
 ## Security & Privacy
 
 - **100% local:** All frames and depth maps stay on-device with zero telemetry.
@@ -223,7 +255,7 @@ npm run bench:sr             # Runs H.264 CRF-26 480p -> 720p/1080p quality & sp
 ```text
 auto-spatializer-extension/
 ├── public/                 # MV3 manifest, venice_sunrise_ibl.jpg (+ .license), popup/offscreen/viewer HTML, icons
-├── scripts/                # Build, line-length lint, CRX3 packer, IBL & benchmark model setup scripts
+├── scripts/                # Build, lint, CWS ZIP verifier, version sync, release notes, CRX3 packer, benchmarks
 ├── src/
 │   ├── background/         # Offscreen lifecycle, CORS proxy, tabCapture/crop fallback, video resume, audio sync
 │   ├── content/            # MediaDetector, DomVisibility, FrameSource, VideoController, SpatialAudio, Overlay
@@ -234,8 +266,9 @@ auto-spatializer-extension/
 ├── tests/
 │   ├── bench/              # CPU/Chrome micro-benchmarks, VR depth benchmark, 480p SR benchmark
 │   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & 480p SR E2E, Pixel & Perfetto E2E
-│   └── *.test.ts           # 15 Vitest unit test suites (81 tests)
+│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (91 tests)
 ├── ARCHITECTURE.md         # Diagrams, shader passes, stereo math, and subsystem reference
+├── CHANGELOG.md            # Per-version updates & GitHub Release notes source
 ├── LICENSE                 # MIT License
 └── README.md
 ```

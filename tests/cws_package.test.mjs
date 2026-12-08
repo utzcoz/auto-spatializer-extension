@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { extractReleaseNotesFromChangelog } from '../scripts/extract-release-notes.mjs';
 import { isValidCwsVersion, syncManifestVersionObject } from '../scripts/sync-manifest-version.mjs';
 import { validateCwsZipBuffer } from '../scripts/verify-cws-zip.mjs';
 
@@ -207,5 +208,36 @@ describe('Chrome Web Store ZIP validator', () => {
     expect(result.ok).toBe(false);
     expect(result.errors.some((e) => e.includes('64x64, expected 128x128'))).toBe(true);
     expect(result.errors.some((e) => e.includes('remote CDN'))).toBe(true);
+  });
+});
+
+describe('CHANGELOG release notes extraction', () => {
+  const sampleChangelog = [
+    '# Changelog',
+    '',
+    '## [Unreleased]',
+    '- Upcoming item',
+    '',
+    '## [v0.0.4] - 2026-12-09',
+    '- Material 3 Expressive UI refresh',
+    '- Chrome Web Store ZIP validation gate',
+    '',
+    '## [0.0.3] - 2026-12-08',
+    '- Older release note',
+  ].join('\n');
+
+  it('extracts matching version section with or without leading v prefix', () => {
+    expect(extractReleaseNotesFromChangelog(sampleChangelog, 'v0.0.4')).toBe(
+      '- Material 3 Expressive UI refresh\n- Chrome Web Store ZIP validation gate',
+    );
+    expect(extractReleaseNotesFromChangelog(sampleChangelog, '0.0.4')).toBe(
+      '- Material 3 Expressive UI refresh\n- Chrome Web Store ZIP validation gate',
+    );
+    expect(extractReleaseNotesFromChangelog(sampleChangelog, 'v0.0.3')).toBe('- Older release note');
+  });
+
+  it('returns null when tag section is absent or empty', () => {
+    expect(extractReleaseNotesFromChangelog(sampleChangelog, 'v9.9.9')).toBeNull();
+    expect(extractReleaseNotesFromChangelog('## [v1.0.0]\n\n## [v0.9.0]\n- Old', 'v1.0.0')).toBeNull();
   });
 });

@@ -66,38 +66,45 @@ jobs:
           echo "CRX_NAME=${CRX_NAME}" >> "$GITHUB_ENV"
           ls -lh "release/${ARCHIVE_NAME}" "release/${CRX_NAME}" release/SHA256SUMS.txt
 
-      - name: Generate default release notes summary
+      - name: Generate release notes (CHANGELOG.md first, fallback to GitHub auto-notes)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
-          AUTO_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-            -f tag_name="${TAG}" \
-            -f target_commitish="${GITHUB_SHA}" \
-            --jq '.body' 2>/dev/null || true)"
-
-          if printf '%s\n' "${AUTO_NOTES}" | grep -q "^## What's Changed"; then
-            printf '%s\n' "${AUTO_NOTES}" > release/RELEASE_NOTES.md
+          if node scripts/extract-release-notes.mjs \
+            --changelog CHANGELOG.md \
+            --tag "${TAG}" \
+            --out release/RELEASE_NOTES.md; then
+            echo "Using release notes from CHANGELOG.md for ${TAG}."
           else
-            if [ -n "${PREV_TAG}" ]; then
-              COMMITS="$(git log "${PREV_TAG}..${TAG}" --no-merges --pretty=format:"- %s (%h)")"
-              if [ -z "${COMMITS}" ]; then
-                COMMITS="$(git log "${PREV_TAG}..${TAG}" --pretty=format:"- %s (%h)")"
-              fi
+            PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+            AUTO_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${TAG}" \
+              -f target_commitish="${GITHUB_SHA}" \
+              --jq '.body' 2>/dev/null || true)"
+
+            if printf '%s\n' "${AUTO_NOTES}" | grep -q "^## What's Changed"; then
+              printf '%s\n' "${AUTO_NOTES}" > release/RELEASE_NOTES.md
             else
-              COMMITS="$(git log "${TAG}" -n 50 --no-merges --pretty=format:"- %s (%h)")"
+              if [ -n "${PREV_TAG}" ]; then
+                COMMITS="$(git log "${PREV_TAG}..${TAG}" --no-merges --pretty=format:"- %s (%h)")"
+                if [ -z "${COMMITS}" ]; then
+                  COMMITS="$(git log "${PREV_TAG}..${TAG}" --pretty=format:"- %s (%h)")"
+                fi
+              else
+                COMMITS="$(git log "${TAG}" -n 50 --no-merges --pretty=format:"- %s (%h)")"
+              fi
+              {
+                echo "## What's Changed"
+                if [ -n "${COMMITS}" ]; then
+                  printf '%s\n' "${COMMITS}"
+                fi
+                if [ -n "${AUTO_NOTES}" ]; then
+                  echo ""
+                  printf '%s\n' "${AUTO_NOTES}"
+                fi
+              } > release/RELEASE_NOTES.md
             fi
-            {
-              echo "## What's Changed"
-              if [ -n "${COMMITS}" ]; then
-                printf '%s\n' "${COMMITS}"
-              fi
-              if [ -n "${AUTO_NOTES}" ]; then
-                echo ""
-                printf '%s\n' "${AUTO_NOTES}"
-              fi
-            } > release/RELEASE_NOTES.md
           fi
           cat release/RELEASE_NOTES.md
 
