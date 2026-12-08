@@ -296,9 +296,11 @@ describe('Tag-diff release notes & CWS summary generation', () => {
     expect(notes).toContain('Maintenance release.');
   });
 
-  it('produces plain-text CWS store listing + What’s New with zero Markdown or release boilerplate', () => {
+  it('produces plain-text CWS store listing + What’s New with zero Markdown or CI/chore noise', () => {
     const bullets = formatCwsPlainBullets([
       '- chore(release): v0.0.4 (1234567)',
+      '- ci: update workflow cache (2345678)',
+      '- docs: polish readme (3456789)',
       '- Improve `WebXR` **performance** and [docs](https://example.com) (abcdef0)',
     ]);
     expect(bullets).toEqual(['- Improve WebXR performance and docs']);
@@ -367,10 +369,14 @@ describe('Tag-diff release notes & CWS summary generation', () => {
       prevTag: 'v0.0.3',
       commits: sampleCommits,
       diffStat: '4 files changed',
-      changedFiles: ['src/popup/popup.ts'],
+      changedFiles: ['.github/workflows/ci.yml', 'README.md', 'src/popup/popup.ts'],
     });
     expect(prompt).toContain('v0.0.3..v0.0.4');
     expect(prompt).toContain('src/popup/popup.ts');
+    expect(prompt).not.toContain('.github/workflows/ci.yml');
+    expect(prompt).not.toContain('README.md');
+    expect(prompt).toContain('Breaking changes');
+    expect(prompt).toContain('Strictly EXCLUDE');
 
     const parsed = parseAgentBulletOutput(
       'Here are the notes:\n```text\n- **Material 3** UI polish\n- Faster `WebXR` rendering\n```\n',

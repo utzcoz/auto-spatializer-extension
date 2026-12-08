@@ -156,7 +156,7 @@ export function formatCwsPlainBullets(commits = []) {
       .replace(/[`*]/g, '')
       .replace(/(^|\s)_([^_\n]+)_(?=\s|[.,!?;:]|$)/g, '$1$2')
       .trim();
-    if (!text || /^chore\(release\):/i.test(text)) {
+    if (!text || /^(?:chore|ci|docs|style|test|build)(?:\([^)]*\))?:\s*/i.test(text)) {
       continue;
     }
     cleaned.push(`- ${text}`);
@@ -186,17 +186,32 @@ export function buildAgentReleasePrompt({
   const label = tag || 'next release';
   const rangeLabel = prevTag ? `${prevTag}..${label}` : label;
   const commitLines = commits.length > 0 ? commits.join('\n') : '- (no commits found)';
-  const filesPreview = changedFiles.slice(0, 25).join(', ');
+  const userFacingFiles = changedFiles.filter(
+    (f) =>
+      !f.startsWith('.github/') &&
+      !f.startsWith('tests/') &&
+      !f.startsWith('scripts/') &&
+      !/^(?:README|ARCHITECTURE|CHANGELOG|LICENSE)\b/i.test(f),
+  );
+  const filesPreview = userFacingFiles.slice(0, 25).join(', ');
   return [
     `Write concise, user-facing release notes for Chrome extension release ${label} (${rangeLabel}).`,
-    'Rules:',
-    '- Output ONLY 3 to 6 bullet lines, each starting with "- ".',
+    'Include ONLY:',
+    '- Important or critical new features users will notice.',
+    '- Important or critical bug fixes and visual/performance improvements.',
+    '- Breaking changes (prefix with "Breaking: " if any).',
+    'Strictly EXCLUDE:',
+    '- CI/CD, GitHub Actions, release scripts, packaging/CWS tooling, and agent helpers.',
+    '- Documentation, README, CHANGELOG, comments, linting, formatting, tests, and benchmarks.',
+    '- Trivial tweaks, internal refactors, and reverted or back-and-forth experiments.',
+    'Format rules:',
+    '- Output ONLY 1 to 5 bullet lines, each starting with "- ".',
     '- Plain text only: no Markdown bold/backticks/links, no headings, no intro/outro, no commit hashes.',
-    '- Merge related commits and omit internal churn, reverted experiments, or CI-only refactors.',
-    '- Focus on accurate, concrete user-visible improvements.',
+    '- Merge related commits into single clear user-impact bullets.',
+    '- If there are no notable user-facing changes, output only: - Stability and performance improvements.',
     '',
     diffStat ? `Diff stat: ${diffStat}` : '',
-    filesPreview ? `Changed files: ${filesPreview}` : '',
+    filesPreview ? `User-facing changed files: ${filesPreview}` : '',
     'Commits:',
     commitLines,
   ]
