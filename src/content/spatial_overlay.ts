@@ -159,9 +159,9 @@ export class SpatialOverlay {
           height: 100dvh;
           display: flex;
           flex-direction: column;
-          background: radial-gradient(circle at 50% 35%, #0f172a, #020617 80%);
-          color: #f8fafc;
-          font: 13px/1.4 system-ui, -apple-system, sans-serif;
+          background: radial-gradient(circle at 50% 30%, #1d1730, #100d18 78%);
+          color: #eae4f2;
+          font: 13px/1.4 'Google Sans', 'Roboto', 'Inter', system-ui, -apple-system, sans-serif;
           user-select: none;
         }
         .as-topbar {
@@ -169,10 +169,10 @@ export class SpatialOverlay {
           align-items: center;
           justify-content: space-between;
           gap: 10px;
-          padding: max(10px, env(safe-area-inset-top)) 16px 10px;
-          background: linear-gradient(180deg, rgba(8, 13, 28, 0.90), rgba(2, 6, 23, 0.80));
-          border-bottom: 1px solid rgba(148, 163, 184, 0.22);
-          backdrop-filter: blur(14px);
+          padding: max(10px, env(safe-area-inset-top)) 18px 10px;
+          background: linear-gradient(180deg, rgba(25, 21, 38, 0.92), rgba(16, 13, 25, 0.86));
+          border-bottom: 1px solid rgba(218, 208, 238, 0.2);
+          backdrop-filter: blur(18px);
           z-index: 2;
         }
         .as-left, .as-right {
@@ -183,54 +183,63 @@ export class SpatialOverlay {
         }
         .as-brand {
           font-weight: 700;
-          letter-spacing: 0.02em;
-          color: #f1f5f9;
+          letter-spacing: -0.01em;
+          color: #f3eeff;
         }
         .as-pill {
-          padding: 4px 11px;
+          padding: 5px 12px;
           border-radius: 999px;
-          background: rgba(30, 41, 59, 0.88);
-          border: 1px solid rgba(56, 189, 248, 0.28);
-          color: #e2e8f0;
+          background: #3d3166;
+          border: 1px solid rgba(208, 188, 255, 0.34);
+          color: #eaddff;
           font-size: 12px;
+          font-weight: 500;
         }
         .as-btn {
           display: inline-flex;
           align-items: center;
           justify-content: center;
-          gap: 5px;
-          padding: 7px 13px;
-          border-radius: 9px;
-          border: 1px solid rgba(148, 163, 184, 0.34);
-          background: linear-gradient(180deg, rgba(51, 65, 85, 0.88), rgba(30, 41, 59, 0.94));
-          color: #f8fafc;
+          gap: 6px;
+          padding: 8px 15px;
+          border-radius: 999px;
+          border: 1px solid rgba(218, 208, 238, 0.22);
+          background: linear-gradient(180deg, #312c42, #252134);
+          color: #eae4f2;
+          font-family: inherit;
           font-weight: 600;
           font-size: 12px;
           white-space: nowrap;
           flex-shrink: 0;
           cursor: pointer;
-          transition: border-color 120ms ease, background 120ms ease, transform 80ms ease;
+          box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+          transition: transform 130ms cubic-bezier(0.34, 1.56, 0.64, 1),
+            border-color 140ms ease, background 140ms ease;
         }
         .as-btn:hover {
-          border-color: rgba(191, 219, 254, 0.72);
-          background: linear-gradient(180deg, rgba(71, 85, 105, 0.95), rgba(30, 41, 59, 0.98));
+          border-color: rgba(208, 188, 255, 0.52);
+          background: linear-gradient(180deg, #3e3754, #2f2942);
+          transform: translateY(-1px);
         }
-        .as-btn:active { transform: translateY(1px); }
+        .as-btn:active { transform: scale(0.97); }
         .as-btn-primary {
-          background: linear-gradient(180deg, #3b82f6, #1d4ed8);
-          border-color: #93c5fd;
+          background: linear-gradient(180deg, #dfd0ff, #bfa5fb);
+          border-color: rgba(255, 255, 255, 0.5);
+          color: #23005c;
         }
         .as-btn-primary:hover {
-          background: linear-gradient(180deg, #60a5fa, #2563eb);
+          background: linear-gradient(180deg, #ece2ff, #d0bcff);
+          border-color: rgba(255, 255, 255, 0.7);
         }
         .as-btn-exit {
-          background: linear-gradient(180deg, #ef4444, #b91c1c);
-          border-color: #fecaca;
-          padding: 8px 16px;
+          background: linear-gradient(180deg, #6b202b, #51141e);
+          border-color: rgba(255, 180, 171, 0.48);
+          color: #ffdad6;
+          padding: 8px 18px;
           font-size: 13px;
         }
         .as-btn-exit:hover {
-          background: linear-gradient(180deg, #dc2626, #991b1b);
+          background: linear-gradient(180deg, #7e2633, #5f1823);
+          border-color: rgba(255, 180, 171, 0.72);
         }
         .as-stage {
           position: relative;
@@ -251,10 +260,10 @@ export class SpatialOverlay {
           justify-content: center;
           flex-wrap: wrap;
           gap: 12px;
-          padding: 10px 16px max(10px, env(safe-area-inset-bottom));
-          background: rgba(6, 10, 24, 0.88);
-          border-top: 1px solid rgba(148, 163, 184, 0.2);
-          backdrop-filter: blur(14px);
+          padding: 11px 18px max(11px, env(safe-area-inset-bottom));
+          background: linear-gradient(180deg, rgba(20, 17, 30, 0.90), rgba(14, 12, 23, 0.94));
+          border-top: 1px solid rgba(218, 208, 238, 0.2);
+          backdrop-filter: blur(18px);
         }
         .as-video-bar {
           display: flex;
@@ -262,47 +271,111 @@ export class SpatialOverlay {
           justify-content: center;
           flex-wrap: wrap;
           gap: 8px;
-          padding: 7px 16px;
-          background: rgba(15, 23, 42, 0.86);
-          border-top: 1px solid rgba(148, 163, 184, 0.16);
-          backdrop-filter: blur(14px);
+          padding: 8px 18px;
+          background: rgba(26, 22, 39, 0.90);
+          border-top: 1px solid rgba(218, 208, 238, 0.16);
+          backdrop-filter: blur(18px);
         }
         .as-video-bar .as-btn {
-          padding: 5px 10px;
+          padding: 6px 12px;
           font-size: 11px;
         }
         .as-time {
           font: 600 11px/1 ui-monospace, SFMono-Regular, monospace;
-          color: #cbd5e1;
+          color: #dbd3e8;
           min-width: 38px;
           text-align: center;
         }
         .as-seek {
+          appearance: none;
+          -webkit-appearance: none;
           flex: 1;
           min-width: 140px;
           max-width: 380px;
-          accent-color: #38bdf8;
+          height: 6px;
+          border-radius: 999px;
+          background: rgba(206, 198, 222, 0.24);
+          accent-color: #d0bcff;
+          cursor: pointer;
+        }
+        .as-seek::-webkit-slider-thumb,
+        input[type="range"]:not(.as-seek)::-webkit-slider-thumb {
+          -webkit-appearance: none;
+          width: 7px;
+          height: 18px;
+          border-radius: 999px;
+          background: #f5eeff;
+          box-shadow: 0 2px 6px rgba(6, 3, 20, 0.55);
         }
         .as-val {
           font: 600 11px/1 ui-monospace, SFMono-Regular, monospace;
-          color: #7dd3fc;
+          color: #d0bcff;
           min-width: 32px;
         }
         label {
           display: inline-flex;
           align-items: center;
-          gap: 6px;
-          color: #cbd5e1;
+          gap: 7px;
+          color: #beb5cd;
           font-size: 12px;
+          font-weight: 500;
         }
-        input[type="range"]:not(.as-seek) { width: 92px; accent-color: #38bdf8; }
+        input[type="range"]:not(.as-seek) {
+          appearance: none;
+          -webkit-appearance: none;
+          width: 92px;
+          height: 6px;
+          border-radius: 999px;
+          background: rgba(206, 198, 222, 0.24);
+          accent-color: #d0bcff;
+          cursor: pointer;
+        }
+        input[type="checkbox"] {
+          appearance: none;
+          -webkit-appearance: none;
+          width: 38px;
+          height: 22px;
+          border-radius: 999px;
+          background: #352f4b;
+          border: 1.5px solid rgba(202, 196, 208, 0.45);
+          position: relative;
+          cursor: pointer;
+        }
+        input[type="checkbox"]::after {
+          content: '';
+          position: absolute;
+          top: 50%;
+          left: 3px;
+          width: 12px;
+          height: 12px;
+          border-radius: 50%;
+          background: #cac4d0;
+          transform: translateY(-50%);
+          transition: transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1), background 160ms ease;
+        }
+        input[type="checkbox"]:checked {
+          background: #d0bcff;
+          border-color: #d0bcff;
+        }
+        input[type="checkbox"]:checked::after {
+          width: 16px;
+          height: 16px;
+          background: #23005c;
+          transform: translate(14px, -50%);
+        }
         select {
-          background: #0f172a;
-          color: #f8fafc;
-          border: 1px solid rgba(148, 163, 184, 0.35);
-          border-radius: 7px;
-          padding: 4px 8px;
+          background: #282339;
+          color: #eae4f2;
+          border: 1px solid rgba(218, 208, 238, 0.22);
+          border-radius: 12px;
+          padding: 5px 10px;
           font-size: 12px;
+          font-family: inherit;
+          outline: none;
+        }
+        select:focus {
+          border-color: #d0bcff;
+          background: #352f4b;
         }
         @media (max-width: 600px) {
           .as-topbar { padding: max(6px, env(safe-area-inset-top)) 10px 6px; gap: 6px; }
@@ -311,8 +384,8 @@ export class SpatialOverlay {
             font-size: 11px; max-width: 170px; overflow: hidden;
             text-overflow: ellipsis; white-space: nowrap;
           }
-          .as-btn { padding: 5px 9px; font-size: 11px; }
-          .as-btn-exit { padding: 6px 11px; font-size: 11px; }
+          .as-btn { padding: 6px 10px; font-size: 11px; }
+          .as-btn-exit { padding: 6px 12px; font-size: 11px; }
           .as-video-bar { padding: 5px 10px; gap: 5px; }
           .as-seek { min-width: 90px; }
           .as-controls { padding: 6px 10px max(8px, env(safe-area-inset-bottom)); gap: 6px; }

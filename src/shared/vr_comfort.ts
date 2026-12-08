@@ -176,36 +176,37 @@ export interface XrControlPanel extends LocalPanelBounds {
 }
 
 export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean): XrControlPanel[] {
-  // Position HUD dock at 84% of screen distance (1.15m..2.2m) and anchor its top edge
-  // cleanly below the 74°x46° 16:9 screen (-27.5° downward gaze), scaling all
-  // panel dimensions proportionally so angular legibility is constant across distances.
+  // Position HUD dock at 84% of screen distance (1.15m..2.2m) and elevate its top edge
+  // moderately closer to the center of user FOV (-20.8° downward gaze vs previous -27.5°,
+  // sitting neatly along the soft lower portal edge of the 16:9 screen without blocking video).
   const absZ = clamp(distanceMeters * 0.84, 1.15, 2.2);
   const z = -Number(absZ.toFixed(4));
   const scale = absZ / 1.68;
   const r = (v: number) => Number(v.toFixed(4));
-  // Dock top edge at tan(-27.5°) ≈ -0.52 * absZ clears the 16:9 screen bottom (-23.0°) by 4.5°.
-  const dockTopY = -absZ * 0.52;
+  // Dock top edge at tan(-20.8°) ≈ -0.38 * absZ (~7° higher than -27.5°, right at the 16:9
+  // bottom edge so controls sit comfortably inside the VR lens sweet spot without intruding).
+  const dockTopY = -absZ * 0.38;
 
   if (!hasVideo) {
     const dockH = 0.36 * scale;
-    const row1Y = dockTopY - 0.1 * scale;
-    const row2Y = dockTopY - 0.255 * scale;
+    const row1Y = dockTopY - 0.105 * scale;
+    const row2Y = dockTopY - 0.258 * scale;
     return [
       {
         id: 'dock-bg',
         x: 0,
         y: r(dockTopY - dockH * 0.5),
         z: r(z - 0.014),
-        width: r(1.68 * scale),
+        width: r(1.7 * scale),
         height: r(dockH),
       },
       {
         id: 'recenter',
-        x: r(-0.52 * scale),
+        x: r(-0.53 * scale),
         y: r(row1Y),
         z,
         width: r(0.44 * scale),
-        height: r(0.13 * scale),
+        height: r(0.128 * scale),
       },
       {
         id: 'env-mode',
@@ -213,23 +214,23 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row1Y),
         z,
         width: r(0.5 * scale),
-        height: r(0.13 * scale),
+        height: r(0.128 * scale),
       },
       {
         id: 'exit',
-        x: r(0.52 * scale),
+        x: r(0.53 * scale),
         y: r(row1Y),
         z,
         width: r(0.44 * scale),
-        height: r(0.13 * scale),
+        height: r(0.128 * scale),
       },
       {
         id: 'sr-mode',
-        x: r(-0.52 * scale),
+        x: r(-0.53 * scale),
         y: r(row2Y),
         z,
         width: r(0.28 * scale),
-        height: r(0.105 * scale),
+        height: r(0.106 * scale),
       },
       {
         id: 'depth-preset',
@@ -237,128 +238,128 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row2Y),
         z,
         width: r(0.34 * scale),
-        height: r(0.105 * scale),
+        height: r(0.106 * scale),
       },
       {
         id: 'depth-minus',
-        x: r(0.09 * scale),
+        x: r(0.095 * scale),
         y: r(row2Y),
         z,
         width: r(0.16 * scale),
-        height: r(0.105 * scale),
+        height: r(0.106 * scale),
       },
       {
         id: 'depth-plus',
-        x: r(0.27 * scale),
+        x: r(0.275 * scale),
         y: r(row2Y),
         z,
         width: r(0.16 * scale),
-        height: r(0.105 * scale),
+        height: r(0.106 * scale),
       },
       {
         id: 'depth-focus',
-        x: r(0.52 * scale),
+        x: r(0.53 * scale),
         y: r(row2Y),
         z,
         width: r(0.28 * scale),
-        height: r(0.105 * scale),
+        height: r(0.106 * scale),
       },
     ];
   }
 
-  const dockH = 0.44 * scale;
-  const seekY = dockTopY - 0.08 * scale;
-  const transportY = dockTopY - 0.21 * scale;
-  const toolsY = dockTopY - 0.35 * scale;
+  const dockH = 0.455 * scale;
+  const seekY = dockTopY - 0.088 * scale;
+  const transportY = dockTopY - 0.222 * scale;
+  const toolsY = dockTopY - 0.362 * scale;
   return [
     {
       id: 'dock-bg',
       x: 0,
       y: r(dockTopY - dockH * 0.5),
       z: r(z - 0.014),
-      width: r(2.18 * scale),
+      width: r(2.2 * scale),
       height: r(dockH),
     },
-    { id: 'video-seek', x: 0, y: r(seekY), z, width: r(1.98 * scale), height: r(0.095 * scale) },
+    { id: 'video-seek', x: 0, y: r(seekY), z, width: r(2.0 * scale), height: r(0.098 * scale) },
     {
       id: 'video-prev',
-      x: r(-0.62 * scale),
+      x: r(-0.63 * scale),
       y: r(transportY),
       z,
       width: r(0.24 * scale),
-      height: r(0.11 * scale),
+      height: r(0.114 * scale),
     },
     {
       id: 'video-back',
-      x: r(-0.34 * scale),
+      x: r(-0.35 * scale),
       y: r(transportY),
       z,
       width: r(0.22 * scale),
-      height: r(0.11 * scale),
+      height: r(0.114 * scale),
     },
     {
       id: 'video-play-pause',
       x: 0,
       y: r(transportY),
       z,
-      width: r(0.36 * scale),
-      height: r(0.11 * scale),
+      width: r(0.38 * scale),
+      height: r(0.122 * scale),
     },
     {
       id: 'video-fwd',
-      x: r(0.34 * scale),
+      x: r(0.35 * scale),
       y: r(transportY),
       z,
       width: r(0.22 * scale),
-      height: r(0.11 * scale),
+      height: r(0.114 * scale),
     },
     {
       id: 'video-next',
-      x: r(0.62 * scale),
+      x: r(0.63 * scale),
       y: r(transportY),
       z,
       width: r(0.24 * scale),
-      height: r(0.11 * scale),
+      height: r(0.114 * scale),
     },
     {
       id: 'sr-mode',
-      x: r(-0.9 * scale),
+      x: r(-0.91 * scale),
       y: r(toolsY),
       z,
       width: r(0.24 * scale),
-      height: r(0.105 * scale),
+      height: r(0.106 * scale),
     },
     {
       id: 'env-mode',
-      x: r(-0.6 * scale),
+      x: r(-0.605 * scale),
       y: r(toolsY),
       z,
       width: r(0.3 * scale),
-      height: r(0.105 * scale),
+      height: r(0.106 * scale),
     },
     {
       id: 'depth-preset',
-      x: r(-0.27 * scale),
+      x: r(-0.275 * scale),
       y: r(toolsY),
       z,
       width: r(0.3 * scale),
-      height: r(0.105 * scale),
+      height: r(0.106 * scale),
     },
     {
       id: 'depth-minus',
       x: r(-0.02 * scale),
       y: r(toolsY),
       z,
-      width: r(0.14 * scale),
-      height: r(0.105 * scale),
+      width: r(0.145 * scale),
+      height: r(0.106 * scale),
     },
     {
       id: 'depth-plus',
       x: r(0.15 * scale),
       y: r(toolsY),
       z,
-      width: r(0.14 * scale),
-      height: r(0.105 * scale),
+      width: r(0.145 * scale),
+      height: r(0.106 * scale),
     },
     {
       id: 'depth-focus',
@@ -366,7 +367,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.28 * scale),
-      height: r(0.105 * scale),
+      height: r(0.106 * scale),
     },
     {
       id: 'recenter',
@@ -374,7 +375,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.22 * scale),
-      height: r(0.105 * scale),
+      height: r(0.106 * scale),
     },
     {
       id: 'exit',
@@ -382,7 +383,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.2 * scale),
-      height: r(0.105 * scale),
+      height: r(0.106 * scale),
     },
   ];
 }

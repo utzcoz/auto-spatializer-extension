@@ -12,6 +12,7 @@ import {
   computeTwoLayerStretchAlpha,
   fitButtonLayout,
   isStretchedOuterCliffTriangle,
+  shouldAcceptCliffNeighbor,
 } from './spatial_renderer';
 import { DEFAULT_SETTINGS } from './storage';
 import {
@@ -227,10 +228,11 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
     ((2 * Math.atan(narrowScreen.width / (2 * dist)) * 180) / Math.PI).toFixed(1),
   );
 
-  // Verify HUD dock top edge stays cleanly below the 16:9 screen bottom angular elevation
+  // Verify HUD dock top edge sits right along the lower edge of the 16:9 screen (closer to
+  // center FOV for sharp lens legibility without intruding into the main video content).
   const screenBottomTan = (screenSize.height * 0.5 + 0.04) / dist;
   const dockTopTan = -(dockBg.y + dockBg.height * 0.5) / Math.max(0.5, -dockBg.z);
-  const hudClearsScreen = dockTopTan >= screenBottomTan - 0.005;
+  const hudClearsScreen = dockTopTan >= screenBottomTan - 0.035 && dockTopTan <= 0.44;
 
   // Verify Two-Layer disocclusion keeps smooth curved faces 100% solid (vertUvSlope=1.5) while
   // discarding stretched foreground-to-background rubber-wall cliff triangles (vertUvSlope=60).
@@ -938,12 +940,21 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   // Regression gate for zero-derivative stretched outer-cliff triangle discard:
   // MUST discard pure-background outer cliff tips (vIsRealFg=0, vCliffLift>0)
   // while NEVER tearing interior foreground or genuine silhouette triangles!
+  // Regression gate for wide-subject 8.8% rBg3 boundary interior tear guard:
+  // - Rejects interior chest/face neighbor across rBg3 discontinuity (self=0.80, nbr=0.86, nbrBg=0.15)
+  // - Accepts genuine Ring-1 background vertex (self=0.15, nbr=0.85, nbrBg=0.15)
+  // - Accepts overlapping foreground arm over wide torso (self=0.72, nbr=0.95, nbrBg=0.72)
+  const wideSubjectInteriorProtected =
+    !shouldAcceptCliffNeighbor(0.86, 0.15, 0.8, 0.8) &&
+    shouldAcceptCliffNeighbor(0.85, 0.15, 0.15, 0.15) &&
+    shouldAcceptCliffNeighbor(0.95, 0.72, 0.72, 0.72);
   const outerTipDiscarded =
     isStretchedOuterCliffTriangle(0.0, 0.01) &&
     isStretchedOuterCliffTriangle(0.0, 0.5) &&
     !isStretchedOuterCliffTriangle(1.0, 0.0) &&
     !isStretchedOuterCliffTriangle(0.5, 0.5) &&
-    !isStretchedOuterCliffTriangle(0.0, 0.0);
+    !isStretchedOuterCliffTriangle(0.0, 0.0) &&
+    wideSubjectInteriorProtected;
   const stretchedCliffUvSlope = computeJacobianUvDepthSlope(
     0.7 / 40,
     0.0,

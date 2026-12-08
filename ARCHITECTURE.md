@@ -152,13 +152,13 @@ sequenceDiagram
 ### 4.3 WebGL2 / WebXR Two-Layer Stereo & GPU Layout
 
 - **Render passes (once per frame before stereo eyes):**
-  - **Pass 0 (`flowProgram`):** `128×72` coarse optical flow advects depth between neural updates at 90Hz.
-  - **Pass A (`jbuProgram`):** `1024×576 RGBA16F` RGB-guided JBU (~3.5× faster than 1080p FP16) outputs guided depth (`r`), cliff (`g`), `8.8%` bg envelope (`b`), overhang + 1-texel bokeh mask (`a`).
-  - **Pass B1/B2 (`inpaintProgram`):** `512×288` 2-step ping-pong 2-ring (20-tap) coherent-side directional fill (`~9.5%` reach, strict pure-bg weights).
+  - **Pass 0 (`flowProgram`):** `128×72` texture-gated `±2` diamond optical flow (`2.2`-texel cap) + 5-tap confidence-weighted consensus in Pass A prevents false depth advection across flat shirts/faces.
+  - **Pass A (`jbuProgram`):** `1024×576 RGBA16F` RGB-guided JBU (~3.5× faster than 1080p FP16) with identical-color bilateral self-healing and full `r1+r2` outer bokeh masking (`fgMask`) to prevent detached Layer-0 ghost arcs.
+  - **Pass B1/B2 (`inpaintProgram`):** `512×288` 2-step ping-pong 2-ring (20-tap) coherent-side directional fill (`~10.3%` reach, stepping past 2–3px bokeh rims).
   - **Pass C (`easuProgram`):** Default `1920×1080` (`1080×1920` portrait) 5-tap Catmull-Rom FBO (`TEXTURE14`, `< 1080p` only; zero-flush `gl.LINEAR` in WebXR, mipmapped on minified desktop/SBS).
 - **Eye pass (`screenProgram` on GPU-capability `192×108` / `128×72` mesh):**
   - **Layer 0:** Watertight background sheet with `polygonOffset(2, 4)` + inpainted disocclusion strips.
-  - **Layer 1:** Exact 1-ring (`gs = uGridStep`) binary topological cliff partition, double-locked zero-derivative outer-cliff discard (`vIsRealFg < 0.001 && vCliffLift > 0.001 && (gPix.r - gPix.b) < 0.08`), **one-sided background-gated 4-tap Tent-RGSS** (`0.26`/`0.68` taps, zero interior body/nose holes), `0.35px` rim decontamination, and muted rim RCAS.
+  - **Layer 1:** Exact 1-ring (`gs = uGridStep`) binary topological cliff partition with wide-subject `rBg3` boundary guard, double-locked zero-derivative outer-cliff discard (`vIsRealFg < 0.001 && vCliffLift > 0.001 && (gPix.r - gPix.b) < 0.08`), **one-sided background-gated 4-tap Tent-RGSS** (`0.26`/`0.68` taps, zero interior body/nose holes), `0.35px` rim decontamination, and muted rim RCAS.
   - **Projection (`SCREEN_VERT`):** Diopter-bounded `tanh` inverse-depth along live 6DoF mid-eye rays (`uHeadLocalPos`, `0.000°` ray error).
 - **Clinical stereo envelope (`v13` defaults: `People / Portrait`, `2.7 m`, `depthScale 0.30`, `convergence 0.49`):**
 
@@ -194,11 +194,11 @@ sequenceDiagram
 - **Modes (`envProgram` + `ibl_env.ts`):** `ambient` (`2.2 s` EMA halo, default), `void` (obsidian), and `venice` (CC0 twilight dome via `R^T` world-locked rays).
 - **Stereo floor (`uEyeRelPos`):** Per-eye ray intersection with `y = -1.45 m` gives true binocular parallax and subtle acoustic grid cues (disabled in `immersive-ar`).
 
-### 4.5 Auto-Hide XR HUD & Video Continuity
+### 4.5 Material 3 Expressive UI, Auto-Hide XR HUD & Video Continuity
 
-- **HUD:** Aspect-matched canvases (`computePanelCanvasSize`), `fitButtonLayout()`, `texSubImage2D` reuse, hover seek timestamp pill, and uncapped laser hit distance.
-- **Auto-hide:** Dismisses after `3s` (`XR_HUD_AUTO_HIDE_MS = 3000`); empty-space click or grip/trigger wakes without firing hidden buttons.
-- **Continuity:** Rebinds SPA `<video>` swaps inside active WebXR and arms `SET_PENDING_VIDEO_RESUME` (`20s` TTL) across full-page `Next`/`Prev` redirects.
+- **Unified Material 3 Expressive UI:** Shared obsidian-lavender tonal surface tokens, full stadium pills, M3 pill switches, vertical-handle sliders, and M3 Primary/Error containers across Popup, On-Page Trigger, 3D Stage Overlay, XR Tab Viewer, and WebXR dock.
+- **Elevated XR HUD:** Dock top anchored at `-20.8°` (`-0.38 × absZ`, ~7° closer to FOV center), `2200 px/m` (`minFontPx: 40`) aspect-matched canvases with `-0.55` LOD bias, spatial hover pop (`+10mm` Z lift, `1.045×` scale), vertical-handle M3 seek slider, and uncapped laser hit distance.
+- **Auto-hide & Continuity:** Dismisses after `3s` (`XR_HUD_AUTO_HIDE_MS = 3000`); empty-space click or grip/trigger wakes without firing hidden buttons; rebinds SPA `<video>` swaps and arms `SET_PENDING_VIDEO_RESUME` (`20s` TTL) across full-page `Next`/`Prev` redirects.
 
 ### 4.6 Audio Focus & HRTF Spatial Audio
 
@@ -218,7 +218,7 @@ sequenceDiagram
 | --- | --- | --- |
 | **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**. |
 | **Objective Math Eval** | `npm test` (`tests/spatial_eval.test.ts`) | **8-category scorecard (`97.2/100 A+`)**: stereo/VAC, 1-ring topological cliff + 4-tap Tent-RGSS AA, anti-waving, anti-flicker, HUD, HRTF audio, XR max-res, 480p → 1080p SR. |
-| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.8/100 A`**): per-side worst-case silhouette spike/smear gates (`100.0/99.3` orbit, `99.5` SBS), architecture, 4K 360°, 12-frame tear-free moving video, H.264 480p → 1080p. |
+| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`91.5/100 A`**, 38% tear/silhouette weight): rim comb/slit, interior body tear, detached Layer-0 ghost-arc, spike gates, architecture, 4K 360°, 12-frame moving video, H.264 480p → 1080p. |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Live Chrome linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Full Chrome MV3 E2E** | `npm run test:e2e` | `spatial_e2e.mjs` (media patterns, stereo, WebXR, mobile) + `common_ui_e2e.mjs` (UI, Incognito, audio, video continuity). |
 | **Model & Perfetto Checks** | `npm run verify-model` / `node tests/e2e/perfetto_trace_e2e.mjs` | Local ONNX tensor check and cross-process `AS:*` Perfetto trace capture. |

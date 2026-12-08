@@ -5,15 +5,29 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Auto Spatializer — WebXR Viewer</title>
     <style>
+      :root {
+        --m3-surface: #100d18;
+        --m3-surface-high: #29243a;
+        --m3-surface-highest: #36304c;
+        --m3-primary: #d0bcff;
+        --m3-on-primary: #23005c;
+        --m3-secondary-container: #3d3166;
+        --m3-on-secondary-container: #eaddff;
+        --m3-error-container: #6b202b;
+        --m3-on-error-container: #ffdad6;
+        --m3-on-surface: #eae4f2;
+        --m3-on-surface-var: #beb5cd;
+        --m3-outline-var: rgba(218, 208, 238, 0.2);
+      }
       * { box-sizing: border-box; }
       html, body {
         margin: 0;
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: radial-gradient(circle at 50% 35%, #0f172a, #020617 80%);
-        color: #f8fafc;
-        font: 13px/1.4 system-ui, -apple-system, sans-serif;
+        background: radial-gradient(circle at 50% 30%, #1d1730, var(--m3-surface) 78%);
+        color: var(--m3-on-surface);
+        font: 13px/1.4 'Google Sans', 'Roboto', 'Inter', system-ui, -apple-system, sans-serif;
       }
       .shell {
         display: flex;
@@ -27,17 +41,18 @@
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        padding: max(10px, env(safe-area-inset-top)) 16px 10px;
-        background: rgba(2, 6, 23, 0.85);
-        border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+        padding: max(10px, env(safe-area-inset-top)) 18px 10px;
+        background: linear-gradient(180deg, rgba(25, 21, 38, 0.92), rgba(16, 13, 25, 0.88));
+        border-bottom: 1px solid var(--m3-outline-var);
+        backdrop-filter: blur(18px);
       }
       .controls {
         justify-content: center;
         flex-wrap: wrap;
-        gap: 16px;
-        padding: 10px 16px max(10px, env(safe-area-inset-bottom));
+        gap: 14px;
+        padding: 11px 18px max(11px, env(safe-area-inset-bottom));
         border-bottom: none;
-        border-top: 1px solid rgba(148, 163, 184, 0.2);
+        border-top: 1px solid var(--m3-outline-var);
       }
       .group {
         display: flex;
@@ -46,32 +61,49 @@
         flex-wrap: wrap;
       }
       .pill {
-        padding: 4px 10px;
+        padding: 5px 12px;
         border-radius: 999px;
-        background: rgba(30, 41, 59, 0.9);
-        border: 1px solid rgba(148, 163, 184, 0.28);
-        color: #cbd5e1;
+        background: var(--m3-secondary-container);
+        border: 1px solid rgba(208, 188, 255, 0.34);
+        color: var(--m3-on-secondary-container);
         font-size: 12px;
+        font-weight: 500;
       }
       button {
-        padding: 7px 13px;
-        border-radius: 8px;
-        border: 1px solid rgba(148, 163, 184, 0.35);
-        background: rgba(30, 41, 59, 0.92);
-        color: #f8fafc;
+        padding: 8px 16px;
+        border-radius: 999px;
+        border: 1px solid var(--m3-outline-var);
+        background: linear-gradient(180deg, #312c42, #252134);
+        color: var(--m3-on-surface);
+        font-family: inherit;
         font-weight: 600;
         font-size: 12px;
         cursor: pointer;
+        transition: transform 130ms cubic-bezier(0.34, 1.56, 0.64, 1), background 140ms ease, border-color 140ms ease;
       }
+      button:hover {
+        background: linear-gradient(180deg, #3e3754, #2f2942);
+        border-color: rgba(208, 188, 255, 0.5);
+        transform: translateY(-1px);
+      }
+      button:active { transform: scale(0.97); }
       button.primary {
-        background: #2563eb;
-        border-color: #60a5fa;
+        background: linear-gradient(180deg, #dfd0ff, #bfa5fb);
+        border-color: rgba(255, 255, 255, 0.5);
+        color: var(--m3-on-primary);
+      }
+      button.primary:hover {
+        background: linear-gradient(180deg, #ece2ff, #d0bcff);
       }
       button.exit {
-        background: #dc2626;
-        border-color: #fca5a5;
-        padding: 8px 16px;
+        background: linear-gradient(180deg, var(--m3-error-container), #51141e);
+        border-color: rgba(255, 180, 171, 0.48);
+        color: var(--m3-on-error-container);
+        padding: 8px 18px;
         font-size: 13px;
+      }
+      button.exit:hover {
+        background: linear-gradient(180deg, #7e2633, #5f1823);
       }
       .stage {
         flex: 1;
@@ -87,18 +119,75 @@
       label {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
-        color: #cbd5e1;
+        gap: 7px;
+        color: var(--m3-on-surface-var);
         font-size: 12px;
+        font-weight: 500;
       }
-      input[type="range"] { width: 110px; accent-color: #38bdf8; }
+      input[type="range"] {
+        appearance: none;
+        -webkit-appearance: none;
+        width: 110px;
+        height: 6px;
+        border-radius: 999px;
+        background: rgba(206, 198, 222, 0.24);
+        accent-color: var(--m3-primary);
+        cursor: pointer;
+      }
+      input[type="range"]::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        width: 7px;
+        height: 18px;
+        border-radius: 999px;
+        background: #f5eeff;
+        box-shadow: 0 2px 6px rgba(6, 3, 20, 0.55);
+      }
+      input[type="checkbox"] {
+        appearance: none;
+        -webkit-appearance: none;
+        width: 38px;
+        height: 22px;
+        border-radius: 999px;
+        background: var(--m3-surface-highest);
+        border: 1.5px solid rgba(202, 196, 208, 0.45);
+        position: relative;
+        cursor: pointer;
+      }
+      input[type="checkbox"]::after {
+        content: '';
+        position: absolute;
+        top: 50%;
+        left: 3px;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: #cac4d0;
+        transform: translateY(-50%);
+        transition: transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1), background 160ms ease;
+      }
+      input[type="checkbox"]:checked {
+        background: var(--m3-primary);
+        border-color: var(--m3-primary);
+      }
+      input[type="checkbox"]:checked::after {
+        width: 16px;
+        height: 16px;
+        background: var(--m3-on-primary);
+        transform: translate(14px, -50%);
+      }
       select {
-        background: #0f172a;
-        color: #f8fafc;
-        border: 1px solid rgba(148, 163, 184, 0.35);
-        border-radius: 6px;
-        padding: 4px 8px;
+        background: var(--m3-surface-high);
+        color: var(--m3-on-surface);
+        border: 1px solid var(--m3-outline-var);
+        border-radius: 12px;
+        padding: 5px 10px;
         font-size: 12px;
+        font-family: inherit;
+        outline: none;
+      }
+      select:focus {
+        border-color: var(--m3-primary);
+        background: var(--m3-surface-highest);
       }
       video { display: none; }
     </style>

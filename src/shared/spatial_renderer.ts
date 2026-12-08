@@ -526,6 +526,27 @@ export function computeAdaptiveVideoTransitionMs(inferenceMs: number, sceneCut?:
 }
 
 /**
+ * Exact TypeScript mirror of `SCREEN_VERT`'s wide-subject-safe cliff-neighbor guard.
+ * Returns `true` only when neighbor `nbr` is a genuine foreground overhang (`nbrDepth - nbrBg > 0.10`)
+ * AND, on `selfDepth - selfBg < 0.08` vertices, `self` sits in the lower half of `nbr`'s cliff
+ * (`selfDepth - nbrBg < nbrDepth - selfDepth`). This mathematically eliminates interior body/face
+ * tears at the 8.8% `rBg3` background-envelope boundary inside wide close-up subjects.
+ */
+export function shouldAcceptCliffNeighbor(
+  nbrDepth: number,
+  nbrBg: number,
+  selfDepth: number,
+  selfBg: number,
+): boolean {
+  if (nbrDepth - nbrBg <= 0.1) return false;
+  const selfDelta = selfDepth - selfBg;
+  if (selfDelta < 0.08) {
+    return selfDepth - nbrBg < nbrDepth - selfDepth;
+  }
+  return true;
+}
+
+/**
  * Exact zero-derivative TypeScript mirror of `SCREEN_FRAG`'s double-locked stretched
  * outer-cliff triangle detector. Returns `true` ONLY on pure-background pixels
  * (`fgMask < 0.25`) belonging to triangles connecting lifted Ring-1 background vertices
@@ -693,7 +714,9 @@ out vec4 outColor;
 
 float patchSad(vec2 uv, vec2 shift) {
   vec2 rUv = clamp(uv - shift, 0.0, 1.0);
-  vec2 tx = uFlowTexel;
+  // Wider +-2 flow-texel diamond (5 taps, 0 extra cost) prevents flat shirts/faces
+  // from chasing random similar-brightness background blocks across the silhouette.
+  vec2 tx = uFlowTexel * 2.0;
   vec3 d0 = abs(texture(uLiveTex, uv).rgb - texture(uRefTex, rUv).rgb);
   vec3 d1 = abs(
     texture(uLiveTex, clamp(uv + vec2(tx.x, 0.0), 0.0, 1.0)).rgb -
@@ -719,7 +742,21 @@ void main() {
   vec2 uv = clamp(vUv, 0.0, 1.0);
   float sad0 = patchSad(uv, vec2(0.0));
   // Strict static deadzone: static pixels emit exact zero motion (0.5, 0.5).
-  if (sad0 < 0.032) {
+  if (sad0 < 0.042) {
+    outColor = vec4(0.5, 0.5, 0.0, 1.0);
+    return;
+  }
+
+  // Texture-variance gate: flat untextured regions (white shirts, smooth cheeks) MUST NOT
+  // block-match across silhouettes onto similar-luma walls (causes interior body/eye tears!).
+  vec2 tx = uFlowTexel * 2.0;
+  vec3 c0 = texture(uLiveTex, uv).rgb;
+  vec3 cL = texture(uLiveTex, clamp(uv - vec2(tx.x, 0.0), 0.0, 1.0)).rgb;
+  vec3 cR = texture(uLiveTex, clamp(uv + vec2(tx.x, 0.0), 0.0, 1.0)).rgb;
+  vec3 cU = texture(uLiveTex, clamp(uv - vec2(0.0, tx.y), 0.0, 1.0)).rgb;
+  vec3 cD = texture(uLiveTex, clamp(uv + vec2(0.0, tx.y), 0.0, 1.0)).rgb;
+  float texVar = length(cR - cL) + length(cD - cU) + length(c0 - 0.25 * (cL + cR + cU + cD));
+  if (texVar < 0.08) {
     outColor = vec4(0.5, 0.5, 0.0, 1.0);
     return;
   }
@@ -751,12 +788,13 @@ void main() {
     }
   }
 
-  // Require clear improvement over zero-shift AND low residual error so hard scene cuts
-  // and newly occluded regions cleanly stay at zero flow instead of warping randomly.
+  // Require clear improvement over zero-shift, real patch texture, and low residual error so
+  // moving people never get mis-matched background depth teleported onto shirts or faces.
   float ratio = bestSad / max(sad0, 1e-4);
-  float conf = smoothstep(0.032, 0.085, sad0) *
-               smoothstep(0.62, 0.28, ratio) *
-               smoothstep(0.14, 0.06, bestSad);
+  float conf = smoothstep(0.042, 0.095, sad0) *
+               smoothstep(0.08, 0.22, texVar) *
+               smoothstep(0.48, 0.22, ratio) *
+               smoothstep(0.10, 0.045, bestSad);
   vec2 enc = 0.5 + 0.5 * (bestOff * 0.25) * conf;
   outColor = vec4(clamp(enc, 0.0, 1.0), conf, 1.0);
 }
@@ -860,9 +898,23 @@ vec2 toColorUv(vec2 uv) {
 
 void main() {
   vec2 uv = clamp(vUv, 0.0, 1.0);
-  // Sample flow once per guided-depth texel so all JBU and background taps share a
-  // single coherent advection vector (saves 28 fetches/texel and avoids boundary smear).
-  vec2 flow = (uHasFlow > 0.5) ? ((texture(uFlowTex, uv).rg - 0.5) * 2.0 * uMaxFlowUv) : vec2(0.0);
+  // 5-tap confidence-weighted consensus flow (eliminates single-block outlier flow vectors
+  // that previously punched vertical tears through moving people's shirts, eyes, and faces!).
+  vec2 flow = vec2(0.0);
+  if (uHasFlow > 0.5) {
+    vec2 fs = uMaxFlowUv * 0.65;
+    vec3 fC = texture(uFlowTex, uv).rgb;
+    vec3 fL = texture(uFlowTex, clamp(uv - vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 fR = texture(uFlowTex, clamp(uv + vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 fU = texture(uFlowTex, clamp(uv - vec2(0.0, fs.y), 0.0, 1.0)).rgb;
+    vec3 fD = texture(uFlowTex, clamp(uv + vec2(0.0, fs.y), 0.0, 1.0)).rgb;
+    float wSum = fC.b * 2.0 + fL.b + fR.b + fU.b + fD.b;
+    if (wSum > 0.45) {
+      vec2 avgEnc = (fC.rg * fC.b * 2.0 + fL.rg * fL.b + fR.rg * fR.b + fU.rg * fU.b + fD.rg * fD.b) / wSum;
+      float consensusGate = smoothstep(0.45, 1.6, wSum);
+      flow = (avgEnc - 0.5) * 2.0 * uMaxFlowUv * consensusGate;
+    }
+  }
   float dC = sampleRawDepth(uv, flow);
   // Sample RGB guide at mip 1.10 on the 1080p JBU buffer so full-HD hair/shoulder contours
   // snap cleanly without spawning 1px hair/grain confetti specks.
@@ -887,7 +939,7 @@ void main() {
   float sumD = dC * 1.15;
   float sumW = 1.15;
   float minNbr = dC;
-  float maxInnerNbr = dC;
+  float maxOuterNbr = dC;
   float maxDiff = 0.0;
 
   for (int i = 0; i < 12; i++) {
@@ -896,14 +948,18 @@ void main() {
     vec3 cn = textureLod(uColorTex, toColorUv(nuv), 1.10).rgb;
     vec3 dc = cn - cC;
     float wC = exp(-dot(dc, dc) * 14.0);
-    float wD = mix(0.06, 1.0, exp(-abs(dn - dC) * 14.0));
+    // Raise depth-range floor on near-identical RGB surfaces (white shirts, smooth skin) so
+    // any transient flow/depth glitch self-heals immediately without tearing body interiors.
+    float sameColorFloor = mix(0.06, 0.55, smoothstep(0.72, 0.94, wC));
+    float wD = mix(sameColorFloor, 1.0, exp(-abs(dn - dC) * 14.0));
     float w = sWeights[i] * wC * wD;
     sumD += dn * w;
     sumW += w;
     minNbr = min(minNbr, dn);
-    if (i < 4) {
-      maxInnerNbr = max(maxInnerNbr, dn);
-    }
+    // Track max foreground depth across full r1+r2 (1.7 depth texels, 0 extra fetches)
+    // so Layer 0 inpaints the entire 2-3px outer dark hair/coat bokeh halo with zero
+    // detached floating contour tear arc left behind in stereo/orbit disocclusion strips.
+    maxOuterNbr = max(maxOuterNbr, dn);
     if (i < 8) {
       maxDiff = max(maxDiff, abs(dn - dC));
     }
@@ -939,12 +995,12 @@ void main() {
   float bgDepth = mix(guidedDepth, minNear, smoothstep(0.055, 0.14, nearOverhang));
   bgDepth = min(bgDepth, mix(bgDepth, minWide, smoothstep(0.14, 0.24, wideOverhang)));
   float effOverhang = max(0.0, guidedDepth - bgDepth);
-  // Tight 1-texel inner-ring bokeh guard erases the floating 1px dark hair/coat bokeh arc
-  // on Layer 0 without widening the background inpaint zone or altering background depth.
-  float outerRimHalo = smoothstep(0.16, 0.34, maxInnerNbr - guidedDepth);
+  // Full 2-3px bokeh-rim guard erases floating dark hair/coat bokeh arcs on Layer 0
+  // without altering background depth or widening foreground overhang displacement.
+  float outerRimHalo = smoothstep(0.10, 0.24, maxOuterNbr - guidedDepth);
   float fgMask = max(
     max(smoothstep(0.020, 0.090, nearOverhang), smoothstep(0.12, 0.24, effOverhang)),
-    outerRimHalo * 0.90
+    outerRimHalo * 0.96
   );
   outColor = vec4(guidedDepth, clamp(maxDiff, 0.0, 1.0), bgDepth, fgMask);
 }
@@ -987,11 +1043,11 @@ void main() {
 
   float bgDepth = g.b;
   // Multi-row strictly background-gated 2-ring directional propagation (20 taps, 1.5x faster
-  // than 3-ring on Adreno 90Hz WebXR while eliminating horizontal scanline comb-streaks).
-  // Pass 0 fills from nearby pure background (2.5 & 7.0 texels -> ~2.4%);
-  // Pass 1 extends cleanly across stereo & orbit disocclusion strips (7.0 & 20.0 texels -> ~9.5%).
-  float rA = mix(2.5, 7.0, uPassIndex);
-  float rB = mix(7.0, 20.0, uPassIndex);
+  // than 3-ring on 90Hz WebXR while eliminating horizontal scanline comb-streaks & bokeh arcs).
+  // Pass 0 steps cleanly past the 2-3px bokeh rim (3.5 & 8.5 texels -> ~2.7%);
+  // Pass 1 extends cleanly across stereo & orbit disocclusion strips (8.0 & 22.0 texels -> ~10.3%).
+  float rA = mix(3.5, 8.0, uPassIndex);
+  float rB = mix(8.5, 22.0, uPassIndex);
   vec2 dirs[10] = vec2[10](
     vec2(-1.0, 0.0), vec2(1.0, 0.0),
     vec2(-1.6, 0.0), vec2(1.6, 0.0),
@@ -1014,7 +1070,7 @@ void main() {
       // Strictly reject foreground coat/hair rim pixels via steep depth & pure-bg confidence.
       float depthExcess = max(0.0, gn.r - bgDepth);
       float wDepth = exp(-depthExcess * 42.0);
-      float bgPure = smoothstep(0.28, 0.0, gn.a);
+      float bgPure = smoothstep(0.16, 0.0, gn.a);
       float wConf = mix(bgPure * bgPure, sn.a * sn.a, uPassIndex);
       float wDist = horizBias / (0.25 + rad * rad * 0.16);
       float w = wDepth * wConf * wDist;
@@ -1078,34 +1134,38 @@ void main() {
   float outCliffLift = 0.0;
   if (uLayerMode > 0.5) {
     rawDepth = gInfo.r;
-    // Exact 1-ring topological cliff partition (zero spikes, zero interior tears, zero dFdx):
-    // Sampling the 8 exact grid neighbors (gs = uGridStep) guarantees every real foreground
-    // plateau vertex (Class P: fgDepthDelta >= 0.08 && fgDepthDelta >= cliffDrop) is always
-    // buffered by a lifted Class-S support ring (outIsRealFg = 0, outCliffLift > 0), so
-    // Ring 1 -> Ring 2 stretched outer cliff triangles are 100% discarded while wide torsos,
-    // faces, and sloped foreground bodies stay 100% solid.
+    // Exact 1-ring topological cliff partition with wide-subject rBg3 boundary protection:
+    // - On background/interior vertices (fgDepthDelta < 0.08), a neighbor gN is accepted ONLY
+    //   when gInfo sits in the lower half of gN's cliff ((gInfo.r - gN.b) < (gN.r - gInfo.r)),
+    //   which mathematically eliminates interior body/face tears at the 8.8% rBg3 envelope edge
+    //   inside wide close-up subjects while still lifting 100% of Ring-1 background vertices.
+    // - Real foreground plateau vertices (Class P: fgDepthDelta >= 0.08 && fgDepthDelta >= cliffDrop)
+    //   are buffered by a lifted Class-S support ring so Ring 1 -> Ring 2 outer cliffs discard 100%.
     float fgDepthDelta = gInfo.r - gInfo.b;
+    bool isBgSide = fgDepthDelta < 0.08;
     vec2 gs = uGridStep;
     float maxNbrR = gInfo.r;
-    vec4 gL = texture(uGuidedDepthTex, clamp(aUv - vec2(gs.x, 0.0), 0.0, 1.0));
-    vec4 gR = texture(uGuidedDepthTex, clamp(aUv + vec2(gs.x, 0.0), 0.0, 1.0));
-    vec4 gU = texture(uGuidedDepthTex, clamp(aUv - vec2(0.0, gs.y), 0.0, 1.0));
-    vec4 gD = texture(uGuidedDepthTex, clamp(aUv + vec2(0.0, gs.y), 0.0, 1.0));
-    vec4 gUL = texture(uGuidedDepthTex, clamp(aUv + vec2(-gs.x, -gs.y), 0.0, 1.0));
-    vec4 gUR = texture(uGuidedDepthTex, clamp(aUv + vec2( gs.x, -gs.y), 0.0, 1.0));
-    vec4 gDL = texture(uGuidedDepthTex, clamp(aUv + vec2(-gs.x,  gs.y), 0.0, 1.0));
-    vec4 gDR = texture(uGuidedDepthTex, clamp(aUv + vec2( gs.x,  gs.y), 0.0, 1.0));
-    if (gL.r - gL.b > 0.08) maxNbrR = max(maxNbrR, gL.r);
-    if (gR.r - gR.b > 0.08) maxNbrR = max(maxNbrR, gR.r);
-    if (gU.r - gU.b > 0.08) maxNbrR = max(maxNbrR, gU.r);
-    if (gD.r - gD.b > 0.08) maxNbrR = max(maxNbrR, gD.r);
-    if (gUL.r - gUL.b > 0.08) maxNbrR = max(maxNbrR, gUL.r);
-    if (gUR.r - gUR.b > 0.08) maxNbrR = max(maxNbrR, gUR.r);
-    if (gDL.r - gDL.b > 0.08) maxNbrR = max(maxNbrR, gDL.r);
-    if (gDR.r - gDR.b > 0.08) maxNbrR = max(maxNbrR, gDR.r);
+    vec4 nbrs[8] = vec4[8](
+      texture(uGuidedDepthTex, clamp(aUv - vec2(gs.x, 0.0), 0.0, 1.0)),
+      texture(uGuidedDepthTex, clamp(aUv + vec2(gs.x, 0.0), 0.0, 1.0)),
+      texture(uGuidedDepthTex, clamp(aUv - vec2(0.0, gs.y), 0.0, 1.0)),
+      texture(uGuidedDepthTex, clamp(aUv + vec2(0.0, gs.y), 0.0, 1.0)),
+      texture(uGuidedDepthTex, clamp(aUv + vec2(-gs.x, -gs.y), 0.0, 1.0)),
+      texture(uGuidedDepthTex, clamp(aUv + vec2( gs.x, -gs.y), 0.0, 1.0)),
+      texture(uGuidedDepthTex, clamp(aUv + vec2(-gs.x,  gs.y), 0.0, 1.0)),
+      texture(uGuidedDepthTex, clamp(aUv + vec2( gs.x,  gs.y), 0.0, 1.0))
+    );
+    for (int i = 0; i < 8; i++) {
+      vec4 gN = nbrs[i];
+      if (gN.r - gN.b > 0.10) {
+        if (!isBgSide || (gInfo.r - gN.b) < (gN.r - gInfo.r)) {
+          maxNbrR = max(maxNbrR, gN.r);
+        }
+      }
+    }
     float cliffDrop = max(0.0, maxNbrR - gInfo.r);
     float cliffLift = smoothstep(0.06, 0.14, cliffDrop);
-    bool isRealFg = (fgDepthDelta >= 0.08) && (fgDepthDelta >= cliffDrop);
+    bool isRealFg = (!isBgSide) && (fgDepthDelta >= cliffDrop);
     rawDepth = mix(gInfo.r, maxNbrR, cliffLift);
     outIsRealFg = isRealFg ? 1.0 : 0.0;
     outCliffLift = isRealFg ? 0.0 : cliffLift;
@@ -1419,12 +1479,22 @@ uniform mat4 uView;
 uniform mat4 uModel;
 uniform vec3 uOffset;
 uniform vec2 uPanelSize;
+uniform float uHighlight;
 
 out vec2 vUv;
 
 void main() {
   vUv = aUv;
-  vec3 pos = vec3(aPos.x * uPanelSize.x + uOffset.x, aPos.y * uPanelSize.y + uOffset.y, uOffset.z);
+  // Material 3 Expressive spatial hover elevation: hovered buttons lift +10mm forward
+  // and expand 4.5% around center (seek bar uses 0.4 glow-only highlight so scrub stays exact).
+  float popActive = step(0.5, uHighlight);
+  float popScale = 1.0 + popActive * 0.045;
+  float popZ = popActive * 0.010;
+  vec3 pos = vec3(
+    aPos.x * uPanelSize.x * popScale + uOffset.x,
+    aPos.y * uPanelSize.y * popScale + uOffset.y,
+    uOffset.z + popZ
+  );
   gl_Position = uProj * uView * uModel * vec4(pos, 1.0);
 }
 `;
@@ -1438,11 +1508,17 @@ uniform float uHighlight;
 out vec4 outColor;
 
 void main() {
-  vec4 c = texture(uPanelTex, vUv);
+  // Negative -0.55 LOD bias keeps Material 3 Expressive typography and rounded pills
+  // razor-sharp on high-PPD VR displays without trilinear mip blur.
+  vec4 c = texture(uPanelTex, vUv, -0.55);
   if (c.a < 0.01) {
     discard;
   }
-  c.rgb = mix(c.rgb, vec3(1.0), uHighlight * 0.22);
+  // Authentic Material 3 Expressive hover state layer: subtle top specular lavender sheen
+  // and crisp tonal lift instead of washing out ink contrast into milky white.
+  float topSheen = (1.0 - vUv.y) * 0.09;
+  vec3 m3StateTint = vec3(0.86, 0.79, 1.0);
+  c.rgb = mix(c.rgb, m3StateTint, uHighlight * (0.10 + topSheen));
   outColor = c;
 }
 `;
@@ -1599,15 +1675,15 @@ out vec4 outColor;
 
 void main() {
   // Radial laser beam profile across quad width vBeamUv.x in [-1, 1]:
-  // - Bright white-cyan core (0.0..0.42) + soft cyan outer halo (0.15..1.0).
+  // - Luminous M3 Expressive lavender-white core (0.0..0.40) + soft violet-sky halo (0.15..1.0).
   // - Longitudinal fade: smooth 6% ramp-in from controller origin + 45% soft tip taper
   //   over the final 16% of length (vBeamUv.y in [0.84, 1.0]).
   float radial = abs(vBeamUv.x);
-  float core = 1.0 - smoothstep(0.0, 0.42, radial);
+  float core = 1.0 - smoothstep(0.0, 0.40, radial);
   float glow = 1.0 - smoothstep(0.15, 1.0, radial);
   float alongFade = smoothstep(0.0, 0.06, vBeamUv.y) * (1.0 - smoothstep(0.84, 1.0, vBeamUv.y) * 0.45);
-  vec3 col = mix(vec3(0.20, 0.78, 1.0), vec3(0.92, 0.98, 1.0), core);
-  float alpha = (glow * 0.75 + core * 0.25) * alongFade;
+  vec3 col = mix(vec3(0.76, 0.66, 1.0), vec3(0.97, 0.95, 1.0), core);
+  float alpha = (glow * 0.72 + core * 0.28) * alongFade;
   if (alpha < 0.01) {
     discard;
   }
@@ -1755,12 +1831,12 @@ export function computePanelCanvasSize(
 } {
   const safeW = Math.max(0.1, widthMeters);
   const safeH = Math.max(0.06, heightMeters);
-  let scale = 1600;
-  if (safeH * scale < 144) scale = 144 / safeH;
-  if (safeW * scale > 2048) scale = 2048 / safeW;
-  if (safeH * scale > 512) scale = 512 / safeH;
+  let scale = 2200;
+  if (safeH * scale < 192) scale = 192 / safeH;
+  if (safeW * scale > 2560) scale = 2560 / safeW;
+  if (safeH * scale > 640) scale = 640 / safeH;
   return {
-    w: Math.max(128, Math.round(safeW * scale)),
+    w: Math.max(160, Math.round(safeW * scale)),
     h: Math.max(96, Math.round(safeH * scale)),
   };
 }
@@ -1783,20 +1859,20 @@ export function fitButtonLayout(
   hasIcon: boolean,
   measureTextWidth: (fontPx: number) => number,
 ): ButtonLayoutFit {
-  const pad = Math.max(5, Math.round(Math.min(pxW, pxH) * 0.055));
-  const innerPadX = Math.max(12, Math.round(pxW * 0.055));
+  const pad = Math.max(8, Math.round(Math.min(pxW, pxH) * 0.065));
+  const innerPadX = Math.max(18, Math.round(pxW * 0.075));
   const maxContentW = Math.max(24, pxW - (pad + innerPadX) * 2);
 
-  let fontPx = Math.max(16, Math.min(48, Math.round(pxH * 0.34)));
-  let iconRadius = hasIcon ? Math.round(fontPx * 0.38) : 0;
-  let gap = hasIcon && label ? Math.round(fontPx * 0.32) : 0;
+  let fontPx = Math.max(18, Math.min(60, Math.round(pxH * 0.31)));
+  let iconRadius = hasIcon ? Math.round(fontPx * 0.42) : 0;
+  let gap = hasIcon && label ? Math.round(fontPx * 0.36) : 0;
   let textW = label ? measureTextWidth(fontPx) : 0;
   let totalW = (hasIcon ? iconRadius * 2 : 0) + gap + textW;
 
-  while (totalW > maxContentW && fontPx > 12) {
+  while (totalW > maxContentW && fontPx > 14) {
     fontPx -= 2;
-    iconRadius = hasIcon ? Math.round(fontPx * 0.38) : 0;
-    gap = hasIcon && label ? Math.round(fontPx * 0.32) : 0;
+    iconRadius = hasIcon ? Math.round(fontPx * 0.42) : 0;
+    gap = hasIcon && label ? Math.round(fontPx * 0.36) : 0;
     textW = label ? measureTextWidth(fontPx) : 0;
     totalW = (hasIcon ? iconRadius * 2 : 0) + gap + textW;
   }
@@ -1818,83 +1894,109 @@ export function fitButtonLayout(
   };
 }
 
+interface M3ButtonStyle {
+  fillTop: string;
+  fillBottom: string;
+  stroke: string;
+  ink: string;
+  shape?: 'pill' | 'squircle';
+  innerSheen?: string;
+}
+
+const M3_FONT_STACK = "'Google Sans', 'Roboto', 'Inter', system-ui, -apple-system, sans-serif";
+
 function drawVectorIcon(
   ctx: CanvasRenderingContext2D,
   icon: ButtonIconKind,
   cx: number,
   cy: number,
   r: number,
+  inkColor = '#eae4f2',
 ): void {
   ctx.save();
-  ctx.fillStyle = '#f8fafc';
-  ctx.strokeStyle = '#f8fafc';
-  ctx.lineWidth = Math.max(2.5, r * 0.16);
+  ctx.fillStyle = inkColor;
+  ctx.strokeStyle = inkColor;
+  ctx.lineWidth = Math.max(3, r * 0.19);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
   switch (icon) {
     case 'play': {
       ctx.beginPath();
-      ctx.moveTo(cx - r * 0.45, cy - r * 0.68);
+      ctx.moveTo(cx - r * 0.42, cy - r * 0.66);
       ctx.lineTo(cx + r * 0.72, cy);
-      ctx.lineTo(cx - r * 0.45, cy + r * 0.68);
+      ctx.lineTo(cx - r * 0.42, cy + r * 0.66);
       ctx.closePath();
       ctx.fill();
+      ctx.stroke();
       break;
     }
     case 'pause': {
-      const bw = r * 0.34;
-      const bh = r * 1.24;
-      ctx.fillRect(cx - r * 0.56, cy - bh / 2, bw, bh);
-      ctx.fillRect(cx + r * 0.22, cy - bh / 2, bw, bh);
+      const bw = r * 0.36;
+      const bh = r * 1.26;
+      const br = bw * 0.46;
+      ctx.beginPath();
+      ctx.roundRect(cx - r * 0.56, cy - bh / 2, bw, bh, br);
+      ctx.roundRect(cx + r * 0.2, cy - bh / 2, bw, bh, br);
+      ctx.fill();
       break;
     }
     case 'prev': {
-      ctx.fillRect(cx - r * 0.72, cy - r * 0.58, r * 0.24, r * 1.16);
+      const bw = r * 0.24;
+      const bh = r * 1.18;
       ctx.beginPath();
-      ctx.moveTo(cx + r * 0.72, cy - r * 0.58);
-      ctx.lineTo(cx - r * 0.28, cy);
-      ctx.lineTo(cx + r * 0.72, cy + r * 0.58);
+      ctx.roundRect(cx - r * 0.72, cy - bh / 2, bw, bh, bw * 0.45);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(cx + r * 0.68, cy - r * 0.56);
+      ctx.lineTo(cx - r * 0.24, cy);
+      ctx.lineTo(cx + r * 0.68, cy + r * 0.56);
       ctx.closePath();
       ctx.fill();
+      ctx.stroke();
       break;
     }
     case 'next': {
-      ctx.fillRect(cx + r * 0.48, cy - r * 0.58, r * 0.24, r * 1.16);
+      const bw = r * 0.24;
+      const bh = r * 1.18;
       ctx.beginPath();
-      ctx.moveTo(cx - r * 0.72, cy - r * 0.58);
-      ctx.lineTo(cx + r * 0.28, cy);
-      ctx.lineTo(cx - r * 0.72, cy + r * 0.58);
+      ctx.roundRect(cx + r * 0.48, cy - bh / 2, bw, bh, bw * 0.45);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(cx - r * 0.68, cy - r * 0.56);
+      ctx.lineTo(cx + r * 0.24, cy);
+      ctx.lineTo(cx - r * 0.68, cy + r * 0.56);
       ctx.closePath();
       ctx.fill();
+      ctx.stroke();
       break;
     }
     case 'back': {
       ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.65, 0.25 * Math.PI, 1.75 * Math.PI);
+      ctx.arc(cx, cy, r * 0.66, 0.24 * Math.PI, 1.72 * Math.PI);
       ctx.stroke();
       ctx.beginPath();
-      ctx.moveTo(cx - r * 0.25, cy - r * 0.65);
-      ctx.lineTo(cx - r * 0.72, cy - r * 0.62);
-      ctx.lineTo(cx - r * 0.55, cy - r * 0.18);
+      ctx.moveTo(cx - r * 0.22, cy - r * 0.72);
+      ctx.lineTo(cx - r * 0.74, cy - r * 0.62);
+      ctx.lineTo(cx - r * 0.5, cy - r * 0.14);
       ctx.closePath();
       ctx.fill();
       break;
     }
     case 'fwd': {
       ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.65, -0.75 * Math.PI, 0.75 * Math.PI);
+      ctx.arc(cx, cy, r * 0.66, -0.72 * Math.PI, 0.76 * Math.PI);
       ctx.stroke();
       ctx.beginPath();
-      ctx.moveTo(cx + r * 0.25, cy - r * 0.65);
-      ctx.lineTo(cx + r * 0.72, cy - r * 0.62);
-      ctx.lineTo(cx + r * 0.55, cy - r * 0.18);
+      ctx.moveTo(cx + r * 0.22, cy - r * 0.72);
+      ctx.lineTo(cx + r * 0.74, cy - r * 0.62);
+      ctx.lineTo(cx + r * 0.5, cy - r * 0.14);
       ctx.closePath();
       ctx.fill();
       break;
     }
     case 'exit': {
-      const k = r * 0.55;
+      const k = r * 0.54;
       ctx.beginPath();
       ctx.moveTo(cx - k, cy - k);
       ctx.lineTo(cx + k, cy + k);
@@ -1908,45 +2010,76 @@ function drawVectorIcon(
       ctx.arc(cx, cy, r * 0.56, 0, Math.PI * 2);
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.2, 0, Math.PI * 2);
+      ctx.moveTo(cx - r * 0.86, cy);
+      ctx.lineTo(cx - r * 0.56, cy);
+      ctx.moveTo(cx + r * 0.56, cy);
+      ctx.lineTo(cx + r * 0.86, cy);
+      ctx.moveTo(cx, cy - r * 0.86);
+      ctx.lineTo(cx, cy - r * 0.56);
+      ctx.moveTo(cx, cy + r * 0.56);
+      ctx.lineTo(cx, cy + r * 0.86);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.22, 0, Math.PI * 2);
       ctx.fill();
       break;
     }
     case 'sr': {
+      // Material 3 Expressive dual sparkle glyph
+      const ox = cx - r * 0.1;
+      const oy = cy + r * 0.06;
+      const sr = r * 0.72;
       ctx.beginPath();
-      ctx.moveTo(cx, cy - r * 0.78);
-      ctx.lineTo(cx + r * 0.22, cy - r * 0.22);
-      ctx.lineTo(cx + r * 0.78, cy);
-      ctx.lineTo(cx + r * 0.22, cy + r * 0.22);
-      ctx.lineTo(cx, cy + r * 0.78);
-      ctx.lineTo(cx - r * 0.22, cy + r * 0.22);
-      ctx.lineTo(cx - r * 0.78, cy);
-      ctx.lineTo(cx - r * 0.22, cy - r * 0.22);
+      ctx.moveTo(ox, oy - sr);
+      ctx.lineTo(ox + sr * 0.26, oy - sr * 0.26);
+      ctx.lineTo(ox + sr, oy);
+      ctx.lineTo(ox + sr * 0.26, oy + sr * 0.26);
+      ctx.lineTo(ox, oy + sr);
+      ctx.lineTo(ox - sr * 0.26, oy + sr * 0.26);
+      ctx.lineTo(ox - sr, oy);
+      ctx.lineTo(ox - sr * 0.26, oy - sr * 0.26);
+      ctx.closePath();
+      ctx.fill();
+      const sx = cx + r * 0.56;
+      const sy = cy - r * 0.54;
+      const mr = r * 0.3;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - mr);
+      ctx.lineTo(sx + mr * 0.3, sy - mr * 0.3);
+      ctx.lineTo(sx + mr, sy);
+      ctx.lineTo(sx + mr * 0.3, sy + mr * 0.3);
+      ctx.lineTo(sx, sy + mr);
+      ctx.lineTo(sx - mr * 0.3, sy + mr * 0.3);
+      ctx.lineTo(sx - mr, sy);
+      ctx.lineTo(sx - mr * 0.3, sy - mr * 0.3);
       ctx.closePath();
       ctx.fill();
       break;
     }
     case 'layers': {
+      // Material 3 Expressive stacked 3D depth planes
       const w = r * 0.78;
       ctx.beginPath();
-      ctx.moveTo(cx, cy - r * 0.62);
-      ctx.lineTo(cx + w, cy - r * 0.12);
-      ctx.lineTo(cx, cy + r * 0.34);
-      ctx.lineTo(cx - w, cy - r * 0.12);
+      ctx.moveTo(cx, cy - r * 0.72);
+      ctx.lineTo(cx + w, cy - r * 0.24);
+      ctx.lineTo(cx, cy + r * 0.22);
+      ctx.lineTo(cx - w, cy - r * 0.24);
       ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(cx - w * 0.92, cy + r * 0.18);
+      ctx.lineTo(cx, cy + r * 0.64);
+      ctx.lineTo(cx + w * 0.92, cy + r * 0.18);
       ctx.stroke();
       break;
     }
     case 'focus': {
       ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.6, 0, Math.PI * 2);
+      ctx.arc(cx, cy, r * 0.58, 0, Math.PI * 2);
       ctx.stroke();
       ctx.beginPath();
-      ctx.moveTo(cx - r * 0.85, cy);
-      ctx.lineTo(cx + r * 0.85, cy);
-      ctx.moveTo(cx, cy - r * 0.85);
-      ctx.lineTo(cx, cy + r * 0.85);
-      ctx.stroke();
+      ctx.arc(cx, cy, r * 0.2, 0, Math.PI * 2);
+      ctx.fill();
       break;
     }
     case 'minus': {
@@ -1977,16 +2110,60 @@ function drawDockBackdropOnCanvas(canvas: HTMLCanvasElement, pxW: number, pxH: n
     return;
   }
   ctx.clearRect(0, 0, pxW, pxH);
-  const grad = ctx.createLinearGradient(0, 0, 0, pxH);
-  grad.addColorStop(0, 'rgba(15, 23, 42, 0.90)');
-  grad.addColorStop(1, 'rgba(6, 10, 22, 0.94)');
-  ctx.fillStyle = grad;
+  const pad = Math.max(12, Math.round(Math.min(pxW, pxH) * 0.04));
+  const innerW = pxW - pad * 2;
+  const innerH = pxH - pad * 2;
+  const radius = Math.min(Math.round(innerH * 0.24), 76);
+
+  // Material 3 Expressive translucent spatial glass container (Surface Container Low)
+  ctx.save();
+  ctx.shadowColor = 'rgba(4, 2, 12, 0.52)';
+  ctx.shadowBlur = Math.max(10, Math.round(pad * 1.1));
+  ctx.shadowOffsetY = Math.max(3, Math.round(pad * 0.35));
+  const baseGrad = ctx.createLinearGradient(0, pad, 0, pxH - pad);
+  baseGrad.addColorStop(0, 'rgba(26, 22, 38, 0.92)');
+  baseGrad.addColorStop(0.55, 'rgba(20, 17, 30, 0.94)');
+  baseGrad.addColorStop(1, 'rgba(14, 12, 23, 0.96)');
+  ctx.fillStyle = baseGrad;
   ctx.beginPath();
-  ctx.roundRect(6, 6, pxW - 12, pxH - 12, 34);
+  ctx.roundRect(pad, pad, innerW, innerH, radius);
+  ctx.fill();
+  ctx.restore();
+
+  // Expressive tonal ambient light wash (top-center M3 Primary aura + soft bottom-right sky)
+  const topAura = ctx.createRadialGradient(pxW * 0.5, pad, 8, pxW * 0.5, pad + innerH * 0.15, pxW * 0.52);
+  topAura.addColorStop(0, 'rgba(208, 188, 255, 0.13)');
+  topAura.addColorStop(0.55, 'rgba(182, 157, 248, 0.04)');
+  topAura.addColorStop(1, 'rgba(208, 188, 255, 0)');
+  ctx.fillStyle = topAura;
+  ctx.beginPath();
+  ctx.roundRect(pad, pad, innerW, innerH, radius);
   ctx.fill();
 
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.34)';
+  const cornerAura = ctx.createRadialGradient(pxW * 0.85, pxH - pad, 6, pxW * 0.85, pxH - pad, pxW * 0.38);
+  cornerAura.addColorStop(0, 'rgba(128, 216, 255, 0.08)');
+  cornerAura.addColorStop(1, 'rgba(128, 216, 255, 0)');
+  ctx.fillStyle = cornerAura;
+  ctx.beginPath();
+  ctx.roundRect(pad, pad, innerW, innerH, radius);
+  ctx.fill();
+
+  // Inner glass top bevel highlight
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+  ctx.beginPath();
+  ctx.roundRect(pad + 3, pad + 3, innerW - 6, innerH - 6, Math.max(8, radius - 3));
+  ctx.stroke();
+
+  // Luminous M3 Expressive glass specular outline
+  const rimGrad = ctx.createLinearGradient(0, pad, 0, pxH - pad);
+  rimGrad.addColorStop(0, 'rgba(234, 221, 255, 0.34)');
+  rimGrad.addColorStop(0.45, 'rgba(208, 188, 255, 0.12)');
+  rimGrad.addColorStop(1, 'rgba(208, 188, 255, 0.18)');
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = rimGrad;
+  ctx.beginPath();
+  ctx.roundRect(pad, pad, innerW, innerH, radius);
   ctx.stroke();
 }
 
@@ -1995,9 +2172,7 @@ function drawButtonOnCanvas(
   pxW: number,
   pxH: number,
   label: string,
-  fillTop: string,
-  fillBottom: string,
-  stroke: string,
+  style: M3ButtonStyle,
   icon?: ButtonIconKind,
 ): void {
   canvas.width = pxW;
@@ -2008,40 +2183,63 @@ function drawButtonOnCanvas(
   }
   ctx.clearRect(0, 0, pxW, pxH);
   const layout = fitButtonLayout(pxW, pxH, label, Boolean(icon), (fontPx) => {
-    ctx.font = `700 ${fontPx}px system-ui, -apple-system, sans-serif`;
+    ctx.font = `600 ${fontPx}px ${M3_FONT_STACK}`;
     if (typeof ctx.measureText === 'function') {
       const w = ctx.measureText(label)?.width;
       if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
         return w;
       }
     }
-    return label.length * fontPx * 0.64;
+    return label.length * fontPx * 0.62;
   });
 
   const pad = layout.pad;
-  const radius = Math.min(28, Math.round((pxH - pad * 2) * 0.34));
+  const innerW = pxW - pad * 2;
+  const innerH = pxH - pad * 2;
+  // Material 3 Expressive shape hierarchy: full stadium pills for primary/tonal actions,
+  // soft squircles for paired numeric steppers (3D - / 3D +).
+  const radius = style.shape === 'squircle' ? Math.round(innerH * 0.34) : Math.round(innerH * 0.5);
+
+  ctx.save();
+  ctx.shadowColor = 'rgba(6, 4, 16, 0.36)';
+  ctx.shadowBlur = Math.max(6, Math.round(pad * 0.85));
+  ctx.shadowOffsetY = Math.max(2, Math.round(pad * 0.28));
   const grad = ctx.createLinearGradient(0, pad, 0, pxH - pad);
-  grad.addColorStop(0, fillTop);
-  grad.addColorStop(1, fillBottom);
+  grad.addColorStop(0, style.fillTop);
+  grad.addColorStop(1, style.fillBottom);
   ctx.fillStyle = grad;
   ctx.beginPath();
-  ctx.roundRect(pad, pad, pxW - pad * 2, pxH - pad * 2, radius);
+  ctx.roundRect(pad, pad, innerW, innerH, radius);
   ctx.fill();
+  ctx.restore();
 
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = stroke;
+  // Subtle top-inner glass sheen for dimensional depth without harsh glare
+  const sheenGrad = ctx.createLinearGradient(0, pad + 2, 0, pad + innerH * 0.55);
+  sheenGrad.addColorStop(0, style.innerSheen ?? 'rgba(255, 255, 255, 0.11)');
+  sheenGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = sheenGrad;
+  ctx.beginPath();
+  ctx.roundRect(pad + 2, pad + 2, innerW - 4, innerH - 4, Math.max(6, radius - 2));
   ctx.stroke();
 
-  ctx.fillStyle = '#f8fafc';
-  ctx.font = `700 ${layout.fontPx}px system-ui, -apple-system, sans-serif`;
+  // Refined hairline tonal rim
+  ctx.lineWidth = 2.25;
+  ctx.strokeStyle = style.stroke;
+  ctx.beginPath();
+  ctx.roundRect(pad, pad, innerW, innerH, radius);
+  ctx.stroke();
+
+  ctx.fillStyle = style.ink;
+  ctx.font = `600 ${layout.fontPx}px ${M3_FONT_STACK}`;
   ctx.textBaseline = 'middle';
 
   if (icon && label) {
-    drawVectorIcon(ctx, icon, layout.iconCenterX, pxH / 2, layout.iconRadius);
+    drawVectorIcon(ctx, icon, layout.iconCenterX, pxH / 2, layout.iconRadius, style.ink);
     ctx.textAlign = 'left';
     ctx.fillText(label, layout.textLeftX, pxH / 2 + 1, layout.textMaxW);
   } else if (icon) {
-    drawVectorIcon(ctx, icon, pxW / 2, pxH / 2, Math.round(pxH * 0.22));
+    drawVectorIcon(ctx, icon, pxW / 2, pxH / 2, Math.round(pxH * 0.22), style.ink);
   } else {
     ctx.textAlign = 'center';
     ctx.fillText(label, pxW / 2, pxH / 2 + 1, layout.textMaxW);
@@ -2049,20 +2247,32 @@ function drawButtonOnCanvas(
 }
 
 function drawReticleOnCanvas(canvas: HTMLCanvasElement): void {
-  canvas.width = 96;
-  canvas.height = 96;
+  canvas.width = 128;
+  canvas.height = 128;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     return;
   }
-  ctx.clearRect(0, 0, 96, 96);
-  const rg = ctx.createRadialGradient(48, 48, 4, 48, 48, 44);
-  rg.addColorStop(0, 'rgba(248, 250, 252, 1)');
-  rg.addColorStop(0.35, 'rgba(56, 189, 248, 0.92)');
-  rg.addColorStop(1, 'rgba(56, 189, 248, 0)');
+  ctx.clearRect(0, 0, 128, 128);
+  const rg = ctx.createRadialGradient(64, 64, 6, 64, 64, 56);
+  rg.addColorStop(0, 'rgba(247, 242, 255, 0.96)');
+  rg.addColorStop(0.26, 'rgba(208, 188, 255, 0.85)');
+  rg.addColorStop(0.55, 'rgba(182, 157, 248, 0.30)');
+  rg.addColorStop(1, 'rgba(208, 188, 255, 0)');
   ctx.fillStyle = rg;
   ctx.beginPath();
-  ctx.arc(48, 48, 44, 0, Math.PI * 2);
+  ctx.arc(64, 64, 56, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = 'rgba(245, 238, 255, 0.95)';
+  ctx.beginPath();
+  ctx.arc(64, 64, 24, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(64, 64, 8, 0, Math.PI * 2);
   ctx.fill();
 }
 
@@ -2082,73 +2292,112 @@ function drawSeekBarOnCanvas(
     return;
   }
   ctx.clearRect(0, 0, pxW, pxH);
-  const grad = ctx.createLinearGradient(0, 6, 0, pxH - 6);
-  grad.addColorStop(0, 'rgba(30, 41, 59, 0.92)');
-  grad.addColorStop(1, 'rgba(15, 23, 42, 0.95)');
-  ctx.fillStyle = grad;
+  const pad = Math.max(8, Math.round(pxH * 0.075));
+  const innerW = pxW - pad * 2;
+  const innerH = pxH - pad * 2;
+  const pillR = Math.round(innerH * 0.5);
+
+  // Material 3 Expressive translucent slider pill housing (Surface Container High)
+  const bgGrad = ctx.createLinearGradient(0, pad, 0, pxH - pad);
+  bgGrad.addColorStop(0, 'rgba(42, 37, 57, 0.86)');
+  bgGrad.addColorStop(1, 'rgba(30, 26, 43, 0.92)');
+  ctx.fillStyle = bgGrad;
   ctx.beginPath();
-  ctx.roundRect(6, 6, pxW - 12, pxH - 12, Math.round((pxH - 12) * 0.35));
+  ctx.roundRect(pad, pad, innerW, innerH, pillR);
   ctx.fill();
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = hoverFrac !== null ? 'rgba(96, 165, 250, 0.85)' : 'rgba(148, 163, 184, 0.32)';
+  ctx.lineWidth = 2.25;
+  ctx.strokeStyle = hoverFrac !== null ? 'rgba(208, 188, 255, 0.72)' : 'rgba(218, 208, 238, 0.18)';
   ctx.stroke();
 
-  const pad = 6;
   const cy = Math.round(pxH * 0.52);
-  ctx.fillStyle = '#e2e8f0';
-  ctx.font = `700 ${Math.round(pxH * 0.28)}px ui-monospace, SFMono-Regular, monospace`;
+  const timeFontPx = Math.max(20, Math.round(pxH * 0.25));
+  const timeMargin = pad + Math.round(pxH * 0.34);
+  ctx.font = `600 ${timeFontPx}px ui-monospace, SFMono-Regular, monospace`;
   ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#eae4f2';
   ctx.textAlign = 'left';
-  ctx.fillText(formatHudTime(currentTime), pad + 20, cy);
+  ctx.fillText(formatHudTime(currentTime), timeMargin, cy);
+  ctx.fillStyle = '#bdb4cb';
   ctx.textAlign = 'right';
-  ctx.fillText(duration > 0 ? formatHudTime(duration) : '--:--', pxW - pad - 20, cy);
+  ctx.fillText(duration > 0 ? formatHudTime(duration) : '--:--', pxW - timeMargin, cy);
 
-  const trackX = Math.round(pxW * 0.15);
-  const trackW = Math.round(pxW * 0.7);
-  const trackH = 16;
-  const trackY = cy - trackH / 2;
-  ctx.fillStyle = 'rgba(71, 85, 105, 0.75)';
-  ctx.beginPath();
-  ctx.roundRect(trackX, trackY, trackW, trackH, 8);
-  ctx.fill();
-
+  // Iconic Material 3 Expressive Slider: thick rounded active bar + gap + tall vertical pill
+  // handle + soft inactive track with end-stop dot.
+  const trackX = Math.round(pxW * 0.14);
+  const trackW = Math.round(pxW * 0.72);
+  const activeH = Math.max(14, Math.round(pxH * 0.12));
+  const inactiveH = Math.max(12, Math.round(pxH * 0.1));
+  const handleW = Math.max(10, Math.round(pxH * 0.068));
+  const handleH = Math.max(36, Math.round(pxH * (hoverFrac !== null ? 0.39 : 0.34)));
+  const handleGap = Math.max(7, Math.round(handleW * 0.75));
   const progress = canSeek && duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
-  const fillW = Math.max(12, Math.round(trackW * progress));
-  const fillGrad = ctx.createLinearGradient(trackX, 0, trackX + trackW, 0);
-  fillGrad.addColorStop(0, '#22d3ee');
-  fillGrad.addColorStop(1, '#3b82f6');
-  ctx.fillStyle = fillGrad;
-  ctx.beginPath();
-  ctx.roundRect(trackX, trackY, fillW, trackH, 8);
-  ctx.fill();
+  const knobX = trackX + trackW * progress;
 
+  // Active segment (left of handle gap)
+  const activeEnd = knobX - handleW * 0.5 - handleGap;
+  if (activeEnd > trackX + 6) {
+    const fillGrad = ctx.createLinearGradient(trackX, 0, trackX + trackW, 0);
+    fillGrad.addColorStop(0, '#c8b3ff');
+    fillGrad.addColorStop(0.65, '#a8c8ff');
+    fillGrad.addColorStop(1, '#84d8ff');
+    ctx.fillStyle = fillGrad;
+    ctx.beginPath();
+    ctx.roundRect(trackX, cy - activeH / 2, activeEnd - trackX, activeH, activeH / 2);
+    ctx.fill();
+  }
+
+  // Inactive segment (right of handle gap) + signature M3 Expressive end-stop dot
+  const inactiveStart = knobX + handleW * 0.5 + handleGap;
+  const trackRight = trackX + trackW;
+  if (trackRight > inactiveStart + 6) {
+    ctx.fillStyle = 'rgba(206, 198, 222, 0.24)';
+    ctx.beginPath();
+    ctx.roundRect(inactiveStart, cy - inactiveH / 2, trackRight - inactiveStart, inactiveH, inactiveH / 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(218, 208, 238, 0.58)';
+    ctx.beginPath();
+    ctx.arc(trackRight - inactiveH * 0.55, cy, Math.max(3, inactiveH * 0.24), 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Hover scrub preview line + Material 3 Expressive Primary Pill Tooltip
   if (hoverFrac !== null && canSeek) {
     const clampedHover = Math.max(0, Math.min(1, hoverFrac));
     const hx = trackX + clampedHover * trackW;
-    ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
-    ctx.fillRect(hx - 2, trackY - 8, 4, trackH + 16);
+    ctx.fillStyle = 'rgba(234, 221, 255, 0.72)';
+    ctx.beginPath();
+    ctx.roundRect(hx - 2.5, cy - handleH * 0.55, 5, handleH * 1.1, 2.5);
+    ctx.fill();
     if (duration > 0) {
       const tip = formatHudTime(clampedHover * duration);
-      const pillW = 104;
-      const pillH = 28;
-      const pillX = Math.max(trackX, Math.min(trackX + trackW - pillW, hx - pillW / 2));
-      const pillY = Math.max(10, trackY - pillH - 6);
-      ctx.fillStyle = 'rgba(2, 6, 23, 0.94)';
+      const pillH = Math.max(30, Math.round(pxH * 0.24));
+      const pillW = Math.max(108, Math.round(pillH * 3.6));
+      const pillX = Math.max(trackX, Math.min(trackRight - pillW, hx - pillW / 2));
+      const pillY = Math.max(pad + 6, cy - handleH * 0.5 - pillH - 8);
+      ctx.save();
+      ctx.shadowColor = 'rgba(10, 4, 28, 0.45)';
+      ctx.shadowBlur = 8;
+      ctx.fillStyle = '#eaddff';
       ctx.beginPath();
-      ctx.roundRect(pillX, pillY, pillW, pillH, 8);
+      ctx.roundRect(pillX, pillY, pillW, pillH, pillH / 2);
       ctx.fill();
-      ctx.fillStyle = '#7dd3fc';
-      ctx.font = '700 20px ui-monospace, SFMono-Regular, monospace';
+      ctx.restore();
+      ctx.fillStyle = '#23005c';
+      ctx.font = `700 ${Math.round(pillH * 0.62)}px ui-monospace, SFMono-Regular, monospace`;
       ctx.textAlign = 'center';
       ctx.fillText(tip, pillX + pillW / 2, pillY + pillH / 2 + 1);
     }
   }
 
-  const knobX = trackX + trackW * progress;
-  ctx.fillStyle = '#f8fafc';
+  // Tall vertical M3 Expressive pill handle
+  ctx.save();
+  ctx.shadowColor = 'rgba(8, 4, 24, 0.52)';
+  ctx.shadowBlur = 10;
+  ctx.fillStyle = '#f5eeff';
   ctx.beginPath();
-  ctx.arc(knobX, cy, 15, 0, Math.PI * 2);
+  ctx.roundRect(knobX - handleW / 2, cy - handleH / 2, handleW, handleH, handleW / 2);
   ctx.fill();
+  ctx.restore();
 }
 
 function applyAnisotropicFiltering(gl: WebGL2RenderingContext, maxAniso = 8): void {
@@ -3773,15 +4022,13 @@ export class SpatialRenderer {
         id: XrControlId,
         tex: WebGLTexture,
         label: string,
-        fillTop: string,
-        fillBottom: string,
-        stroke: string,
+        style: M3ButtonStyle,
         icon?: ButtonIconKind,
       ) => {
         const p = panelById(id);
         if (!p) return;
         const { w, h } = computePanelCanvasSize(p.width, p.height);
-        drawButtonOnCanvas(this.panelCanvas, w, h, label, fillTop, fillBottom, stroke, icon);
+        drawButtonOnCanvas(this.panelCanvas, w, h, label, style, icon);
         uploadCanvasToPanelTexture(gl, tex, this.panelCanvas, this.panelTexSizes);
       };
 
@@ -3792,76 +4039,50 @@ export class SpatialRenderer {
         uploadCanvasToPanelTexture(gl, this.dockBgPanelTex, this.panelCanvas, this.panelTexSizes);
       }
 
+      // Material 3 Expressive tonal surface styles for dark spatial media controls
+      const tonalSurfacePill: M3ButtonStyle = {
+        fillTop: '#312c42',
+        fillBottom: '#252134',
+        stroke: 'rgba(218, 208, 238, 0.22)',
+        ink: '#eae4f2',
+        shape: 'pill',
+      };
+      const tonalStepperSquircle: M3ButtonStyle = {
+        fillTop: '#352f47',
+        fillBottom: '#282338',
+        stroke: 'rgba(218, 208, 238, 0.24)',
+        ink: '#eae4f2',
+        shape: 'squircle',
+      };
+      const errorContainerPill: M3ButtonStyle = {
+        fillTop: '#6b202b',
+        fillBottom: '#51141e',
+        stroke: 'rgba(255, 180, 171, 0.48)',
+        ink: '#ffdad6',
+        shape: 'pill',
+        innerSheen: 'rgba(255, 218, 214, 0.16)',
+      };
+
       drawStatic(
         'recenter',
         this.recenterPanelTex,
         this.videoHudState.hasVideo ? 'CENTER' : 'RECENTER',
-        '#334155',
-        '#1e293b',
-        'rgba(148, 163, 184, 0.72)',
+        tonalSurfacePill,
         'recenter',
       );
       drawStatic(
         'exit',
         this.exitPanelTex,
         this.videoHudState.hasVideo ? 'EXIT' : 'EXIT SPATIALIZE',
-        '#dc2626',
-        '#991b1b',
-        'rgba(254, 202, 202, 0.88)',
+        errorContainerPill,
         'exit',
       );
-      drawStatic(
-        'depth-minus',
-        this.depthMinusPanelTex,
-        '3D -',
-        '#334155',
-        '#1e293b',
-        'rgba(148, 163, 184, 0.55)',
-      );
-      drawStatic(
-        'depth-plus',
-        this.depthPlusPanelTex,
-        '3D +',
-        '#334155',
-        '#1e293b',
-        'rgba(148, 163, 184, 0.55)',
-      );
-      drawStatic(
-        'video-prev',
-        this.prevPanelTex,
-        'PREV',
-        '#334155',
-        '#1e293b',
-        'rgba(148, 163, 184, 0.55)',
-        'prev',
-      );
-      drawStatic(
-        'video-back',
-        this.backPanelTex,
-        '-10s',
-        '#334155',
-        '#1e293b',
-        'rgba(148, 163, 184, 0.55)',
-        'back',
-      );
-      drawStatic(
-        'video-fwd',
-        this.fwdPanelTex,
-        '+10s',
-        '#334155',
-        '#1e293b',
-        'rgba(148, 163, 184, 0.55)',
-        'fwd',
-      );
-      drawStatic(
-        'video-next',
-        this.nextPanelTex,
-        'NEXT',
-        '#334155',
-        '#1e293b',
-        'rgba(148, 163, 184, 0.55)',
-        'next',
-      );
+      drawStatic('depth-minus', this.depthMinusPanelTex, '3D -', tonalStepperSquircle);
+      drawStatic('depth-plus', this.depthPlusPanelTex, '3D +', tonalStepperSquircle);
+      drawStatic('video-prev', this.prevPanelTex, 'PREV', tonalSurfacePill, 'prev');
+      drawStatic('video-back', this.backPanelTex, '-10s', tonalSurfacePill, 'back');
+      drawStatic('video-fwd', this.fwdPanelTex, '+10s', tonalSurfacePill, 'fwd');
+      drawStatic('video-next', this.nextPanelTex, 'NEXT', tonalSurfacePill, 'next');
       this.srModeDirtyKey = '';
       this.envModeDirtyKey = '';
       this.depthPresetDirtyKey = '';
@@ -3888,9 +4109,22 @@ export class SpatialRenderer {
           w,
           h,
           srLabel,
-          isOn ? '#0284c7' : '#334155',
-          isOn ? '#0369a1' : '#1e293b',
-          isOn ? '#7dd3fc' : 'rgba(148, 163, 184, 0.55)',
+          isOn
+            ? {
+                fillTop: '#1c4263',
+                fillBottom: '#13304b',
+                stroke: 'rgba(128, 216, 255, 0.50)',
+                ink: '#c7e7ff',
+                shape: 'pill',
+                innerSheen: 'rgba(199, 231, 255, 0.16)',
+              }
+            : {
+                fillTop: '#2c273b',
+                fillBottom: '#211d2d',
+                stroke: 'rgba(202, 196, 208, 0.18)',
+                ink: '#bfb8cc',
+                shape: 'pill',
+              },
           'sr',
         );
         uploadCanvasToPanelTexture(gl, this.srModePanelTex, this.panelCanvas, this.panelTexSizes);
@@ -3909,25 +4143,33 @@ export class SpatialRenderer {
             : this.vrEnvironment === 'void'
               ? 'ENV: VOID'
               : 'ENV: VENICE';
-        const fillTop =
+        const envStyle: M3ButtonStyle =
           this.vrEnvironment === 'ambient'
-            ? '#4f46e5'
+            ? {
+                fillTop: '#41336d',
+                fillBottom: '#302454',
+                stroke: 'rgba(208, 188, 255, 0.46)',
+                ink: '#eaddff',
+                shape: 'pill',
+                innerSheen: 'rgba(234, 221, 255, 0.16)',
+              }
             : this.vrEnvironment === 'void'
-              ? '#334155'
-              : '#b45309';
-        const fillBottom =
-          this.vrEnvironment === 'ambient'
-            ? '#3730a3'
-            : this.vrEnvironment === 'void'
-              ? '#1e293b'
-              : '#78350f';
-        const stroke =
-          this.vrEnvironment === 'ambient'
-            ? '#a5b4fc'
-            : this.vrEnvironment === 'void'
-              ? 'rgba(148, 163, 184, 0.72)'
-              : '#fcd34d';
-        drawButtonOnCanvas(this.panelCanvas, w, h, envLabel, fillTop, fillBottom, stroke);
+              ? {
+                  fillTop: '#2d293b',
+                  fillBottom: '#211e2d',
+                  stroke: 'rgba(202, 196, 208, 0.22)',
+                  ink: '#dfd9ea',
+                  shape: 'pill',
+                }
+              : {
+                  fillTop: '#593b18',
+                  fillBottom: '#41290f',
+                  stroke: 'rgba(255, 204, 128, 0.48)',
+                  ink: '#ffe0b5',
+                  shape: 'pill',
+                  innerSheen: 'rgba(255, 224, 181, 0.16)',
+                };
+        drawButtonOnCanvas(this.panelCanvas, w, h, envLabel, envStyle);
         uploadCanvasToPanelTexture(gl, this.envModePanelTex, this.panelCanvas, this.panelTexSizes);
       }
     }
@@ -3944,9 +4186,14 @@ export class SpatialRenderer {
           w,
           h,
           presetCfg.shortLabel,
-          '#0d9488',
-          '#0f766e',
-          '#5eead4',
+          {
+            fillTop: '#164540',
+            fillBottom: '#0f332f',
+            stroke: 'rgba(110, 231, 216, 0.46)',
+            ink: '#b7f7ee',
+            shape: 'pill',
+            innerSheen: 'rgba(183, 247, 238, 0.15)',
+          },
           'layers',
         );
         uploadCanvasToPanelTexture(gl, this.depthPresetPanelTex, this.panelCanvas, this.panelTexSizes);
@@ -3960,7 +4207,21 @@ export class SpatialRenderer {
       const focusPanel = panelById('depth-focus');
       if (focusPanel) {
         const { w, h } = computePanelCanvasSize(focusPanel.width, focusPanel.height);
-        drawButtonOnCanvas(this.panelCanvas, w, h, focusInfo.label, '#2563eb', '#1e40af', '#93c5fd', 'focus');
+        drawButtonOnCanvas(
+          this.panelCanvas,
+          w,
+          h,
+          focusInfo.label,
+          {
+            fillTop: '#2c3a73',
+            fillBottom: '#1f2a57',
+            stroke: 'rgba(168, 194, 255, 0.46)',
+            ink: '#dae4ff',
+            shape: 'pill',
+            innerSheen: 'rgba(218, 228, 255, 0.15)',
+          },
+          'focus',
+        );
         uploadCanvasToPanelTexture(gl, this.depthFocusPanelTex, this.panelCanvas, this.panelTexSizes);
       }
     }
@@ -3975,14 +4236,20 @@ export class SpatialRenderer {
       const playPanel = panelById('video-play-pause');
       if (playPanel) {
         const { w, h } = computePanelCanvasSize(playPanel.width, playPanel.height);
+        // Material 3 Expressive Hero Primary Action Pill (luminous lavender + deep violet ink)
         drawButtonOnCanvas(
           this.panelCanvas,
           w,
           h,
           this.videoHudState.paused ? 'PLAY' : 'PAUSE',
-          '#3b82f6',
-          '#1d4ed8',
-          '#bfdbfe',
+          {
+            fillTop: '#dfd0ff',
+            fillBottom: '#bfa5fb',
+            stroke: 'rgba(255, 255, 255, 0.55)',
+            ink: '#23005c',
+            shape: 'pill',
+            innerSheen: 'rgba(255, 255, 255, 0.42)',
+          },
           this.videoHudState.paused ? 'play' : 'pause',
         );
         uploadCanvasToPanelTexture(gl, this.playPausePanelTex, this.panelCanvas, this.panelTexSizes);
@@ -4753,7 +5020,7 @@ export class SpatialRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.flowFieldTex);
     gl.uniform1i(this.uJbuFlowTexLoc, 13);
     gl.uniform1f(this.uJbuHasFlow, this.hasFlowRef ? 1.0 : 0.0);
-    gl.uniform2f(this.uJbuMaxFlowUv, 4 / FLOW_FBO_W, 4 / FLOW_FBO_H);
+    gl.uniform2f(this.uJbuMaxFlowUv, 2.2 / FLOW_FBO_W, 2.2 / FLOW_FBO_H);
     gl.uniform1f(this.uJbuDepthLerp, depthLerp);
     gl.uniform2f(this.uJbuDepthTexel, this.depthTexel[0], this.depthTexel[1]);
     gl.uniform4f(
@@ -5257,7 +5524,9 @@ export class SpatialRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.getTextureForPanelId(panel.id));
       gl.uniform3f(this.uPanelOffset, panel.x, panel.y, panel.z);
       gl.uniform2f(this.uPanelSize, panel.width, panel.height);
-      gl.uniform1f(this.uPanelHighlight, this.hoverControlId === panel.id ? 1 : 0);
+      const isHovered = this.hoverControlId === panel.id;
+      const highlight = isHovered ? (panel.id === 'video-seek' ? 0.4 : 1) : 0;
+      gl.uniform1f(this.uPanelHighlight, highlight);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 

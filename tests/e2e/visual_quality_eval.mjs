@@ -506,10 +506,11 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
         if (c > nbrMax + 24 || c < nbrMin - 24) {
           pinholeCount++;
         }
-        // Horizontal comb-streak / rubber smear: flat along horizontal scanline, sharp jump vertically
+        // Horizontal comb-streak / rubber smear OR sharp vertical slit tear cut across rim
         const gx = Math.abs(r1 - l1);
         const gy = Math.abs(d1 - u1);
-        if (gy > 22 && gx < 10) {
+        const vertSlitTear = gx > 26 && gy < 9 && (l1 - c) * (r1 - c) > 225;
+        if ((gy > 22 && gx < 10) || vertSlitTear) {
           streakTearCount++;
         }
         // Binary 1px hard-step staircase detector on high-contrast silhouette edges
@@ -549,14 +550,91 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     (shiftedRimR.hardStepFrac + 0.04) / (centerRimR.hardStepFrac + 0.04),
   );
 
-  // Score 0..100: penalize contour sawtooth spikes, mesh-triangle outward protrusions,
-  // elevated diagonal alias energy, rim confetti speckles, comb-streak tearing, and hard steps.
-  const curvPenalty = clamp((meanCurvPx - 0.55) * 24, 0, 28);
-  const sawPenalty = clamp((sawtoothFrac - 0.08) * 120, 0, 24);
-  const spikePenalty = clamp((spikeProtrusionExcess - 1.25) * 28, 0, 28);
-  const hfPenalty = clamp((aliasExcessRatio - 1.08) * 65, 0, 24);
+  // 4. Dedicated Interior Foreground Body/Face Tear Detector:
+  //    Catches Layer-1 depthJump holes, rBg3 wide-subject boundary cracks, and background-bleed
+  //    slits punched through faces, noses, shoulders, chests, and sleeves.
+  const measureInteriorTearFrac = (im, widthLim, heightLim) => {
+    const bw = Math.max(0.06, bx1 - bx0);
+    const bh = Math.max(0.06, by1 - by0);
+    const xa = clamp(Math.floor(widthLim * (bx0 + bw * 0.16)), 4, widthLim - 5);
+    const xb = clamp(Math.ceil(widthLim * (bx1 - bw * 0.16)), xa + 2, widthLim - 5);
+    const ya = clamp(Math.floor(heightLim * (by0 + bh * 0.1)), 4, heightLim - 5);
+    const yb = clamp(Math.floor(heightLim * (by1 - bh * 0.1)), ya + 2, heightLim - 5);
+    let tears = 0;
+    let total = 0;
+    for (let y = ya; y < yb; y++) {
+      for (let x = xa; x < xb; x++) {
+        const c = lumaAt(im, x, y);
+        const l1 = lumaAt(im, x - 1, y);
+        const r1 = lumaAt(im, x + 1, y);
+        const u1 = lumaAt(im, x, y - 1);
+        const d1 = lumaAt(im, x, y + 1);
+        const gx = Math.abs(r1 - l1);
+        const gy = Math.abs(d1 - u1);
+        // Isolated 1-2px vertical or horizontal slit/hole cut inside a solid body/face surface
+        const vSlit = (l1 - c) * (r1 - c) > 289 && gy < 12;
+        const hSlit = (u1 - c) * (d1 - c) > 289 && gx < 12;
+        if (vSlit || hSlit) {
+          tears++;
+        }
+        total++;
+      }
+    }
+    return tears / Math.max(1, total);
+  };
+
+  // 5. Detached Floating Contour / Bokeh-Arc Tear Detector on Layer-0 Disocclusion Strips:
+  //    Catches thin dark hair/coat contour arcs left painted on Layer 0 15-45px outside the
+  //    shifted foreground silhouette in stereo and 6DoF orbit views.
+  const measureDetachedArcFrac = (im, widthLim, heightLim, x0Frac, x1Frac) => {
+    const xa = clamp(Math.floor(widthLim * x0Frac), 4, widthLim - 5);
+    const xb = clamp(Math.ceil(widthLim * x1Frac), xa + 2, widthLim - 5);
+    const ya = clamp(Math.floor(heightLim * (by0 + 0.04)), 4, heightLim - 5);
+    const yb = clamp(Math.floor(heightLim * Math.min(0.92, by1 - 0.04)), ya + 2, heightLim - 5);
+    let arcPixels = 0;
+    let total = 0;
+    for (let y = ya; y < yb; y++) {
+      for (let x = xa; x < xb; x++) {
+        const c = lumaAt(im, x, y);
+        const l1 = lumaAt(im, x - 1, y);
+        const r1 = lumaAt(im, x + 1, y);
+        const l2 = lumaAt(im, x - 2, y);
+        const r2 = lumaAt(im, x + 2, y);
+        // Thin 1-3px dark/bright detached ribbon on an otherwise smooth background
+        const ridge = (l2 - c) * (r2 - c) > 225 && Math.abs(l2 - r2) < 28;
+        const microRidge = (l1 - c) * (r1 - c) > 196 && Math.abs(l1 - r1) < 22;
+        if (ridge || microRidge) {
+          arcPixels++;
+        }
+        total++;
+      }
+    }
+    return arcPixels / Math.max(1, total);
+  };
+
+  const centerIntTear = measureInteriorTearFrac(refImg, cw, ch);
+  const shiftedIntTear = measureInteriorTearFrac(tgtImg, w, h);
+  const interiorTearExcess = (shiftedIntTear + 0.0015) / (centerIntTear + 0.0015);
+
+  const centerArcL = measureDetachedArcFrac(refImg, cw, ch, bx0 - 0.125, bx0 - 0.04);
+  const centerArcR = measureDetachedArcFrac(refImg, cw, ch, bx1 + 0.04, bx1 + 0.125);
+  const shiftedArcL = measureDetachedArcFrac(tgtImg, w, h, bx0 - 0.125, bx0 - 0.04);
+  const shiftedArcR = measureDetachedArcFrac(tgtImg, w, h, bx1 + 0.04, bx1 + 0.125);
+  const detachedArcExcess = Math.max(
+    (shiftedArcL + 0.002) / (centerArcL + 0.002),
+    (shiftedArcR + 0.002) / (centerArcR + 0.002),
+  );
+
+  // Score 0..100: heavily penalize ALL tear types (rim comb-streaks/slits, interior body holes,
+  // detached Layer-0 floating ghost arcs, mesh-triangle spikes), sawtooth curvature & hard steps.
+  const curvPenalty = clamp((meanCurvPx - 0.55) * 24, 0, 26);
+  const sawPenalty = clamp((sawtoothFrac - 0.08) * 120, 0, 22);
+  const spikePenalty = clamp((spikeProtrusionExcess - 1.2) * 35, 0, 32);
+  const hfPenalty = clamp((aliasExcessRatio - 1.08) * 60, 0, 22);
   const confettiPenalty = clamp((confettiSpeckleExcess - 1.2) * 35, 0, 25);
-  const streakPenalty = clamp((streakTearExcess - 1.15) * 40, 0, 30);
+  const streakPenalty = clamp((streakTearExcess - 1.12) * 55, 0, 35);
+  const interiorTearPenalty = clamp((interiorTearExcess - 1.15) * 60, 0, 35);
+  const detachedArcPenalty = clamp((detachedArcExcess - 1.18) * 50, 0, 30);
   const hardStepPenalty = clamp((hardStepExcess - 1.12) * 35, 0, 20);
   const score = clamp(
     100 -
@@ -566,6 +644,8 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
       hfPenalty -
       confettiPenalty -
       streakPenalty -
+      interiorTearPenalty -
+      detachedArcPenalty -
       hardStepPenalty,
     0,
     100,
@@ -581,6 +661,8 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     zipperPinholeFrac: Number(zipperPinholeFrac.toFixed(5)),
     confettiSpeckleExcess: Number(confettiSpeckleExcess.toFixed(3)),
     streakTearExcess: Number(streakTearExcess.toFixed(3)),
+    interiorTearExcess: Number(interiorTearExcess.toFixed(3)),
+    detachedArcExcess: Number(detachedArcExcess.toFixed(3)),
     hardStepExcess: Number(hardStepExcess.toFixed(3)),
     centerHf: Number(centerHf.toFixed(3)),
     shiftedHf: Number(shiftedHf.toFixed(3)),
@@ -1645,6 +1727,7 @@ async function run() {
         aliasScore: frameAlias.score,
         meanCurvPx: frameAlias.meanCurvPx,
         sawtoothFrac: frameAlias.sawtoothFrac,
+        interiorTearExcess: frameAlias.interiorTearExcess,
       });
     }
 
@@ -1722,11 +1805,11 @@ async function run() {
 
     const overallScore = Number(
       (
-        stereoScore * 0.2 +
-        silhouetteScore * 0.3 +
-        ghostScore * 0.22 +
-        srScore * 0.18 +
-        stabilityScore * 0.1
+        stereoScore * 0.18 +
+        silhouetteScore * 0.38 +
+        ghostScore * 0.2 +
+        srScore * 0.16 +
+        stabilityScore * 0.08
       ).toFixed(1),
     );
     const grade =
@@ -1785,6 +1868,19 @@ async function run() {
         ),
         maxPortraitStreakTearExcess: Number(
           Math.max(portraitAliasOrbitR.streakTearExcess, portraitAliasOrbitL.streakTearExcess).toFixed(3),
+        ),
+        maxPortraitInteriorTearExcess: Number(
+          Math.max(
+            portraitAliasOrbitR.interiorTearExcess,
+            portraitAliasOrbitL.interiorTearExcess,
+            portraitAliasSbsGpu.interiorTearExcess,
+          ).toFixed(3),
+        ),
+        maxPortraitDetachedArcExcess: Number(
+          Math.max(portraitAliasOrbitR.detachedArcExcess, portraitAliasOrbitL.detachedArcExcess).toFixed(3),
+        ),
+        meanVideoInteriorTearExcess: Number(
+          mean(perFrameResults.map((r) => r.interiorTearExcess)).toFixed(3),
         ),
         maxPortraitConfettiExcess: Number(
           Math.max(
@@ -1860,9 +1956,28 @@ async function run() {
       `Silhouette anti-aliasing score too low (${silhouetteScore.toFixed(1)} < 82)`,
     );
     assert(
-      Math.max(portraitAliasOrbitR.streakTearExcess, portraitAliasOrbitL.streakTearExcess) < 1.35,
-      `Horizontal comb-streak tear exceeded limit (R=${portraitAliasOrbitR.streakTearExcess}, ` +
+      Math.max(portraitAliasOrbitR.streakTearExcess, portraitAliasOrbitL.streakTearExcess) < 1.28,
+      `Rim comb-streak/slit tear exceeded limit (R=${portraitAliasOrbitR.streakTearExcess}, ` +
         `L=${portraitAliasOrbitL.streakTearExcess})`,
+    );
+    assert(
+      Math.max(
+        portraitAliasOrbitR.interiorTearExcess,
+        portraitAliasOrbitL.interiorTearExcess,
+        portraitAliasSbsGpu.interiorTearExcess,
+      ) < 1.38,
+      `Interior foreground body/face tear exceeded limit (R=${portraitAliasOrbitR.interiorTearExcess}, ` +
+        `L=${portraitAliasOrbitL.interiorTearExcess}, SBS=${portraitAliasSbsGpu.interiorTearExcess})`,
+    );
+    assert(
+      Math.max(portraitAliasOrbitR.detachedArcExcess, portraitAliasOrbitL.detachedArcExcess) < 1.45,
+      `Detached Layer-0 floating ghost-arc tear exceeded limit ` +
+        `(R=${portraitAliasOrbitR.detachedArcExcess}, L=${portraitAliasOrbitL.detachedArcExcess})`,
+    );
+    assert(
+      mean(perFrameResults.map((r) => r.interiorTearExcess)) < 1.45,
+      `Moving-video interior body tear exceeded limit ` +
+        `(mean=${mean(perFrameResults.map((r) => r.interiorTearExcess)).toFixed(3)})`,
     );
     assert(
       Math.max(
@@ -1874,7 +1989,7 @@ async function run() {
         `L=${portraitAliasOrbitL.confettiSpeckleExcess}, SBS=${portraitAliasSbsGpu.confettiSpeckleExcess})`,
     );
     assert(
-      Math.max(portraitAliasOrbitR.spikeProtrusionExcess, portraitAliasOrbitL.spikeProtrusionExcess) < 1.8,
+      Math.max(portraitAliasOrbitR.spikeProtrusionExcess, portraitAliasOrbitL.spikeProtrusionExcess) < 1.55,
       `Mesh-triangle sawtooth spike protrusion exceeded limit ` +
         `(R=${portraitAliasOrbitR.spikeProtrusionExcess}, L=${portraitAliasOrbitL.spikeProtrusionExcess})`,
     );

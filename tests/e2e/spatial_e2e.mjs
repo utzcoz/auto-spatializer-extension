@@ -953,7 +953,20 @@ async function run() {
     );
 
     await clickNode(ov.xrNodeId);
-    await sleep(500);
+    // Wait until cold-start auto-reanchor window (>15 frames) settles before turning headYaw
+    for (let i = 0; i < 30; i++) {
+      const fRes = await cdp.send(
+        'Runtime.evaluate',
+        {
+          contextId: extCtxId,
+          expression: 'window.__XR_TEST_STATE__?.framesRendered ?? 0',
+          returnByValue: true,
+        },
+        pageSession,
+      );
+      if (Number(fRes.result.value) > 16) break;
+      await sleep(100);
+    }
     ov = (await inspectDomState()).overlays[0];
     assert(ov, 'Overlay closed unexpectedly on Enter WebXR');
     assert.equal(ov.xrText, 'Exit WebXR');
@@ -983,12 +996,12 @@ async function run() {
     assert(xrStats.result.value.frames >= 4, 'Expected active WebXR rAF stereo frame loop');
     assert.equal(xrStats.result.value.eyes, xrStats.result.value.frames * 2);
 
-    // Trigger RECENTER panel hit via tracked controller ray (-0.33, 0.6764, -1.68)
+    // Trigger RECENTER panel hit via tracked controller ray (-0.53, 0.9066, -1.68)
     await cdp.send(
       'Runtime.evaluate',
       {
         contextId: extCtxId,
-        expression: 'window.__XR_TEST_STATE__.fireSelectAt(-0.33, 0.6764, -1.68)',
+        expression: 'window.__XR_TEST_STATE__.fireSelectAt(-0.53, 0.9066, -1.68)',
       },
       pageSession,
     );
@@ -996,13 +1009,13 @@ async function run() {
     assert.equal((await inspectDomState()).overlays.length, 1, 'RECENTER must keep session open');
 
     // Verify RECENTER actually moved the anchor to headYaw=0.61:
-    // aiming at the old unrotated +0.33 position must miss EXIT, while aiming at the
-    // rotated EXIT panel position (+0.33*cos(0.61) - 1.68*sin(0.61), ...) must hit & exit!
+    // aiming at the old unrotated +0.53 position must miss EXIT, while aiming at the
+    // rotated EXIT panel position (+0.53*cos(0.61) - 1.68*sin(0.61), ...) must hit & exit!
     await cdp.send(
       'Runtime.evaluate',
       {
         contextId: extCtxId,
-        expression: 'window.__XR_TEST_STATE__.fireSelectAt(0.33, 0.6764, -1.68)',
+        expression: 'window.__XR_TEST_STATE__.fireSelectAt(0.53, 0.9066, -1.68)',
       },
       pageSession,
     );
@@ -1014,7 +1027,7 @@ async function run() {
     );
 
     const yaw = 0.61;
-    const lx = 0.33;
+    const lx = 0.53;
     const lz = -1.68;
     const exitX = lx * Math.cos(yaw) + lz * Math.sin(yaw);
     const exitZ = -lx * Math.sin(yaw) + lz * Math.cos(yaw);
@@ -1022,7 +1035,7 @@ async function run() {
       'Runtime.evaluate',
       {
         contextId: extCtxId,
-        expression: `window.__XR_TEST_STATE__.fireSelectAt(${exitX.toFixed(4)}, 0.6764, ${exitZ.toFixed(4)})`,
+        expression: `window.__XR_TEST_STATE__.fireSelectAt(${exitX.toFixed(4)}, 0.9066, ${exitZ.toFixed(4)})`,
       },
       pageSession,
     );

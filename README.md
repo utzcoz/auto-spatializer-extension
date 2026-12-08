@@ -37,9 +37,9 @@
 | **Local Commercial-Safe Depth** | On-demand `CacheStorage` models (Incognito memory fallback): **DA-V2 Small** FP16/Q4 default (Apache-2.0), **MoGe-2 ViT-S** (MIT), **Distill-Any-Depth** (MIT), and **DA-V3** (Apache-2.0). |
 | **Hybrid `< 1080p → 1080p` Upscaling** | Live 90fps **2-pass WebGL2 Catmull-Rom + RCAS** upscales `< 1080p` media to `1080p` (zero-flush `gl.LINEAR` in WebXR, auto-mipmapped on minified desktop/SBS) and keeps `>= 1080p` original quality untouched; paused/still **Swin2SR 4×/2×** & **Real-ESRGAN 4×**. |
 | **Zero-Dizziness 6DoF WebXR** | Direct `immersive-vr` / `immersive-ar` entry at native HMD resolution (`90Hz`), `2.7 m` distance (`68° × 48°` FOV), explicit `+0.84 m` people pop (`0.905°` vergence span, `0.037 D` VAC). |
-| **90Hz Tear-Free Silhouettes** | Capability-sized `192×108` mesh (`128×72` constrained), `1024×576 RGBA16F` JBU (`8.8%` bg envelope), 2-ring `~9.5%` inpainting, **1-ring topological cliff discard** + **background-gated 4-tap Tent-RGSS AA**, 90Hz optical flow. |
+| **90Hz Tear-Free Silhouettes** | Capability-sized `192×108` mesh (`128×72` constrained), `1024×576 RGBA16F` JBU (`r1+r2` bokeh guard + identical-color healing), 2-ring `~10.3%` inpainting, **1-ring topological cliff discard** + **background-gated 4-tap Tent-RGSS AA**, consensus optical flow. |
 | **VR Environments & Spatial Audio** | **Ambient Mood** (`2.2 s` EMA halo), **Cinema Void**, and CC0 **Venice Twilight** with 6DoF stereo floor + HMD-tracked Web Audio HRTF. |
-| **XR HUD, Recenter & Continuity** | 3s auto-hide frosted HUD; recenter via OpenXR `reset`, HUD `RECENTER`, or thumbstick click; seamless SPA & cross-page next-video auto-resume. |
+| **Material 3 Expressive UI & XR HUD** | Unified **Material 3 Expressive** dark spatial theme across Popup, On-Page Trigger, 3D Stage, XR Tab Viewer, and elevated WebXR dock (`-20.8°` top, `2200 px/m`, spatial hover lift, 3s auto-hide, recenter, cross-page resume). |
 | **Fallbacks & Audio Focus** | Visible-tab crop and `1080p` `viewer.html` (`chrome.tabCapture`) for CORS-protected streams; mutes overlapping page/tab audio and restores cleanly on exit. |
 
 ---
@@ -62,13 +62,18 @@ cd auto-spatializer-extension
 
 Outputs `dist/` with ONNX Runtime WebGPU/WASM assets in `dist/ort/` and **zero bundled weights**.
 
-### Load in Chrome / Chromium
+### Load in Chrome / Chromium (Developer Mode)
 
-1. Open `chrome://extensions` and enable **Developer mode**.
-2. Click **Load unpacked** and select `auto-spatializer-extension/dist`.
-3. *(Optional)* Enable **Allow in Incognito** (runs in isolated `"incognito": "split"` mode).
-4. Open any media page (or [`tests/test_page.html`](tests/test_page.html)), hover over media, and click **`3D WebXR`**.
-5. Models download once into browser storage on first use (or via the popup **Download** button).
+- **From a GitHub Release ZIP:** Download and unzip `auto-spatializer-extension-*.zip` to a permanent folder.
+- **From Source:** Build `dist/` with `./scripts/build-venv.sh` (or `npm ci && npm run build`).
+- **Install Unpacked:**
+  1. Open `chrome://extensions` and toggle **Developer mode** ON (top-right).
+  2. Click **Load unpacked** and select `dist/` (or the unzipped release folder).
+  3. *(Optional)* Click **Details** → enable **Allow in Incognito** (isolated `"incognito": "split"`) and **Allow access to file URLs** (for local [`tests/test_page.html`](tests/test_page.html)).
+- **Use & Reload During Development:**
+  - Hover any web `<video>`, `<img>`, `<canvas>`, or `<svg>` and click **`3D WebXR`** (models cache locally on first use or via popup **Download**).
+  - After code edits, run `npm run build`, click **Reload (`↻`)** on the extension card in `chrome://extensions`, and refresh the page.
+  - Use the **service worker** / **offscreen** links on `chrome://extensions` to inspect background and ONNX DevTools logs.
 
 ### Controls & Modes
 
@@ -144,8 +149,8 @@ Opt-in cross-process `blink.user_timing` tracing with **zero overhead when disab
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**, and **8-gate Objective Eval (`97.2/100 A+`)**. |
-| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.8/100 A`**): per-side silhouette spike/smear gates (`100.0/99.3` orbit, `99.5` SBS), architecture, 4K 360°, 12-frame tear-free moving video, H.264 480p → 1080p (`99.7` SR). |
+| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**, **8-gate Objective Eval (`97.2/100 A+`)**. |
+| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`91.5/100 A`**, 38% tear/silhouette weight): rim comb/slit (`1.099`), interior body (`1.083` / `0.657` video), detached ghost-arc (`1.198`), spikes (`0.881`), 4K 360°, H.264 480p → 1080p (`99.7` SR). |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Sub-pixel center-eye linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (media patterns, stereo modes, WebXR, mobile) + [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (UI, Incognito, audio, video continuity). |
 | **Local ONNX & Perfetto E2E** | `npm run verify-model` / `node tests/e2e/perfetto_trace_e2e.mjs` | Validates local ONNX tensor output and cross-process `AS:*` Perfetto spans. |

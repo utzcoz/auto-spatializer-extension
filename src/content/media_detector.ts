@@ -167,29 +167,39 @@ export class MediaDetector {
         pointer-events: auto;
         display: inline-flex;
         align-items: center;
-        gap: 5px;
-        padding: 5px 10px;
+        gap: 6px;
+        padding: 6px 13px;
         border-radius: 999px;
-        border: 1px solid rgba(255, 255, 255, 0.28);
-        background: rgba(15, 23, 42, 0.84);
-        backdrop-filter: blur(8px);
-        color: #f8fafc;
-        font: 600 12px/1 system-ui, -apple-system, sans-serif;
-        letter-spacing: 0.02em;
+        border: 1px solid rgba(218, 208, 238, 0.34);
+        background: linear-gradient(180deg, rgba(35, 30, 52, 0.90), rgba(22, 18, 35, 0.94));
+        backdrop-filter: blur(14px);
+        color: #eae4f2;
+        font: 600 12px/1 'Google Sans', 'Roboto', 'Inter', system-ui, -apple-system, sans-serif;
+        letter-spacing: 0.01em;
         cursor: pointer;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-        transition: transform 120ms ease, background 120ms ease, border-color 120ms ease;
+        box-shadow: 0 6px 18px rgba(6, 3, 20, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+        transition: transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1), background 140ms ease,
+          border-color 140ms ease, color 140ms ease;
       }
       .as-btn:hover {
-        transform: scale(1.06);
-        background: rgba(37, 99, 235, 0.92);
-        border-color: rgba(191, 219, 254, 0.8);
+        transform: translateY(-1px) scale(1.06);
+        background: linear-gradient(180deg, #dfd0ff, #bfa5fb);
+        border-color: rgba(255, 255, 255, 0.6);
+        color: #23005c;
+      }
+      .as-btn:active {
+        transform: scale(0.98);
       }
       .as-dot {
         width: 7px;
         height: 7px;
         border-radius: 50%;
-        background: linear-gradient(135deg, #22d3ee, #f472b6);
+        background: linear-gradient(135deg, #d0bcff, #84d8ff);
+        box-shadow: 0 0 8px rgba(208, 188, 255, 0.7);
+      }
+      .as-btn:hover .as-dot {
+        background: #23005c;
+        box-shadow: none;
       }
       @media (pointer: coarse) {
         .as-btn {

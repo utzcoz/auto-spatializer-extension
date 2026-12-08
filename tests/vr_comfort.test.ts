@@ -147,12 +147,14 @@ describe('depth presets and XR effective depth scaling', () => {
     const exitPanel = imgPanels.find((p) => p.id === 'exit')!;
     expect(exitPanel.x).toBeGreaterThan(0.3);
     expect(exitPanel.y).toBeLessThan(-0.9);
-    // Verify video HUD dock clears the bottom of the enlarged 74°x46° 16:9 screen
+    // Verify video HUD dock sits moderately elevated along the 16:9 screen bottom edge
+    // (closer to center FOV without intruding into video or dropping into peripheral blur).
     const screen16 = computeComfortableScreenSize(16 / 9, 2.0);
     const vidDock2m = buildXrControlPanels(2.0, true).find((p) => p.id === 'dock-bg')!;
     const screenBottomTan = (screen16.height * 0.5 + 0.04) / 2.0;
     const dockTopTan = -(vidDock2m.y + vidDock2m.height * 0.5) / Math.abs(vidDock2m.z);
-    expect(dockTopTan).toBeGreaterThanOrEqual(screenBottomTan - 0.005);
+    expect(dockTopTan).toBeGreaterThanOrEqual(screenBottomTan - 0.035);
+    expect(dockTopTan).toBeLessThanOrEqual(0.44);
 
     const videoPanels = buildXrControlPanels(2.8, true);
     expect(videoPanels).toHaveLength(15);
