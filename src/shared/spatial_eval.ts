@@ -108,6 +108,9 @@ export interface SpatializerEvaluationReport {
       psnr720DeltaDb: number;
       psnr1080DeltaDb: number;
       acuityGain1080: number;
+      mtfGain1080: number;
+      effectivePpdRatio: number;
+      temporalShimmerRatio: number;
       ringingOvershootFrac: number;
       colorBiasU8: number;
     }>;
@@ -1228,6 +1231,62 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
   const ringingOvershootFrac = Number((overshootCount / Math.max(1, pxCount)).toFixed(5));
   const colorBiasU8 = Number((Math.abs(lumSrSum - lumBaseSum) / Math.max(1, pxCount)).toFixed(3));
 
+  // Optical VR upscaling resolution metrics:
+  // 1) MTF contrast preservation & effective PPD recovery on the vertical architectural grating
+  //    (x in [114..176], y in [20..90]) comparing SR vs bilinear baseline & native 1080p ground truth.
+  const measureGratingMtf = (buf: Uint8Array): number => {
+    let modSum = 0;
+    let rows = 0;
+    for (let y = 20; y < 90; y += 2) {
+      let rowMin = 255;
+      let rowMax = 0;
+      for (let x = 114; x < 176; x++) {
+        const l = lumaOf(buf, gt1080W, x, y);
+        if (l < rowMin) rowMin = l;
+        if (l > rowMax) rowMax = l;
+      }
+      modSum += (rowMax - rowMin) / Math.max(1, rowMax + rowMin);
+      rows++;
+    }
+    return modSum / Math.max(1, rows);
+  };
+  const mtfGt = measureGratingMtf(gt1080);
+  const mtfBase = measureGratingMtf(base1080);
+  const mtfSr = measureGratingMtf(sr1080);
+  const mtfGain1080 = Number((mtfSr / Math.max(1e-4, mtfBase)).toFixed(4));
+  const effectivePpdRatio = Number(Math.min(1, mtfSr / Math.max(1e-4, mtfGt)).toFixed(4));
+
+  // 2) Sub-pixel phase-shift temporal shimmer: shift the 1080p reference by 1 display px
+  //    (~0.44 source pixels at 480p, simulating HMD head micro-motion), re-downsample and
+  //    upscale, then measure aligned luma oscillation ratio vs bilinear baseline.
+  const gt1080Shift = new Uint8Array(gt1080.length);
+  for (let y = 0; y < gt1080H; y++) {
+    for (let x = 0; x < gt1080W; x++) {
+      const sx = Math.min(gt1080W - 1, x + 1);
+      const srcIdx = (y * gt1080W + sx) * 3;
+      const dstIdx = (y * gt1080W + x) * 3;
+      gt1080Shift[dstIdx] = gt1080[srcIdx];
+      gt1080Shift[dstIdx + 1] = gt1080[srcIdx + 1];
+      gt1080Shift[dstIdx + 2] = gt1080[srcIdx + 2];
+    }
+  }
+  const src480Shift = areaDownsampleRgb(gt1080Shift, gt1080W, gt1080H, src480W, src480H);
+  const base1080Shift = applyGpuEasuRcasFilter(src480Shift, src480W, src480H, gt1080W, gt1080H, 0);
+  const sr1080Shift = applyGpuFsr2PassFilter(src480Shift, src480W, src480H, gt1080W, gt1080H, 0.5);
+  let shimmerBaseSum = 0;
+  let shimmerSrSum = 0;
+  let shimmerN = 0;
+  for (let y = 4; y < gt1080H - 4; y++) {
+    for (let x = 4; x < gt1080W - 5; x++) {
+      shimmerBaseSum += Math.abs(lumaOf(base1080, gt1080W, x + 1, y) - lumaOf(base1080Shift, gt1080W, x, y));
+      shimmerSrSum += Math.abs(lumaOf(sr1080, gt1080W, x + 1, y) - lumaOf(sr1080Shift, gt1080W, x, y));
+      shimmerN++;
+    }
+  }
+  const temporalShimmerRatio = Number(
+    (shimmerSrSum / Math.max(1e-3, shimmerBaseSum + shimmerN * 1e-4)).toFixed(4),
+  );
+
   const issues: string[] = [];
   if (psnr720DeltaDb < -0.25) {
     issues.push(`480p->720p PSNR regressed by ${psnr720DeltaDb} dB (< -0.25 dB)`);
@@ -1237,6 +1296,15 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
   }
   if (acuityGain1080 < 1.04 || acuityGain1080 > 1.55) {
     issues.push(`480p->1080p acuity gain (${acuityGain1080}x) outside [1.04, 1.55]`);
+  }
+  if (mtfGain1080 < 1.02) {
+    issues.push(`480p->1080p optical MTF gain (${mtfGain1080}x) < 1.02x`);
+  }
+  if (effectivePpdRatio < 0.72) {
+    issues.push(`480p->1080p effective PPD ratio (${effectivePpdRatio}) < 0.72`);
+  }
+  if (temporalShimmerRatio > 1.45) {
+    issues.push(`480p->1080p sub-pixel temporal shimmer ratio (${temporalShimmerRatio}x) > 1.45x`);
   }
   if (ringingOvershootFrac > 0.005) {
     issues.push(`480p->1080p anti-ringing overshoot (${(ringingOvershootFrac * 100).toFixed(2)}%) > 0.5%`);
@@ -1250,6 +1318,9 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
   if (psnr1080DeltaDb < -0.1) score -= Math.min(20, (-psnr1080DeltaDb - 0.1) * 40);
   if (acuityGain1080 < 1.04) score -= Math.min(30, (1.04 - acuityGain1080) * 500);
   if (acuityGain1080 > 1.55) score -= Math.min(25, (acuityGain1080 - 1.55) * 80);
+  if (mtfGain1080 < 1.02) score -= Math.min(15, (1.02 - mtfGain1080) * 200);
+  if (effectivePpdRatio < 0.72) score -= Math.min(15, (0.72 - effectivePpdRatio) * 100);
+  if (temporalShimmerRatio > 1.25) score -= Math.min(20, (temporalShimmerRatio - 1.25) * 60);
   score -= Math.min(35, ringingOvershootFrac * 5000);
   score -= Math.min(15, Math.max(0, colorBiasU8 - 0.3) * 20);
 
@@ -1261,6 +1332,9 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
       psnr720DeltaDb,
       psnr1080DeltaDb,
       acuityGain1080,
+      mtfGain1080,
+      effectivePpdRatio,
+      temporalShimmerRatio,
       ringingOvershootFrac,
       colorBiasU8,
     },
