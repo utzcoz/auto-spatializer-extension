@@ -345,7 +345,7 @@ function cropSbsLeftEyeCenterBand(img) {
   return { width: nw, height: nh, rgba };
 }
 
-function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = false) {
+function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = false, refBboxNorm = bboxNorm) {
   // In desktop SBS mode, each eye renders the 16:9 theater screen at exact 0.5x width AND
   // 0.5x height centered vertically (letterboxed inside 640x720). Cropping the middle 640x360
   // band of the SBS left eye and comparing against a 2x2 downsampled 640x360 mono reference
@@ -357,13 +357,14 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
   const cw = refImg.width;
   const ch = refImg.height;
   const [bx0, by0, bx1, by1] = bboxNorm;
+  const [rx0, ry0, rx1, ry1] = refBboxNorm;
 
   // 1. Scanline contour 2nd-derivative roughness + rolling-median spike protrusion detector
   //    along left & right silhouette strips (±6.5% tightly tracks true hair/shoulder/sleeve
   //    contours and catches 3..40px periodic mesh-row sawtooth spikes per side).
-  const measureSideContour = (im, widthLim, heightLim, xCenterFrac, sideSign) => {
-    const ys = clamp(Math.floor(heightLim * (by0 + 0.04)), 6, heightLim - 7);
-    const ye = clamp(Math.floor(heightLim * Math.min(0.92, by1 - 0.02)), ys + 16, heightLim - 6);
+  const measureSideContour = (im, widthLim, heightLim, xCenterFrac, sideSign, y0Frac, y1Frac) => {
+    const ys = clamp(Math.floor(heightLim * (y0Frac + 0.04)), 6, heightLim - 7);
+    const ye = clamp(Math.floor(heightLim * Math.min(0.92, y1Frac - 0.02)), ys + 16, heightLim - 6);
     const xMin = clamp(Math.floor(widthLim * (xCenterFrac - 0.065)), 4, widthLim - 5);
     const xMax = clamp(Math.ceil(widthLim * (xCenterFrac + 0.065)), xMin + 8, widthLim - 5);
     const xs = [];
@@ -426,10 +427,12 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     };
   };
 
-  const centerLeft = measureSideContour(refImg, cw, ch, bx0, -1);
-  const centerRight = measureSideContour(refImg, cw, ch, bx1, 1);
-  const leftSide = measureSideContour(tgtImg, w, h, bx0, -1);
-  const rightSide = measureSideContour(tgtImg, w, h, bx1, 1);
+  const centerLeft = measureSideContour(refImg, cw, ch, rx0, -1, ry0, ry1);
+  const centerRight = measureSideContour(refImg, cw, ch, rx1, 1, ry0, ry1);
+  const leftSide = measureSideContour(tgtImg, w, h, bx0, -1, by0, by1);
+  const rightSide = measureSideContour(tgtImg, w, h, bx1, 1, by0, by1);
+  const centerMeanCurvPx = (centerLeft.meanCurvPx + centerRight.meanCurvPx) / 2;
+  const centerSawtoothFrac = (centerLeft.sawtoothFrac + centerRight.sawtoothFrac) / 2;
   const meanCurvPx = (leftSide.meanCurvPx + rightSide.meanCurvPx) / 2;
   const sawtoothFrac = (leftSide.sawtoothFrac + rightSide.sawtoothFrac) / 2;
   const leftSpikeExcess = (leftSide.spikeProtrusionFrac + 0.015) / (centerLeft.spikeProtrusionFrac + 0.015);
@@ -442,18 +445,18 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
 
   // 2. Compare high-frequency sawtooth/checkerboard Laplacian energy in the ±6% silhouette
   //    bands of the shifted (stereo/orbit) view vs the clean center-eye frame.
-  const bandHighFreqEnergy = (im, widthLim, heightLim) => {
+  const bandHighFreqEnergy = (im, widthLim, heightLim, x0F, x1F, y0F, y1F) => {
     let sumHf = 0;
     let cnt = 0;
     const bands = [
-      [bx0 - 0.055, bx0 + 0.055],
-      [bx1 - 0.055, bx1 + 0.055],
+      [x0F - 0.055, x0F + 0.055],
+      [x1F - 0.055, x1F + 0.055],
     ];
     for (const [f0, f1] of bands) {
       const xa = clamp(Math.floor(widthLim * f0), 2, widthLim - 3);
       const xb = clamp(Math.ceil(widthLim * f1), xa + 2, widthLim - 3);
-      const ya = clamp(Math.floor(heightLim * (by0 + 0.05)), 2, heightLim - 3);
-      const yb = clamp(Math.floor(heightLim * Math.min(0.94, by1 - 0.04)), ya + 2, heightLim - 3);
+      const ya = clamp(Math.floor(heightLim * (y0F + 0.05)), 2, heightLim - 3);
+      const yb = clamp(Math.floor(heightLim * Math.min(0.94, y1F - 0.04)), ya + 2, heightLim - 3);
       for (let y = ya; y < yb; y++) {
         for (let x = xa; x < xb; x++) {
           // 2x2 diagonal/checkerboard high-pass filter sensitive to jagged staircase pixels
@@ -470,14 +473,14 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     return sumHf / Math.max(1, cnt);
   };
 
-  const centerHf = bandHighFreqEnergy(refImg, cw, ch);
-  const shiftedHf = bandHighFreqEnergy(tgtImg, w, h);
+  const centerHf = bandHighFreqEnergy(refImg, cw, ch, rx0, rx1, ry0, ry1);
+  const shiftedHf = bandHighFreqEnergy(tgtImg, w, h, bx0, bx1, by0, by1);
   const aliasExcessRatio = shiftedHf / Math.max(0.5, centerHf);
 
   // 3. Dedicated Rim Artifact Detectors (Confetti Speckles, Horizontal Comb-Streaks,
   //    and Binary 1px Hard-Step Staircases) evaluated PER SIDE so a clean occluding side
   //    never masks a smeared or torn disoccluded side!
-  const measureSideRimArtifacts = (im, widthLim, heightLim, xCenterFrac) => {
+  const measureSideRimArtifacts = (im, widthLim, heightLim, xCenterFrac, y0F, y1F) => {
     let pinholeCount = 0;
     let streakTearCount = 0;
     let hardStepCount = 0;
@@ -487,8 +490,8 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     // parallax-shifted orbit views so strong 3D pop never shifts facial features across the edge.
     const xa = clamp(Math.floor(widthLim * (xCenterFrac - 0.085)), 4, widthLim - 5);
     const xb = clamp(Math.ceil(widthLim * (xCenterFrac + 0.085)), xa + 2, widthLim - 5);
-    const ya = clamp(Math.floor(heightLim * (by0 + 0.04)), 4, heightLim - 5);
-    const yb = clamp(Math.floor(heightLim * Math.min(0.92, by1 - 0.02)), ya + 2, heightLim - 5);
+    const ya = clamp(Math.floor(heightLim * (y0F + 0.04)), 4, heightLim - 5);
+    const yb = clamp(Math.floor(heightLim * Math.min(0.92, y1F - 0.02)), ya + 2, heightLim - 5);
     for (let y = ya; y < yb; y++) {
       for (let x = xa; x < xb; x++) {
         const c = lumaAt(im, x, y);
@@ -532,10 +535,10 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     };
   };
 
-  const centerRimL = measureSideRimArtifacts(refImg, cw, ch, bx0);
-  const centerRimR = measureSideRimArtifacts(refImg, cw, ch, bx1);
-  const shiftedRimL = measureSideRimArtifacts(tgtImg, w, h, bx0);
-  const shiftedRimR = measureSideRimArtifacts(tgtImg, w, h, bx1);
+  const centerRimL = measureSideRimArtifacts(refImg, cw, ch, rx0, ry0, ry1);
+  const centerRimR = measureSideRimArtifacts(refImg, cw, ch, rx1, ry0, ry1);
+  const shiftedRimL = measureSideRimArtifacts(tgtImg, w, h, bx0, by0, by1);
+  const shiftedRimR = measureSideRimArtifacts(tgtImg, w, h, bx1, by0, by1);
   const zipperPinholeFrac = Math.max(shiftedRimL.confettiFrac, shiftedRimR.confettiFrac);
   const confettiSpeckleExcess = Math.max(
     (shiftedRimL.confettiFrac + 0.0008) / (centerRimL.confettiFrac + 0.0008),
@@ -553,13 +556,13 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
   // 4. Dedicated Interior Foreground Body/Face Tear Detector:
   //    Catches Layer-1 depthJump holes, rBg3 wide-subject boundary cracks, and background-bleed
   //    slits punched through faces, noses, shoulders, chests, and sleeves.
-  const measureInteriorTearFrac = (im, widthLim, heightLim) => {
-    const bw = Math.max(0.06, bx1 - bx0);
-    const bh = Math.max(0.06, by1 - by0);
-    const xa = clamp(Math.floor(widthLim * (bx0 + bw * 0.16)), 4, widthLim - 5);
-    const xb = clamp(Math.ceil(widthLim * (bx1 - bw * 0.16)), xa + 2, widthLim - 5);
-    const ya = clamp(Math.floor(heightLim * (by0 + bh * 0.1)), 4, heightLim - 5);
-    const yb = clamp(Math.floor(heightLim * (by1 - bh * 0.1)), ya + 2, heightLim - 5);
+  const measureInteriorTearFrac = (im, widthLim, heightLim, x0F, y0F, x1F, y1F) => {
+    const bw = Math.max(0.06, x1F - x0F);
+    const bh = Math.max(0.06, y1F - y0F);
+    const xa = clamp(Math.floor(widthLim * (x0F + bw * 0.16)), 4, widthLim - 5);
+    const xb = clamp(Math.ceil(widthLim * (x1F - bw * 0.16)), xa + 2, widthLim - 5);
+    const ya = clamp(Math.floor(heightLim * (y0F + bh * 0.1)), 4, heightLim - 5);
+    const yb = clamp(Math.floor(heightLim * (y1F - bh * 0.1)), ya + 2, heightLim - 5);
     let tears = 0;
     let total = 0;
     for (let y = ya; y < yb; y++) {
@@ -612,12 +615,12 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
     return arcPixels / Math.max(1, total);
   };
 
-  const centerIntTear = measureInteriorTearFrac(refImg, cw, ch);
-  const shiftedIntTear = measureInteriorTearFrac(tgtImg, w, h);
+  const centerIntTear = measureInteriorTearFrac(refImg, cw, ch, rx0, ry0, rx1, ry1);
+  const shiftedIntTear = measureInteriorTearFrac(tgtImg, w, h, bx0, by0, bx1, by1);
   const interiorTearExcess = (shiftedIntTear + 0.0015) / (centerIntTear + 0.0015);
 
-  const centerArcL = measureDetachedArcFrac(refImg, cw, ch, bx0 - 0.125, bx0 - 0.04);
-  const centerArcR = measureDetachedArcFrac(refImg, cw, ch, bx1 + 0.04, bx1 + 0.125);
+  const centerArcL = measureDetachedArcFrac(refImg, cw, ch, rx0 - 0.125, rx0 - 0.04);
+  const centerArcR = measureDetachedArcFrac(refImg, cw, ch, rx1 + 0.04, rx1 + 0.125);
   const shiftedArcL = measureDetachedArcFrac(tgtImg, w, h, bx0 - 0.125, bx0 - 0.04);
   const shiftedArcR = measureDetachedArcFrac(tgtImg, w, h, bx1 + 0.04, bx1 + 0.125);
   const detachedArcExcess = Math.max(
@@ -626,9 +629,13 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
   );
 
   // Score 0..100: heavily penalize ALL tear types (rim comb-streaks/slits, interior body holes,
-  // detached Layer-0 floating ghost arcs, mesh-triangle spikes), sawtooth curvature & hard steps.
-  const curvPenalty = clamp((meanCurvPx - 0.55) * 24, 0, 26);
-  const sawPenalty = clamp((sawtoothFrac - 0.08) * 120, 0, 22);
+  // detached Layer-0 floating ghost arcs, mesh-triangle spikes), excess contour curvature & steps.
+  // Measure curvature/sawtooth relative to the clean mono reference floor (stricter 0.52 / 0.075
+  // on clean portraits, while not mis-blaming textured background foliage like olive leaves).
+  const curvBaseline = Math.max(0.52, centerMeanCurvPx * 1.12);
+  const sawBaseline = Math.max(0.075, centerSawtoothFrac * 1.15);
+  const curvPenalty = clamp((meanCurvPx - curvBaseline) * 28, 0, 26);
+  const sawPenalty = clamp((sawtoothFrac - sawBaseline) * 130, 0, 22);
   const spikePenalty = clamp((spikeProtrusionExcess - 1.2) * 35, 0, 32);
   const hfPenalty = clamp((aliasExcessRatio - 1.08) * 60, 0, 22);
   const confettiPenalty = clamp((confettiSpeckleExcess - 1.2) * 35, 0, 25);
@@ -1608,15 +1615,16 @@ async function run() {
       const frameIdx = clamp(Math.floor(t * videoMeta.fps + 0.02), 0, totalFrames - 1);
 
       if (frameIdx > lastCapturedFrameIdx) {
-        // Wait ~650ms inside this 1.78s frame window so continuous WASM inference finishes for this frame,
-        // then pause ONLY during PNG screenshot readback (zero seeked events, 100% live EMA!) so all
-        // 12/12 frames—including the exact scene-cut frame 8—are captured deterministically.
-        await sleep(650);
+        // Let live playback run ~250ms into this 1.78s frame window (0.07s video time — never
+        // crossing the next 0.5s frame/scene-cut boundary!), pause strictly inside this frame,
+        // wait ~450ms for the in-flight WASM depth of THIS exact frame to settle, then snapshot.
+        await sleep(250);
         await cdp.send(
           'Runtime.evaluate',
           { expression: `document.getElementById('eval-target').pause()` },
           sessionId,
         );
+        await sleep(450);
         const sbsFrame = await captureCanvas(
           ovVideo.canvasId,
           `video_frame_${String(frameIdx).padStart(2, '0')}_sbs.png`,
@@ -1712,7 +1720,15 @@ async function run() {
       }
 
       const aliasRefImg = fMeta.scene === 'cafe_portrait' ? portraitMonoGpu : vidF0MonoGpu;
-      const frameAlias = measureSilhouetteAliasing(aliasRefImg, sbsFrame, fMeta.personBboxNorm, true);
+      const aliasRefBbox =
+        fMeta.scene === 'cafe_portrait' ? fMeta.personBboxNorm : videoMeta.frames[0].personBboxNorm;
+      const frameAlias = measureSilhouetteAliasing(
+        aliasRefImg,
+        sbsFrame,
+        fMeta.personBboxNorm,
+        true,
+        aliasRefBbox,
+      );
 
       perFrameResults.push({
         frame: frameIdx,

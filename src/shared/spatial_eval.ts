@@ -988,10 +988,10 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   for (let x = 0; x <= 5; x++) {
     const dC = depthAt(x);
     const subs: [number, number, number, number] = [
-      depthAt(x + 0.26),
-      depthAt(x - 0.26),
-      depthAt(x + 0.68),
-      depthAt(x - 0.68),
+      depthAt(x + 0.3),
+      depthAt(x - 0.3),
+      depthAt(x + 0.78),
+      depthAt(x - 0.78),
     ];
     const localFw = Math.abs(depthAt(x + 0.5) - depthAt(x - 0.5));
     alphas.push(computeRgssSilhouetteCoverage(0.85, dC, subs, 1.5, 0.6, localFw));

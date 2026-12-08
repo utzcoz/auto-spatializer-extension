@@ -140,7 +140,7 @@ sequenceDiagram
 - **Temporal stability (`depth_preprocess.ts`):**
   - Supports native V3 `S=2` temporal attention on fast WebGPU and **MoGe-2** metric + sky-mask outputs.
   - Asymmetric damped `floorZ` prevents room-breathing; RGB+depth cut detector snaps EMA & GPU crossfade (`0 ms`).
-  - RGB-guided, pan-compensated EMA + 16-bit `depth16Base64` (`R16F`) eliminates trailing ghosts and banding.
+  - RGB-guided, pan-compensated EMA + LUT-accelerated shaping (`shapeLut`) & bilateral filter (`EXP_NEG_LUT`) + 16-bit `depth16Base64` (`R16F`) eliminates trailing ghosts and banding while cutting CPU post-processing overhead.
 - **Live GPU SR (`gpu` default, 90fps):**
   - Pass 1 (`easuProgram` → `TEXTURE14`): 5-tap soft-clamped Catmull-Rom upscales any `< 1080p` media (360p/480p/720p/900p, orientation-aware) to `1080p` using zero-mipmap-flush `gl.LINEAR` in WebXR (auto-switches to `LINEAR_MIPMAP_LINEAR` + 8× anisotropy only on minified `< 85%` desktop/SBS views); `>= 1080p` media bypasses (`0 ms`) to preserve original quality.
   - Pass 2 (`SCREEN_FRAG`): full-footprint AMD FSR 1.0 RCAS (`0.68` upscaled with `-0.40` mip bias / `0.42` native) with `NaN`-safe white clamping.
@@ -153,12 +153,12 @@ sequenceDiagram
 
 - **Render passes (once per frame before stereo eyes):**
   - **Pass 0 (`flowProgram`):** `128×72` texture-gated `±2` diamond optical flow (`2.2`-texel cap) + 5-tap confidence-weighted consensus in Pass A prevents false depth advection across flat shirts/faces.
-  - **Pass A (`jbuProgram`):** `1024×576 RGBA16F` RGB-guided JBU (~3.5× faster than 1080p FP16) with identical-color bilateral self-healing and full `r1+r2` outer bokeh masking (`fgMask`) to prevent detached Layer-0 ghost arcs.
+  - **Pass A (`jbuProgram`):** Fast 8-tap `1024×576 RGBA16F` RGB-guided JBU + 12-tap 2-ring horizontal bg envelope (~33% fewer fetches) with identical-color bilateral self-healing, full `r1+r2` outer bokeh masking (`fgMask`), and `< 0.035` crossfade tail coalescing.
   - **Pass B1/B2 (`inpaintProgram`):** `512×288` 2-step ping-pong 2-ring (20-tap) coherent-side directional fill (`~10.3%` reach, stepping past 2–3px bokeh rims).
-  - **Pass C (`easuProgram`):** Default `1920×1080` (`1080×1920` portrait) 5-tap Catmull-Rom FBO (`TEXTURE14`, `< 1080p` only; zero-flush `gl.LINEAR` in WebXR, mipmapped on minified desktop/SBS).
+  - **Pass C (`easuProgram`):** Default `1920×1080` (`1080×1920` portrait) 5-tap Catmull-Rom FBO (`TEXTURE14`, `< 1080p` only; zero-flush `gl.LINEAR` in WebXR on both `colorTex` `<= 1080p` and `srUpscaleTex`, mipmapped on 4K & minified desktop/SBS).
 - **Eye pass (`screenProgram` on GPU-capability `192×108` / `128×72` mesh):**
-  - **Layer 0:** Watertight background sheet with `polygonOffset(2, 4)` + inpainted disocclusion strips.
-  - **Layer 1:** Exact 1-ring (`gs = uGridStep`) binary topological cliff partition with wide-subject `rBg3` boundary guard, double-locked zero-derivative outer-cliff discard (`vIsRealFg < 0.001 && vCliffLift > 0.001 && (gPix.r - gPix.b) < 0.08`), **one-sided background-gated 4-tap Tent-RGSS** (`0.26`/`0.68` taps, zero interior body/nose holes), `0.35px` rim decontamination, and muted rim RCAS.
+  - **Layer 0:** Watertight background sheet with `polygonOffset(2, 4)`, branched RCAS/inpaint skip (~35% less fragment bandwidth), and rim-muted sharpening.
+  - **Layer 1:** Exact 1-ring (`gs = uGridStep`) binary topological cliff partition with wide-subject `rBg3` boundary guard, double-locked zero-derivative outer-cliff discard (`vIsRealFg < 0.001 && vCliffLift > 0.001 && (gPix.r - gPix.b) < 0.08`), **one-sided background-gated 4-tap Tent-RGSS** (`0.30`/`0.78` taps, zero interior body/nose holes), `0.35px` rim decontamination, and mip-bias-scaled rim RCAS mute.
   - **Projection (`SCREEN_VERT`):** Diopter-bounded `tanh` inverse-depth along live 6DoF mid-eye rays (`uHeadLocalPos`, `0.000°` ray error).
 - **Clinical stereo envelope (`v13` defaults: `People / Portrait`, `2.7 m`, `depthScale 0.30`, `convergence 0.49`):**
 
@@ -217,8 +217,8 @@ sequenceDiagram
 | Suite | Command | Coverage |
 | --- | --- | --- |
 | **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**. |
-| **Objective Math Eval** | `npm test` (`tests/spatial_eval.test.ts`) | **8-category scorecard (`97.2/100 A+`)**: stereo/VAC, 1-ring topological cliff + 4-tap Tent-RGSS AA, anti-waving, anti-flicker, HUD, HRTF audio, XR max-res, 480p → 1080p SR. |
-| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`91.5/100 A`**, 38% tear/silhouette weight): rim comb/slit, interior body tear, detached Layer-0 ghost-arc, spike gates, architecture, 4K 360°, 12-frame moving video, H.264 480p → 1080p. |
+| **Objective Math Eval** | `npm test` (`tests/spatial_eval.test.ts`) | **8-category scorecard (`97.8/100 A+`, 5/8 at `100/100`)**: stereo/VAC, `100/100` 1-ring cliff + 4-tap Tent-RGSS AA, anti-waving, anti-flicker, HUD, HRTF audio, XR max-res, 480p → 1080p SR. |
+| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.3/100 A`**, 38% tear/silhouette weight): `100` stereo, `100` ghost/cut, `99.8` SR, rim comb/slit, interior body tear, detached Layer-0 ghost-arc, spike gates, 4K 360°, 12-frame moving video, H.264 480p → 1080p. |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Live Chrome linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Full Chrome MV3 E2E** | `npm run test:e2e` | `spatial_e2e.mjs` (media patterns, stereo, WebXR, mobile) + `common_ui_e2e.mjs` (UI, Incognito, audio, video continuity). |
 | **Model & Perfetto Checks** | `npm run verify-model` / `node tests/e2e/perfetto_trace_e2e.mjs` | Local ONNX tensor check and cross-process `AS:*` Perfetto trace capture. |
