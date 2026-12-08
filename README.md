@@ -11,7 +11,7 @@
     <img src="https://img.shields.io/badge/Compute-WebGPU%20%2B%20WASM%20SIMD-10b981?style=flat-square" alt="WebGPU and WASM SIMD" />
     <img src="https://img.shields.io/badge/Tracing-Perfetto%20(.pftrace)-f59e0b?style=flat-square" alt="Perfetto Traceable" />
     <img src="https://img.shields.io/badge/TypeScript-5.8-3178c6?style=flat-square" alt="TypeScript 5.8" />
-    <img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="License: MIT" />
+    <img src="https://img.shields.io/badge/License-AGPL--3.0%20%7C%20Commercial-22c55e?style=flat-square" alt="License: AGPL-3.0 or Commercial" />
   </p>
 
   <p>
@@ -265,7 +265,8 @@ auto-spatializer-extension/
 │   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & 480p SR E2E, Pixel & Perfetto E2E
 │   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (102 tests)
 ├── ARCHITECTURE.md         # Diagrams, shader passes, stereo math, and subsystem reference
-├── LICENSE                 # MIT License
+├── LICENSE                 # GNU Affero General Public License v3.0 (AGPL-3.0)
+├── LICENSE-COMMERCIAL.md   # Commercial dual-license terms
 └── README.md
 ```
 
@@ -273,6 +274,8 @@ auto-spatializer-extension/
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Dual-licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** and a **[Commercial License](LICENSE-COMMERCIAL.md)**:
+- **Open-source (AGPL-3.0):** Free to use, modify, and distribute under AGPL-3.0 copyleft terms.
+- **Commercial:** Available for proprietary/closed-source integration or redistribution without AGPL-3.0 obligations — see [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md).
 - External/media assets include co-located `<filename>.license` sidecars.
 - All cataloged AI models use commercial-safe permissive licenses (`Apache-2.0`, `MIT`, or `BSD-3-Clause`).
