@@ -10,6 +10,7 @@
     "build": "node scripts/build.mjs",
     "build:release": "node scripts/build.mjs --no-sourcemap",
     "verify:cws": "node scripts/verify-cws-zip.mjs",
+    "release:summary": "node scripts/extract-release-notes.mjs --summary",
     "lint": "biome check . && node scripts/check-line-length.mjs",
     "lint:fix": "biome check --write . && node scripts/check-line-length.mjs",
     "format": "biome format --write .",

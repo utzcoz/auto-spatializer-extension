@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { extractReleaseNotesFromChangelog } from '../scripts/extract-release-notes.mjs';
+import {
+  buildReleaseSummaryMarkdown,
+  extractReleaseNotesFromChangelog,
+} from '../scripts/extract-release-notes.mjs';
 import { isValidCwsVersion, syncManifestVersionObject } from '../scripts/sync-manifest-version.mjs';
 import { validateCwsZipBuffer } from '../scripts/verify-cws-zip.mjs';
 
@@ -239,5 +242,20 @@ describe('CHANGELOG release notes extraction', () => {
   it('returns null when tag section is absent or empty', () => {
     expect(extractReleaseNotesFromChangelog(sampleChangelog, 'v9.9.9')).toBeNull();
     expect(extractReleaseNotesFromChangelog('## [v1.0.0]\n\n## [v0.9.0]\n- Old', 'v1.0.0')).toBeNull();
+  });
+
+  it('builds a formatted CHANGELOG & Chrome Web Store release summary', () => {
+    const md = buildReleaseSummaryMarkdown({
+      changelogText: sampleChangelog,
+      manifest: makeValidManifest({ version: '0.0.4' }),
+      tag: 'v0.0.4',
+      archiveName: 'auto-spatializer-extension-v0.0.4.zip',
+      zipBytes: 8_980_000,
+    });
+    expect(md).toContain('## Release Summary (v0.0.4)');
+    expect(md).toContain('Material 3 Expressive UI refresh');
+    expect(md).toContain('auto-spatializer-extension-v0.0.4.zip');
+    expect(md).toContain('`0.0.4`');
+    expect(md).toContain('Remote Code');
   });
 });

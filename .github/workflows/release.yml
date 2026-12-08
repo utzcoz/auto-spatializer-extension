@@ -108,6 +108,17 @@ jobs:
           fi
           cat release/RELEASE_NOTES.md
 
+      - name: Write CHANGELOG & Chrome Web Store summary to Actions job summary
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node scripts/extract-release-notes.mjs \
+            --summary \
+            --changelog CHANGELOG.md \
+            --manifest dist/manifest.json \
+            --tag "${TAG}" \
+            --zip "release/${ARCHIVE_NAME}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
