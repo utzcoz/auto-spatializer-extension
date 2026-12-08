@@ -119,7 +119,9 @@ const MAX_STATIC_SR_CACHE_ENTRIES = 8;
 const staticSrCache = new Map<string, { width: number; height: number; dataUrl: string }>();
 let inferQueue: Promise<void> = Promise.resolve();
 let adaptiveWasmVideoMaxDim = 196;
-let adaptiveWebgpuVideoMaxDim = 336;
+// Start WebGPU video depth at 252px (3.1x fewer ViT attention pairs than 336px -> ~35-45ms
+// immediate cadence on standalone VR GPUs) and auto-scale up to 336px on fast GPUs.
+let adaptiveWebgpuVideoMaxDim = 252;
 const wasmVideoMsWindow: number[] = [];
 const webgpuVideoMsWindow: number[] = [];
 let lastAdaptiveResizeAt = 0;
@@ -133,7 +135,7 @@ function resolveEffectiveMaxDim(
     if (isVideo) {
       const capped = Math.min(requestedMaxDim, adaptiveWebgpuVideoMaxDim);
       const rounded = Math.round(capped / 14) * 14;
-      return Math.max(210, Math.min(336, rounded));
+      return Math.max(182, Math.min(336, rounded));
     }
     return requestedMaxDim;
   }
@@ -740,22 +742,21 @@ async function runDepthInference(
 
       const inferenceMs = Math.round(performance.now() - t0);
       if (isVideo && activeBackend === 'webgpu') {
-        // Keep WebGPU depth inference under ~70ms on standalone VR GPUs (e.g. Steam Frame)
-        // so compute dispatches never starve the 90Hz WebXR render pass or trigger
-        // SteamVR Motion Smoothing random blur/flicker.
+        // Keep WebGPU depth inference under ~60ms on standalone VR GPUs so compute dispatches
+        // never starve the 90Hz WebXR render pass or trigger Motion Smoothing flicker.
         webgpuVideoMsWindow.push(inferenceMs);
-        if (webgpuVideoMsWindow.length > 4) {
+        if (webgpuVideoMsWindow.length > 3) {
           webgpuVideoMsWindow.shift();
         }
         const nowMs = performance.now();
-        if (webgpuVideoMsWindow.length >= 4 && nowMs - lastAdaptiveResizeAt >= 6_000) {
+        if (webgpuVideoMsWindow.length >= 3 && nowMs - lastAdaptiveResizeAt >= 2_000) {
           const avgMs = webgpuVideoMsWindow.reduce((sum, v) => sum + v, 0) / webgpuVideoMsWindow.length;
-          if (avgMs > 75 && adaptiveWebgpuVideoMaxDim > 210) {
-            adaptiveWebgpuVideoMaxDim = Math.max(210, adaptiveWebgpuVideoMaxDim - 28);
+          if (avgMs > 60 && adaptiveWebgpuVideoMaxDim > 182) {
+            adaptiveWebgpuVideoMaxDim = Math.max(182, adaptiveWebgpuVideoMaxDim - 28);
             webgpuVideoMsWindow.length = 0;
             lastAdaptiveResizeAt = nowMs;
-          } else if (avgMs < 35 && adaptiveWebgpuVideoMaxDim < 336) {
-            adaptiveWebgpuVideoMaxDim = Math.min(336, adaptiveWebgpuVideoMaxDim + 14);
+          } else if (avgMs < 28 && adaptiveWebgpuVideoMaxDim < 336) {
+            adaptiveWebgpuVideoMaxDim = Math.min(336, adaptiveWebgpuVideoMaxDim + 28);
             webgpuVideoMsWindow.length = 0;
             lastAdaptiveResizeAt = nowMs;
           }

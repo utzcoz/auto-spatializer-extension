@@ -53,6 +53,7 @@ export class FrameSource {
   private lastUploadedAtMs = 0;
   private presentedVideoFrameSeq = 0;
   private lastUploadedVideoFrameSeq = -1;
+  private lastUploadedDecodedFrames = -1;
   private hasVideoFrameCallbackSignal = false;
   private lastCapturedVideoTime = -1;
   private lastCapturedVideoWidth = 0;
@@ -121,6 +122,7 @@ export class FrameSource {
     this.lastUploadedAtMs = 0;
     this.presentedVideoFrameSeq = 0;
     this.lastUploadedVideoFrameSeq = -1;
+    this.lastUploadedDecodedFrames = -1;
     this.hasVideoFrameCallbackSignal = false;
     this.lastCapturedVideoTime = -1;
     this.lastCapturedVideoWidth = 0;
@@ -247,15 +249,24 @@ export class FrameSource {
         if (sameTarget && isStopped && this.lastUploadedVideoTime === curTime) {
           return null;
         }
-        // When requestVideoFrameCallback is active, only upload on actual newly presented
-        // frames (or after a 45ms freeze-proof safety window while playing).
+        // Check synchronous decoder frame count (always ticks even when WebXR pauses 2D
+        // requestVideoFrameCallback!) so live VR playback stays smooth with zero 22fps stalls.
+        const decodedFrames =
+          typeof this.element.getVideoPlaybackQuality === 'function'
+            ? this.element.getVideoPlaybackQuality().totalVideoFrames
+            : -1;
+        const decodedAdvanced =
+          decodedFrames > 0 &&
+          this.lastUploadedDecodedFrames >= 0 &&
+          decodedFrames !== this.lastUploadedDecodedFrames;
         if (
           sameTarget &&
           !isStopped &&
+          !decodedAdvanced &&
           this.hasVideoFrameCallbackSignal &&
           this.presentedVideoFrameSeq === this.lastUploadedVideoFrameSeq &&
           this.lastUploadedVideoTime === curTime &&
-          performance.now() - this.lastUploadedAtMs < 45
+          performance.now() - this.lastUploadedAtMs < 24
         ) {
           return null;
         }
@@ -305,6 +316,10 @@ export class FrameSource {
     this.lastUploadedColorWidth = width;
     this.lastUploadedColorHeight = height;
     this.lastUploadedVideoTime = source instanceof HTMLVideoElement ? source.currentTime : -1;
+    this.lastUploadedDecodedFrames =
+      source instanceof HTMLVideoElement && typeof source.getVideoPlaybackQuality === 'function'
+        ? source.getVideoPlaybackQuality().totalVideoFrames
+        : -1;
     this.lastUploadedVideoFrameSeq = this.presentedVideoFrameSeq;
     this.lastUploadedAtMs = performance.now();
     this.colorTextureDirty = false;

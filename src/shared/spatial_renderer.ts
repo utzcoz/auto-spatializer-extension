@@ -682,9 +682,10 @@ void main() {
 }
 `;
 
-// Downsamples live `colorTex` to a canonical 128x72 RGB pyramid level using identical
-// GPU color conversion for both the depth-reference snapshot and live video frames so
-// static frames produce exact bit-for-bit zero motion (diff == 0).
+// Downsamples live `colorTex` to a canonical 128x72 RGB pyramid level using a 4-tap mip-0
+// box prefilter so static frames produce exact bit-for-bit zero motion AND active WebXR
+// sessions (which skip colorTex mipmap flushes on <=1080p video) never read stale mip levels
+// or suffer single-tap aliasing shimmer.
 const FLOW_DOWNSAMPLE_FRAG = `#version 300 es
 precision highp float;
 
@@ -694,8 +695,15 @@ uniform vec4 uCropRect;
 out vec4 outColor;
 
 void main() {
-  vec2 uv = uCropRect.xy + clamp(vUv, 0.0, 1.0) * uCropRect.zw;
-  outColor = vec4(textureLod(uColorTex, uv, 2.0).rgb, 1.0);
+  vec2 stepUv = uCropRect.zw * vec2(0.25 / 128.0, 0.25 / 72.0);
+  vec2 uvMin = uCropRect.xy;
+  vec2 uvMax = uCropRect.xy + uCropRect.zw;
+  vec2 uv = uvMin + clamp(vUv, 0.0, 1.0) * uCropRect.zw;
+  vec3 c0 = textureLod(uColorTex, clamp(uv + vec2(-stepUv.x, -stepUv.y), uvMin, uvMax), 0.0).rgb;
+  vec3 c1 = textureLod(uColorTex, clamp(uv + vec2( stepUv.x, -stepUv.y), uvMin, uvMax), 0.0).rgb;
+  vec3 c2 = textureLod(uColorTex, clamp(uv + vec2(-stepUv.x,  stepUv.y), uvMin, uvMax), 0.0).rgb;
+  vec3 c3 = textureLod(uColorTex, clamp(uv + vec2( stepUv.x,  stepUv.y), uvMin, uvMax), 0.0).rgb;
+  outColor = vec4(0.25 * (c0 + c1 + c2 + c3), 1.0);
 }
 `;
 
@@ -875,6 +883,7 @@ uniform vec2 uMaxFlowUv;
 uniform float uDepthLerp;
 uniform vec2 uDepthTexel;
 uniform vec4 uCropRect;
+uniform float uColorMipLod;
 out vec4 outColor;
 
 float sampleRawDepth(vec2 uv, vec2 flow) {
@@ -884,9 +893,8 @@ float sampleRawDepth(vec2 uv, vec2 flow) {
     return cur;
   }
   float prev = texture(uPrevDepthTex, advUv).r;
-  // Crossfade only small frame-to-frame depth jitter smoothly; snap large silhouette
-  // jumps (|cur - prev| > 0.12) immediately to cur so moving subjects never leave a
-  // fading previous-frame outline during GPU transition.
+  // Crossfade small frame-to-frame depth jitter smoothly; snap large silhouette
+  // jumps (|cur - prev| > 0.12) immediately so moving subjects never drag wake ghosts.
   float jumpSnap = smoothstep(0.04, 0.12, abs(cur - prev));
   float effLerp = mix(uDepthLerp, 1.0, jumpSnap);
   return mix(prev, cur, effLerp);
@@ -916,9 +924,9 @@ void main() {
     }
   }
   float dC = sampleRawDepth(uv, flow);
-  // Sample RGB guide at mip 1.10 on the 1080p JBU buffer so full-HD hair/shoulder contours
-  // snap cleanly without spawning 1px hair/grain confetti specks.
-  vec3 cC = textureLod(uColorTex, toColorUv(uv), 1.10).rgb;
+  // Sample RGB guide at uColorMipLod (1.10 when mipmapped, 0.0 when WebXR skips mips
+  // on <=1080p video) so JBU never reads stale mip levels from earlier frames.
+  vec3 cC = textureLod(uColorTex, toColorUv(uv), uColorMipLod).rgb;
 
   // Fast 8-tap RGB-guided joint bilateral filter (4 cardinal r1 + 4 diagonal r2):
   // covers full r1..2.0*r1 reach for maxOuterNbr bokeh masking while cutting 8 fetches/px
@@ -943,7 +951,7 @@ void main() {
   for (int i = 0; i < 8; i++) {
     vec2 nuv = clamp(uv + offsets[i], 0.0, 1.0);
     float dn = sampleRawDepth(nuv, flow);
-    vec3 cn = textureLod(uColorTex, toColorUv(nuv), 1.10).rgb;
+    vec3 cn = textureLod(uColorTex, toColorUv(nuv), uColorMipLod).rgb;
     vec3 dc = cn - cC;
     float wC = exp(-dot(dc, dc) * 14.0);
     // Raise depth-range floor on near-identical RGB surfaces (white shirts, smooth skin) so
@@ -2607,6 +2615,7 @@ export class SpatialRenderer {
   private readonly uJbuDepthLerp: WebGLUniformLocation | null;
   private readonly uJbuDepthTexel: WebGLUniformLocation | null;
   private readonly uJbuCropRect: WebGLUniformLocation | null;
+  private readonly uJbuColorMipLod: WebGLUniformLocation | null;
 
   private readonly uFlowDownColorTexLoc: WebGLUniformLocation | null;
   private readonly uFlowDownCropRect: WebGLUniformLocation | null;
@@ -2809,6 +2818,7 @@ export class SpatialRenderer {
     this.uJbuDepthLerp = gl.getUniformLocation(this.jbuProgram, 'uDepthLerp');
     this.uJbuDepthTexel = gl.getUniformLocation(this.jbuProgram, 'uDepthTexel');
     this.uJbuCropRect = gl.getUniformLocation(this.jbuProgram, 'uCropRect');
+    this.uJbuColorMipLod = gl.getUniformLocation(this.jbuProgram, 'uColorMipLod');
 
     this.uFlowDownColorTexLoc = gl.getUniformLocation(this.flowDownsampleProgram, 'uColorTex');
     this.uFlowDownCropRect = gl.getUniformLocation(this.flowDownsampleProgram, 'uCropRect');
@@ -4968,10 +4978,9 @@ export class SpatialRenderer {
       }
     }
     const cropKey = `${this.cropRect.x}:${this.cropRect.y}:${this.cropRect.width}:${this.cropRect.height}`;
-    // Coalesce tiny ease-out tail deltas (< 0.035) to avoid ~40% redundant JBU+Inpaint passes
-    // during 90Hz depth crossfades while keeping frame transitions perceptually continuous.
+    // Keep 90Hz depth crossfades smooth without ease-out tail snap flicker.
     const lerpChanged =
-      Math.abs(depthLerp - this.lastGuidedLerp) > 0.035 ||
+      Math.abs(depthLerp - this.lastGuidedLerp) > 0.008 ||
       (depthLerp >= 0.999 && this.lastGuidedLerp < 0.999);
     if (!this.guidedBuffersDirty && !lerpChanged && cropKey === this.lastGuidedCropKey) {
       return;
@@ -5047,6 +5056,7 @@ export class SpatialRenderer {
       this.cropRect.width,
       this.cropRect.height,
     );
+    gl.uniform1f(this.uJbuColorMipLod, this.colorTexMipmapped ? 1.1 : 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // Pass B1: Directional background disocclusion fill (colorTex -> bgInpaintTexA @ 512x288)
@@ -5341,13 +5351,17 @@ export class SpatialRenderer {
       gl.uniform2f(this.uColorTexel, this.colorTexel[0], this.colorTexel[1]);
     }
     gl.uniform2f(this.uGridStep, 1 / this.gridCols, 1 / this.gridRows);
+    // Keep full Catmull-Rom + RCAS acuity on upscaled <1080p media, while using calm
+    // anti-shimmer sharpening (0.22) on already-native >=1080p WebXR streams near display PPD.
     const srSharpen =
       this.superResolution === 'off'
         ? 0
         : this.superResolution === 'gpu'
           ? this.srUpscaleActive
             ? 0.68
-            : 0.42
+            : isXr
+              ? 0.22
+              : 0.42
           : 0.25;
     gl.uniform1f(this.uSrSharpen, srSharpen);
     // Smooth 4.5% (6% comfort mode) Soft Spatial Portal border around media/video.

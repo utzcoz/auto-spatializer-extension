@@ -54,8 +54,10 @@ let hasTuned = false;
 let disposed = false;
 let statusPollTimer: number | null = null;
 let lastVideoFrameSeq = -1;
+let lastDecodedFrames = -1;
 let presentedVideoFrameSeq = 0;
 let lastUploadedAtMs = 0;
+let lastInferMs = 60;
 let rawRgbScratch: Uint8Array | null = null;
 const inferenceSessionId = crypto.randomUUID();
 
@@ -190,13 +192,19 @@ async function init(): Promise<void> {
     onBeforeFrame: () => {
       if (video.readyState >= 2 && video.videoWidth > 0) {
         const now = performance.now();
+        const decodedFrames =
+          typeof video.getVideoPlaybackQuality === 'function'
+            ? video.getVideoPlaybackQuality().totalVideoFrames
+            : -1;
         const hasNewFrame =
           !vidWithCb.requestVideoFrameCallback ||
           presentedVideoFrameSeq !== lastVideoFrameSeq ||
-          now - lastUploadedAtMs > 60;
+          (decodedFrames > 0 && decodedFrames !== lastDecodedFrames) ||
+          now - lastUploadedAtMs > 24;
         if (hasNewFrame) {
           renderer?.updateColorTexture(video, video.videoWidth, video.videoHeight);
           lastVideoFrameSeq = presentedVideoFrameSeq;
+          lastDecodedFrames = decodedFrames;
           lastUploadedAtMs = now;
         }
       }
@@ -387,6 +395,7 @@ async function init(): Promise<void> {
 
         if (result && !result.dropped && !result.error && !disposed) {
           hasDepthResult = true;
+          lastInferMs = result.inferenceMs;
           if (statusPollTimer !== null) {
             clearInterval(statusPollTimer);
             statusPollTimer = null;
@@ -461,7 +470,8 @@ async function init(): Promise<void> {
         inFlight = false;
       }
     }
-    setTimeout(() => void pumpDepth(), 80);
+    const breatherMs = Math.max(14, Math.min(40, Math.round(lastInferMs * 0.22)));
+    setTimeout(() => void pumpDepth(), breatherMs);
   };
   statusPollTimer = window.setInterval(async () => {
     if (disposed || hasDepthResult) {

@@ -98,6 +98,7 @@ export class SpatialOverlay {
   private canvasFrameHandle: number | null = null;
   private statusPollTimer: number | null = null;
   private lastDepthSentAt = 0;
+  private lastDepthCompletedAt = 0;
   private lastDepthInferenceMs = 0;
   private triedCroppedFallback = false;
   private directXrSession = false;
@@ -1251,6 +1252,28 @@ export class SpatialOverlay {
     }
   }
 
+  private maybePumpLiveVideoDepth(): void {
+    if (
+      this.disposed ||
+      !this.deferredDepthStarted ||
+      !this.frameSource.isVideo ||
+      !(this.frameSource.element instanceof HTMLVideoElement)
+    ) {
+      return;
+    }
+    const now = performance.now();
+    // Enforce a short post-completion GPU breather (~1-2 WebXR frames) so WebGPU inference
+    // never starves the 90Hz WebXR compositor while keeping live depth updates snappy.
+    const minGapMs = Math.max(8, Math.min(24, Math.round(this.lastDepthInferenceMs * 0.18)));
+    const elapsedSinceDone =
+      this.lastDepthCompletedAt > 0 ? now - this.lastDepthCompletedAt : now - this.lastDepthSentAt;
+    if (!this.inFlight && elapsedSinceDone >= minGapMs) {
+      this.lastDepthSentAt = now;
+      const maxDim = VIDEO_RESOLUTION_MAX_DIM[this.settings.videoResolution];
+      void this.runSingleDepthStep(maxDim, true);
+    }
+  }
+
   private startVideoDepthLoop(video: HTMLVideoElement): void {
     this.cancelVideoFrameLoop();
     const vid = video as HTMLVideoElement & {
@@ -1263,15 +1286,7 @@ export class SpatialOverlay {
       if (meta) {
         this.frameSource.notifyVideoFramePresented(meta.presentedFrames);
       }
-      const now = performance.now();
-      // Leave ~40% GPU headroom between live depth dispatches so heavy WebGPU inference
-      // never starves the 90Hz WebXR render pass or triggers Motion Smoothing blur/flicker.
-      const minGapMs = Math.max(16, Math.min(80, Math.round(this.lastDepthInferenceMs * 0.35)));
-      if (!this.inFlight && now - this.lastDepthSentAt >= minGapMs) {
-        this.lastDepthSentAt = now;
-        const maxDim = VIDEO_RESOLUTION_MAX_DIM[this.settings.videoResolution];
-        void this.runSingleDepthStep(maxDim, true);
-      }
+      this.maybePumpLiveVideoDepth();
       if (vid.requestVideoFrameCallback) {
         this.videoFrameHandle = vid.requestVideoFrameCallback(pump);
       } else {
@@ -1346,6 +1361,7 @@ export class SpatialOverlay {
     this.renderer.resetDepthState();
     void chrome.runtime.sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId }).catch(() => {});
     this.lastDepthSentAt = 0;
+    this.lastDepthCompletedAt = 0;
     this.inFlight = false;
   };
 
@@ -1385,6 +1401,7 @@ export class SpatialOverlay {
     this.spatialAudio.attach(video);
     void chrome.runtime.sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId }).catch(() => {});
     this.lastDepthSentAt = 0;
+    this.lastDepthCompletedAt = 0;
     this.inFlight = false;
     this.hasTuned = false;
     this.syncVideoPlaybackUi(this.videoController.getState());
@@ -1468,6 +1485,7 @@ export class SpatialOverlay {
     void nextVideo.play()?.catch?.(() => {});
 
     this.lastDepthSentAt = 0;
+    this.lastDepthCompletedAt = 0;
     this.inFlight = false;
     this.hasTuned = false;
     if (this.frameSource.isVideo) {
@@ -1508,6 +1526,11 @@ export class SpatialOverlay {
     try {
       this.renderer.updateColorTexture(tex.source, tex.width, tex.height);
       this.frameSource.confirmColorTextureUploaded(tex.source, tex.width, tex.height);
+      // During active WebXR, Chromium pauses/throttles 2D requestVideoFrameCallback; drive
+      // live video depth dispatch directly from the 90Hz XR frame callback so depth never stalls.
+      if (this.renderer.isInXr && this.frameSource.isVideo) {
+        this.maybePumpLiveVideoDepth();
+      }
     } catch {
       this.frameSource.invalidateColorTexture();
       // Cross-origin video texture upload blocked by WebGL: offer tab capture fallback.
@@ -1701,6 +1724,7 @@ export class SpatialOverlay {
       }
     } finally {
       this.inFlight = false;
+      this.lastDepthCompletedAt = performance.now();
     }
   }
 
