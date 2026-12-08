@@ -282,6 +282,7 @@ export function buildAgentReleasePrompt({
   const filesPreview = userFacingFiles.slice(0, 25).join(', ');
   return [
     `Write concise, user-facing release notes for Chrome extension release ${label} (${rangeLabel}).`,
+    'Use ONLY the commit list and summary below; do NOT run any tools, shell commands, or file reads.',
     'Include ONLY:',
     '- Important or critical new features users will notice.',
     '- Important or critical bug fixes and visual/performance improvements.',
@@ -344,7 +345,7 @@ export function resolveAgentInvocation(agentSpec = 'agy', existsFn = commandExis
       return { cmd: parts[0], args: parts.slice(1) };
     }
     if (existsFn('agy')) {
-      return { cmd: 'agy', args: ['-p', '--disable-slash-commands', '--output-format', 'text'] };
+      return { cmd: 'agy', args: ['--disable-slash-commands', '--output-format', 'text', '-p'] };
     }
     return null;
   }
@@ -375,7 +376,11 @@ export function generateNotesWithAgent(prompt, agentSpec = 'agy', cwd = process.
   });
   const bullets = parseAgentBulletOutput(stdout);
   if (bullets.length === 0) {
-    throw new Error(`Agent "${invocation.cmd}" returned no valid "- ..." release note bullets.`);
+    const preview = stdout.trim().slice(0, 240);
+    throw new Error(
+      `Agent "${invocation.cmd}" returned no valid "- ..." release note bullets.` +
+        (preview ? ` Output: ${preview}` : ''),
+    );
   }
   return bullets;
 }

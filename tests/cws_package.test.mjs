@@ -389,11 +389,11 @@ describe('Tag-diff release notes & CWS summary generation', () => {
 
     expect(resolveAgentInvocation('auto', (c) => c === 'agy')).toEqual({
       cmd: 'agy',
-      args: ['-p', '--disable-slash-commands', '--output-format', 'text'],
+      args: ['--disable-slash-commands', '--output-format', 'text', '-p'],
     });
     expect(resolveAgentInvocation('agy', (c) => c === 'agy')).toEqual({
       cmd: 'agy',
-      args: ['-p', '--disable-slash-commands', '--output-format', 'text'],
+      args: ['--disable-slash-commands', '--output-format', 'text', '-p'],
     });
     expect(resolveAgentInvocation('auto', () => false)).toBeNull();
     expect(resolveAgentInvocation('my-agent --fast', (c) => c === 'my-agent')).toEqual({
