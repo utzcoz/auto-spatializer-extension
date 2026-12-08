@@ -4,6 +4,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const MAX_CWS_DETAILED_DESC_CHARS = 16000;
+const CWS_BASE_DESCRIPTION = [
+  'Turn any 2D web video, image, canvas, SVG, or CSS background into real-time stereoscopic 3D',
+  'and 6DoF WebXR — 100% locally on your device without modifying host web pages.',
+  '',
+  'Key Features:',
+  '- Non-breaking detection: Hover any video, image, canvas, SVG, or CSS background and click 3D WebXR.',
+  '- Viewing modes: 3D Parallax, Side-by-Side (SBS), Anaglyph, and direct WebXR (VR / AR).',
+  '- Local on-device AI depth: Runs Depth Anything V2/V3, MoGe-2, or Distill-Any-Depth locally',
+  '  via WebGPU / WebAssembly (model weights download on first use and cache locally).',
+  '- Live 1080p GPU upscaling & tear-free stereo: WebGL2 two-layer rendering with <1080p -> 1080p',
+  '  upscaling, optional paused/still AI super-resolution, 3 VR environments, and spatial audio.',
+  '- Private by design: Zero telemetry, zero cloud frame uploads, split Incognito support.',
+].join('\n');
+
 function runGit(args, cwd) {
   try {
     return execFileSync('git', args, {
@@ -48,6 +63,42 @@ export function collectTagDiff(targetRef = 'HEAD', prevTag = null, cwd = process
 }
 
 /**
+ * Converts git commit bullets into plain-text user-facing Chrome Web Store lines
+ * (strips commit hashes, markdown syntax, and release-bump boilerplate).
+ */
+export function formatCwsPlainBullets(commits = []) {
+  const cleaned = [];
+  for (const raw of commits) {
+    const text = raw
+      .replace(/^\s*[-*]\s*/, '')
+      .replace(/\s+\([0-9a-f]{7,12}\)$/i, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/[`*_]/g, '')
+      .trim();
+    if (!text || /^chore\(release\):/i.test(text)) {
+      continue;
+    }
+    cleaned.push(`- ${text}`);
+  }
+  return cleaned.length > 0 ? cleaned : ['- Stability and performance improvements.'];
+}
+
+/**
+ * Builds plain-text Chrome Web Store listing text (base description + What's New)
+ * directly pasteable into Chrome Web Store Detailed Description (no Markdown, <= 16,000 chars).
+ */
+export function buildCwsPlainTextReleaseNotes({ tag, commits = [] }) {
+  const label = tag || 'Latest';
+  const bullets = formatCwsPlainBullets(commits);
+  const whatsNew = [`What's New in ${label}:`, ...bullets].join('\n');
+  const fullListing = `${CWS_BASE_DESCRIPTION}\n\n${whatsNew}`;
+  if (fullListing.length <= MAX_CWS_DETAILED_DESC_CHARS) {
+    return `${fullListing}\n`;
+  }
+  return `${fullListing.slice(0, MAX_CWS_DETAILED_DESC_CHARS - 1).trimEnd()}\n`;
+}
+
+/**
  * Builds GitHub Release notes markdown from a git version/tag diff.
  */
 export function buildTagDiffNotesMarkdown({
@@ -88,9 +139,7 @@ export function buildTagDiffSummaryMarkdown({
   const label = tag || `v${manifest?.version ?? 'unknown'}`;
   const rangeLabel = prevTag ? `\`${prevTag}..${label}\`` : `\`${label}\``;
   const bullets = commits.length > 0 ? commits : ['- Maintenance release.'];
-  const plainBullets = bullets
-    .map((line) => line.replace(/`([^`]+)`/g, '$1').replace(/\s+\([0-9a-f]{7,12}\)$/i, ''))
-    .join('\n');
+  const cwsListingText = buildCwsPlainTextReleaseNotes({ tag: label, commits }).trimEnd();
 
   const sizeLabel =
     typeof zipBytes === 'number' && zipBytes > 0 ? `${(zipBytes / (1024 * 1024)).toFixed(2)} MB` : 'n/a';
@@ -123,10 +172,10 @@ export function buildTagDiffSummaryMarkdown({
     '| **Remote Code** | No (all JS & ORT WASM bundled locally) |',
     '| **Data Collection** | None (100% local on-device inference, zero telemetry) |',
     '',
-    '### Plain-Text What’s New (Copy-Paste)',
+    `### Chrome Web Store Detailed Description (${cwsListingText.length}/${MAX_CWS_DETAILED_DESC_CHARS})`,
     '',
     '```text',
-    plainBullets,
+    cwsListingText,
     '```',
   );
   return `${lines.join('\n')}\n`;
@@ -142,11 +191,13 @@ function parseRepoSlug(cwd) {
 }
 
 function parseArgs(argv) {
-  const args = { summary: false };
+  const args = { summary: false, cwsText: false };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--summary') {
       args.summary = true;
+    } else if (token === '--cws-text') {
+      args.cwsText = true;
     } else if (
       token === '--tag' ||
       token === '--prev-tag' ||
@@ -170,7 +221,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const repoSlug = parseRepoSlug(cwd);
 
   let output;
-  if (args.summary) {
+  if (args.cwsText) {
+    output = buildCwsPlainTextReleaseNotes({
+      tag: tag || targetRef,
+      commits: diff.commits,
+    });
+  } else if (args.summary) {
     const manifestPath =
       args.manifest || (fs.existsSync('dist/manifest.json') ? 'dist/manifest.json' : 'public/manifest.json');
     const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, 'utf8')) : {};

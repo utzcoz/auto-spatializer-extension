@@ -11,6 +11,7 @@
     "build:release": "node scripts/build.mjs --no-sourcemap",
     "verify:cws": "node scripts/verify-cws-zip.mjs",
     "release:summary": "node scripts/generate-release-summary.mjs --summary",
+    "release:cws-notes": "node scripts/generate-release-summary.mjs --cws-text",
     "lint": "biome check . && node scripts/check-line-length.mjs",
     "lint:fix": "biome check --write . && node scripts/check-line-length.mjs",
     "format": "biome format --write .",

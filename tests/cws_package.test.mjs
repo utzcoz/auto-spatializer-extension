@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildCwsPlainTextReleaseNotes,
   buildTagDiffNotesMarkdown,
   buildTagDiffSummaryMarkdown,
+  formatCwsPlainBullets,
 } from '../scripts/generate-release-summary.mjs';
 import { isValidCwsVersion, syncManifestVersionObject } from '../scripts/sync-manifest-version.mjs';
 import { validateCwsZipBuffer } from '../scripts/verify-cws-zip.mjs';
@@ -256,5 +258,23 @@ describe('Tag-diff release notes & CWS summary generation', () => {
   it('falls back cleanly when no commits exist in range', () => {
     const notes = buildTagDiffNotesMarkdown({ tag: 'v0.0.4', commits: [] });
     expect(notes).toContain('Maintenance release.');
+  });
+
+  it('produces plain-text CWS store listing + What’s New with zero Markdown or release boilerplate', () => {
+    const bullets = formatCwsPlainBullets([
+      '- chore(release): v0.0.4 (1234567)',
+      '- Improve `WebXR` **performance** and [docs](https://example.com) (abcdef0)',
+    ]);
+    expect(bullets).toEqual(['- Improve WebXR performance and docs']);
+
+    const cwsText = buildCwsPlainTextReleaseNotes({
+      tag: 'v0.0.4',
+      commits: ['- chore(release): v0.0.4 (1234567)', ...sampleCommits],
+    });
+    expect(cwsText).toContain("What's New in v0.0.4:");
+    expect(cwsText).toContain('- Apply Material 3 Expressive UI across all extension surfaces');
+    expect(cwsText).not.toContain('chore(release)');
+    expect(cwsText).not.toContain('459fa12');
+    expect(cwsText.length).toBeLessThanOrEqual(16000);
   });
 });

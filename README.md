@@ -150,7 +150,7 @@ Opt-in cross-process `blink.user_timing` tracing with **zero overhead when disab
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build:release` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **CWS ZIP check** (`verify:cws`), **16 Vitest suites (92 tests)**, **8-gate Objective Eval (`97.8/100 A+`, 5/8 at `100/100`)**. |
+| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build:release` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **CWS ZIP check** (`verify:cws`), **16 Vitest suites (93 tests)**, **8-gate Objective Eval (`97.8/100 A+`, 5/8 at `100/100`)**. |
 | **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.3/100 A`**, 38% tear/silhouette weight): `100` stereo, `100` ghost/cut (`0.000` wake/cut ghost), `99.8` SR, `99.1` SBS GPU (`1.079` confetti), `96.8/96.1` orbit silhouettes, `0.778` video interior tear. |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Sub-pixel center-eye linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (media patterns, stereo modes, WebXR, mobile) + [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (UI, Incognito, audio, video continuity). |
@@ -234,9 +234,10 @@ Cut a release with **one final version-bump commit**, then push a matching `vX.Y
 4. **Automated GitHub Release ([`.github/workflows/release.yml`](.github/workflows/release.yml)):**
    - Runs lint, typecheck, unit tests, and `npm run build:release` (no `.map` files, no `sourceMappingURL`, trimmed JSEP ORT runtime `~8.6 MB`).
    - Syncs `dist/manifest.json` version from the tag (`scripts/sync-manifest-version.mjs`), validates Chrome Web Store ZIP compliance (`scripts/verify-cws-zip.mjs`), signs `.crx` (`CRX_PRIVATE_KEY` secret), and computes `SHA256SUMS.txt`.
-   - Generates GitHub Release notes and the Actions job summary (including copy-paste CWS upload info) automatically from the `prevTag..vX.Y.Z` commit diff (`scripts/generate-release-summary.mjs`).
+   - Generates GitHub Release notes, plain-text `CWS_RELEASE_NOTES.txt` (attached to the release), and the Actions job summary automatically from the `prevTag..vX.Y.Z` commit diff (`scripts/generate-release-summary.mjs`).
 5. **Upload to Chrome Web Store:**
-   - Download `auto-spatializer-extension-vX.Y.Z.zip` from the GitHub Release assets and upload it directly in the Chrome Web Store Developer Dashboard (using the generated Actions summary for What’s New / upload fields).
+   - Download `auto-spatializer-extension-vX.Y.Z.zip` from the GitHub Release and upload it in the Chrome Web Store Developer Dashboard.
+   - Copy `CWS_RELEASE_NOTES.txt` (plain text, zero Markdown, `<= 16,000` chars) directly into **Store Listing → Detailed Description** (Chrome Web Store does not read release notes from the `.zip` or expose a separate per-version release notes field).
 
 ---
 
@@ -265,7 +266,7 @@ auto-spatializer-extension/
 ├── tests/
 │   ├── bench/              # CPU/Chrome micro-benchmarks, VR depth benchmark, 480p SR benchmark
 │   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & 480p SR E2E, Pixel & Perfetto E2E
-│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (92 tests)
+│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (93 tests)
 ├── ARCHITECTURE.md         # Diagrams, shader passes, stereo math, and subsystem reference
 ├── LICENSE                 # MIT License
 └── README.md
