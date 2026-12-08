@@ -117,6 +117,7 @@ function main() {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   manifest.version = version;
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  run('npx', ['--no-install', 'biome', 'format', '--write', 'package.json', 'public/manifest.json']);
 
   // 3. Run full local verification & Chrome Web Store ZIP validation
   run('npm', ['run', 'lint']);
