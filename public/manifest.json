@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Auto Spatializer — Local 2D to 3D WebXR",
-  "version": "1.0.0",
+  "version": "0.0.4",
   "incognito": "split",
   "description": "Convert 2D web videos and images into 3D WebXR views using local ONNX depth estimation and optional Gemma tuning.",
   "icons": {

@@ -1,6 +1,6 @@
 {
   "name": "auto-spatializer-extension",
-  "version": "1.0.0",
+  "version": "0.0.4",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
