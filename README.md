@@ -15,6 +15,7 @@
   </p>
 
   <p>
+    <a href="#screenshots">Screenshots</a> &middot;
     <a href="#features">Features</a> &middot;
     <a href="#quick-start">Quick Start</a> &middot;
     <a href="#how-it-works">How It Works</a> &middot;
@@ -27,6 +28,24 @@
     <a href="ARCHITECTURE.md">Architecture</a>
   </p>
 </div>
+
+---
+
+## Screenshots
+
+Generated directly with Linux Chrome (`npm run screenshots`, `1280×800` PNG — Chrome Web Store ready):
+
+| Non-Breaking 3D WebXR Hover Pill | Live 3D Parallax & Local AI Depth |
+| --- | --- |
+| ![Hover 3D WebXR launcher pill](docs/screenshots/01-hover-launcher.png) | ![Live 3D Parallax overlay](docs/screenshots/02-spatial-3d-parallax.png) |
+
+| Stereoscopic Side-by-Side (SBS) + GPU SR | 4K 360° Panorama Spatialization |
+| --- | --- |
+| ![Stereoscopic Side-by-Side view](docs/screenshots/03-stereoscopic-sbs.png) | ![4K 360 Panorama in 3D Parallax](docs/screenshots/04-360-panorama-spatial.png) |
+
+| Material 3 Expressive Popup & What's New |
+| --- |
+| ![Material 3 Expressive extension popup](docs/screenshots/05-extension-popup.png) |
 
 ---
 
@@ -251,8 +270,9 @@ What [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes:
 
 ```text
 auto-spatializer-extension/
+├── docs/screenshots/       # 1280x800 Linux Chrome showcase & Chrome Web Store screenshots
 ├── public/                 # MV3 manifest, venice_sunrise_ibl.jpg (+ .license), popup/offscreen/viewer HTML, icons
-├── scripts/                # Build, lint, CWS ZIP verifier, version sync, tag-diff release summary, CRX3 packer
+├── scripts/                # Build, lint, CWS ZIP verifier, screenshot generator, release & CRX3 scripts
 ├── src/
 │   ├── background/         # Offscreen lifecycle, CORS proxy, tabCapture/crop fallback, video resume, audio sync
 │   ├── content/            # MediaDetector, DomVisibility, FrameSource, VideoController, SpatialAudio, Overlay
