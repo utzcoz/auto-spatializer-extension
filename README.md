@@ -35,9 +35,9 @@
 | --- | --- |
 | **Non-Breaking Media Detection** | Finds `<video>`, `<img>`/`<picture>`, `<canvas>`, `<svg><image>`, CSS backgrounds, Shadow DOM, and `<iframe>` players without touching host DOM. |
 | **Local Commercial-Safe Depth** | On-demand `CacheStorage` models (Incognito memory fallback): **DA-V2 Small** FP16/Q4 default (Apache-2.0), **MoGe-2 ViT-S** (MIT), **Distill-Any-Depth** (MIT), and **DA-V3** (Apache-2.0). |
-| **Hybrid `< 1080p → 1080p` Upscaling** | Live 90fps **2-pass WebGL2 Catmull-Rom + RCAS** upscales `< 1080p` media to `1080p` (`LINEAR_MIPMAP_LINEAR` + 8× aniso) and keeps `>= 1080p` original quality untouched; paused/still **Swin2SR 4×/2×** & **Real-ESRGAN 4×**. |
-| **Zero-Dizziness 6DoF WebXR** | Direct `immersive-vr` / `immersive-ar` entry at native HMD resolution (`90Hz`), `2.7 m` distance (`68° × 48°` FOV), explicit `+0.89 m` people pop (`0.99°` vergence span, `0.054 D` VAC). |
-| **Crisp Silhouettes & Motion** | `320×180` mesh, `1920×1080 RGBA16F` JBU (`8.8%` bg envelope), 3-ring `~11%` inpainting, **zero-derivative vertex-topology cliff discard** + **8-tap Double-RGSS AA**, 90Hz optical flow. |
+| **Hybrid `< 1080p → 1080p` Upscaling** | Live 90fps **2-pass WebGL2 Catmull-Rom + RCAS** upscales `< 1080p` media to `1080p` (zero-flush `gl.LINEAR` in WebXR, auto-mipmapped on minified desktop/SBS) and keeps `>= 1080p` original quality untouched; paused/still **Swin2SR 4×/2×** & **Real-ESRGAN 4×**. |
+| **Zero-Dizziness 6DoF WebXR** | Direct `immersive-vr` / `immersive-ar` entry at native HMD resolution (`90Hz`), `2.7 m` distance (`68° × 48°` FOV), explicit `+0.84 m` people pop (`0.905°` vergence span, `0.037 D` VAC). |
+| **90Hz Tear-Free Silhouettes** | Capability-sized `192×108` mesh (`128×72` constrained), `1024×576 RGBA16F` JBU (`8.8%` bg envelope), 2-ring `~9.5%` inpainting, **1-ring topological cliff discard** + **background-gated 4-tap Tent-RGSS AA**, 90Hz optical flow. |
 | **VR Environments & Spatial Audio** | **Ambient Mood** (`2.2 s` EMA halo), **Cinema Void**, and CC0 **Venice Twilight** with 6DoF stereo floor + HMD-tracked Web Audio HRTF. |
 | **XR HUD, Recenter & Continuity** | 3s auto-hide frosted HUD; recenter via OpenXR `reset`, HUD `RECENTER`, or thumbstick click; seamless SPA & cross-page next-video auto-resume. |
 | **Fallbacks & Audio Focus** | Visible-tab crop and `1080p` `viewer.html` (`chrome.tabCapture`) for CORS-protected streams; mutes overlapping page/tab audio and restores cleanly on exit. |
@@ -125,8 +125,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for sequence diagrams, shader passes, ste
 
 | Platform | WebGL2 Preview | WebXR Runtime | Notes |
 | --- | --- | --- | --- |
-| **Linux / SteamOS (Steam Frame)** | Supported | OpenXR (`immersive-vr`) | `320×180` mesh (`128×72` if `<= 4` cores), Chromium + SteamVR / Monado / WiVRn (incl. Adreno/Turnip Vulkan). |
-| **Windows** | Supported | OpenXR (`immersive-vr`) | `320×180` mesh, native WebXR scale up to `4.0×` (GPU-limit guarded). |
+| **Linux / SteamOS (Steam Frame)** | Supported | OpenXR (`immersive-vr`) | Capability-sized `192×108` mesh (`128×72` if `MAX_TEXTURE_SIZE < 8192` or `<= 4` cores), Chromium + SteamVR / Monado / WiVRn (incl. Adreno/Turnip Vulkan). |
+| **Windows** | Supported | OpenXR (`immersive-vr`) | `192×108` capability mesh, native WebXR scale up to `4.0×` (GPU-limit guarded). |
 | **Android** | Supported | WebXR (`immersive-vr` / `immersive-ar`) | `128×72` mobile mesh, native scale up to `2.0×`, touch controls. |
 
 ---
@@ -145,7 +145,7 @@ Opt-in cross-process `blink.user_timing` tracing with **zero overhead when disab
 | Check | Command | Coverage |
 | --- | --- | --- |
 | **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build` | Biome + 110-char lint, `tsc`, esbuild `dist/`, **15 Vitest suites (81 tests)**, and **8-gate Objective Eval (`97.2/100 A+`)**. |
-| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`95.2/100 A+`**): per-side silhouette spike/smear gates (`99.0/98.6` orbit, `94.7` SBS), architecture, 4K 360°, 12-frame moving video, H.264 480p → 1080p (`99.7` SR). |
+| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.8/100 A`**): per-side silhouette spike/smear gates (`100.0/99.3` orbit, `99.5` SBS), architecture, 4K 360°, 12-frame tear-free moving video, H.264 480p → 1080p (`99.7` SR). |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Sub-pixel center-eye linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (media patterns, stereo modes, WebXR, mobile) + [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (UI, Incognito, audio, video continuity). |
 | **Local ONNX & Perfetto E2E** | `npm run verify-model` / `node tests/e2e/perfetto_trace_e2e.mjs` | Validates local ONNX tensor output and cross-process `AS:*` Perfetto spans. |

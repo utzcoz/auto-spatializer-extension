@@ -53,6 +53,7 @@ describe('computeSafeXrScaleFactor & computeOptimalMeshGrid', () => {
 
     expect(computeOptimalMeshGrid('android', 8)).toEqual({ cols: 128, rows: 72 });
     expect(computeOptimalMeshGrid('linux', 4)).toEqual({ cols: 128, rows: 72 });
-    expect(computeOptimalMeshGrid('windows', 12)).toEqual({ cols: 320, rows: 180 });
+    expect(computeOptimalMeshGrid('linux', 8, 4096)).toEqual({ cols: 128, rows: 72 });
+    expect(computeOptimalMeshGrid('windows', 12, 8192)).toEqual({ cols: 192, rows: 108 });
   });
 });

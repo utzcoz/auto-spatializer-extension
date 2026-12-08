@@ -935,10 +935,9 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
       0.35,
     ).toFixed(4),
   );
-  // Regression gate for outer tips of stretched cliff triangles (Ring 1 -> Ring 2 where
-  // vIsRealFg == 0 and vCliffLift > 0): zero-derivative vertex-topology discard MUST kill
-  // the entire stretched triangle (alpha == 0) while leaving interior foreground triangles
-  // (vIsRealFg == 1, vCliffLift == 0) and genuine silhouette triangles (vIsRealFg > 0) intact!
+  // Regression gate for zero-derivative stretched outer-cliff triangle discard:
+  // MUST discard pure-background outer cliff tips (vIsRealFg=0, vCliffLift>0)
+  // while NEVER tearing interior foreground or genuine silhouette triangles!
   const outerTipDiscarded =
     isStretchedOuterCliffTriangle(0.0, 0.01) &&
     isStretchedOuterCliffTriangle(0.0, 0.5) &&
@@ -969,7 +968,7 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   );
 
   // Sample a steep 0.85 -> 0.15 person outline (spanning 1.5 display pixels) across 1px steps
-  // and verify 8-tap Double-RGSS sub-pixel coverage produces a silky 2px+ anti-aliased ramp.
+  // and verify fast 4-tap Tent-RGSS sub-pixel coverage produces a silky 2px+ anti-aliased ramp.
   const depthAt = (x: number): number => {
     const t = Math.max(0, Math.min(1, (x - 1.0) / 1.5));
     return 0.85 * (1 - t) + 0.15 * t;
@@ -977,15 +976,11 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   const alphas: number[] = [];
   for (let x = 0; x <= 5; x++) {
     const dC = depthAt(x);
-    const subs: [number, number, number, number, number, number, number, number] = [
-      depthAt(x + 0.16),
-      depthAt(x - 0.16),
-      depthAt(x + 0.4),
-      depthAt(x - 0.4),
-      depthAt(x + 0.38),
-      depthAt(x - 0.38),
-      depthAt(x + 0.92),
-      depthAt(x - 0.92),
+    const subs: [number, number, number, number] = [
+      depthAt(x + 0.26),
+      depthAt(x - 0.26),
+      depthAt(x + 0.68),
+      depthAt(x - 0.68),
     ];
     const localFw = Math.abs(depthAt(x + 0.5) - depthAt(x - 0.5));
     alphas.push(computeRgssSilhouetteCoverage(0.85, dC, subs, 1.5, 0.6, localFw));

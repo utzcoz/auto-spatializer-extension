@@ -77,8 +77,8 @@ export function tuneFromDepthHistogram(depthU8: Uint8Array, width: number, heigh
     return {
       source: 'heuristic',
       sceneType: 'foreground',
-      depthScale: 0.32,
-      convergence: 0.48,
+      depthScale: 0.3,
+      convergence: 0.49,
       curvature: aspect > 1.5 ? 0.14 : 0.1,
       reason: 'Explicit foreground person 3D separation within VAC comfort zone',
     };
