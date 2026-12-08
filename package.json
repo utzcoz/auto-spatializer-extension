@@ -10,6 +10,7 @@
     "build": "node scripts/build.mjs",
     "build:release": "node scripts/build.mjs --no-sourcemap",
     "verify:cws": "node scripts/verify-cws-zip.mjs",
+    "release": "node scripts/release.mjs",
     "release:summary": "node scripts/generate-release-summary.mjs --summary",
     "release:cws-notes": "node scripts/generate-release-summary.mjs --cws-text",
     "release:notes": "node scripts/generate-release-summary.mjs --write-version-note",

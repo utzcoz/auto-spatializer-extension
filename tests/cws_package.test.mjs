@@ -19,6 +19,7 @@ import {
   readVersionReleaseNoteFile,
   resolveAgentInvocation,
 } from '../scripts/generate-release-summary.mjs';
+import { normalizeReleaseVersionInput, parseReleaseArgs } from '../scripts/release.mjs';
 import { isValidCwsVersion, syncManifestVersionObject } from '../scripts/sync-manifest-version.mjs';
 import { validateCwsZipBuffer } from '../scripts/verify-cws-zip.mjs';
 
@@ -514,5 +515,30 @@ describe('Tag-diff release notes & CWS summary generation', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('normalizes version-only release CLI input and rejects invalid versions', () => {
+    expect(normalizeReleaseVersionInput('0.0.4')).toEqual({ version: '0.0.4', tag: 'v0.0.4' });
+    expect(normalizeReleaseVersionInput('v1.2.3')).toEqual({ version: '1.2.3', tag: 'v1.2.3' });
+    expect(() => normalizeReleaseVersionInput('')).toThrow(/Usage:/);
+    expect(() => normalizeReleaseVersionInput('0.0.0')).toThrow(/Invalid Chrome Web Store version/);
+    expect(() => normalizeReleaseVersionInput('01.2.3')).toThrow(/Invalid Chrome Web Store version/);
+  });
+
+  it('parses release script flags cleanly with agy & push defaults', () => {
+    expect(parseReleaseArgs(['0.0.4'])).toEqual({
+      versionInput: '0.0.4',
+      push: true,
+      useAgent: true,
+      agentSpec: 'agy',
+      dryRun: false,
+    });
+    expect(parseReleaseArgs(['v0.0.5', '--no-push', '--no-agent', '--dry-run'])).toEqual({
+      versionInput: 'v0.0.5',
+      push: false,
+      useAgent: false,
+      agentSpec: 'agy',
+      dryRun: true,
+    });
   });
 });

@@ -150,7 +150,7 @@ Opt-in cross-process `blink.user_timing` tracing with **zero overhead when disab
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build:release` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **CWS ZIP check** (`verify:cws`), **16 Vitest suites (100 tests)**, **8-gate Objective Eval (`97.8/100 A+`, 5/8 at `100/100`)**. |
+| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build:release` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **CWS ZIP check** (`verify:cws`), **16 Vitest suites (102 tests)**, **8-gate Objective Eval (`97.8/100 A+`, 5/8 at `100/100`)**. |
 | **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.3/100 A`**, 38% tear/silhouette weight): `100` stereo, `100` ghost/cut (`0.000` wake/cut ghost), `99.8` SR, `99.1` SBS GPU (`1.079` confetti), `96.8/96.1` orbit silhouettes, `0.778` video interior tear. |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Sub-pixel center-eye linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (media patterns, stereo modes, WebXR, mobile) + [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (UI, Incognito, audio, video continuity). |
@@ -212,34 +212,29 @@ npm run bench:sr             # Runs H.264 CRF-26 480p -> 720p/1080p quality & sp
 
 ## Release Process
 
-Cut a release by generating the version release note file before tagging, committing the version bump + note file, and pushing the matching `vX.Y.Z` tag:
+Cut a release with a **single command** passing only your target version (Chrome Web Store format: 1–4 integers `0..65535`, non-zero):
 
-1. **Bump version (Chrome Web Store format: 1–4 integers `0..65535`, non-zero):**
-   - Run `npm version X.Y.Z --no-git-tag-version` (updates [`package.json`](package.json) and `package-lock.json`).
-   - Update `"version": "X.Y.Z"` in [`public/manifest.json`](public/manifest.json).
-2. **Generate & review `release-notes/vX.Y.Z.md` (before creating the tag):**
-   - Auto-generate important features, bugfixes, and breaking changes via `agy` (or select another CLI with `--agent "<cmd>"`):
-     ```bash
-     npm run release:notes:agent -- --tag vX.Y.Z
-     # Or generate without agent / print prompt for an active agent session:
-     # npm run release:notes -- --tag vX.Y.Z
-     # npm run release:notes:prompt -- --tag vX.Y.Z
-     ```
-   - Review/edit `release-notes/vX.Y.Z.md` so it contains only the exact highlights you want users to see.
-3. **Commit, tag, and push:**
-   ```bash
-   git add package.json package-lock.json public/manifest.json release-notes/vX.Y.Z.md
-   git commit -m "chore(release): vX.Y.Z"
-   git tag vX.Y.Z
-   git push origin main --tags
-   ```
-4. **Automated GitHub Release ([`.github/workflows/release.yml`](.github/workflows/release.yml)):**
-   - Runs lint, typecheck, unit tests, and `npm run build:release` (no `.map` files, no `sourceMappingURL`, trimmed JSEP ORT runtime `~8.6 MB`).
-   - Looks up `release-notes/` by **version prefix** (`vX.Y.Z*.md` / `X.Y.Z*.md`) and uses ONLY that version-prefixed release note for GitHub Release notes, `CWS_RELEASE_NOTES.txt`, `$GITHUB_STEP_SUMMARY`, and the bundled **recent 5 versions'** `dist/release-notes.json` (auto-shown in the popup's **"What's New"** card after Chrome updates).
-   - Syncs `dist/manifest.json` version, validates CWS ZIP compliance (`scripts/verify-cws-zip.mjs`), signs `.crx` (`CRX_PRIVATE_KEY` secret), and computes `SHA256SUMS.txt`.
-5. **Upload to Chrome Web Store:**
-   - Download `auto-spatializer-extension-vX.Y.Z.zip` from the GitHub Release and upload it in the Chrome Web Store Developer Dashboard.
-   - Copy `CWS_RELEASE_NOTES.txt` (plain text, zero Markdown, `<= 16,000` chars) directly into **Store Listing → Detailed Description** (Chrome Web Store does not read release notes from the `.zip` or expose a separate per-version release notes field).
+```bash
+npm run release -- 0.0.4
+# Optional flags: --no-push (commit & tag locally first), --no-agent, --agent "<cmd>", --dry-run
+```
+
+What [`scripts/release.mjs`](scripts/release.mjs) does automatically:
+1. Validates the version, clean git working tree, and unused `vX.Y.Z` tag.
+2. Generates `release-notes/vX.Y.Z.md` via `agy` (important features, bugfixes, and breaking changes only).
+3. Bumps [`package.json`](package.json), `package-lock.json`, and [`public/manifest.json`](public/manifest.json).
+4. Runs `npm run lint`, `npm run typecheck`, `npm test`, `npm run build:release`, and Chrome Web Store ZIP validation (`verify:cws`).
+5. Commits `chore(release): vX.Y.Z`, tags `vX.Y.Z`, and pushes branch + tag to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+Manual release steps (if you want to edit `release-notes/vX.Y.Z.md` before tagging):
+1. `npm version X.Y.Z --no-git-tag-version` and update `"version"` in [`public/manifest.json`](public/manifest.json).
+2. `npm run release:notes:agent -- --tag vX.Y.Z` (then review/edit `release-notes/vX.Y.Z.md`).
+3. `git add package.json package-lock.json public/manifest.json release-notes/vX.Y.Z.md && git commit -m "chore(release): vX.Y.Z" && git tag vX.Y.Z && git push origin main --tags`.
+
+What [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes:
+- Uses **only** the matching version-prefixed `release-notes/vX.Y.Z*.md` file for GitHub Release notes, `CWS_RELEASE_NOTES.txt`, `$GITHUB_STEP_SUMMARY`, and the bundled **recent 5 versions'** `dist/release-notes.json` (auto-shown in the popup's **"What's New"** card).
+- Produces CWS-validated `auto-spatializer-extension-vX.Y.Z.zip` (`~8.6 MB`, zero `.map` / `sourceMappingURL`), signed `.crx`, and `SHA256SUMS.txt`.
+- Upload `auto-spatializer-extension-vX.Y.Z.zip` in the Chrome Web Store Developer Dashboard (and paste `CWS_RELEASE_NOTES.txt` into **Store Listing → Detailed Description** if desired).
 
 ---
 
@@ -268,7 +263,7 @@ auto-spatializer-extension/
 ├── tests/
 │   ├── bench/              # CPU/Chrome micro-benchmarks, VR depth benchmark, 480p SR benchmark
 │   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & 480p SR E2E, Pixel & Perfetto E2E
-│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (100 tests)
+│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (102 tests)
 ├── ARCHITECTURE.md         # Diagrams, shader passes, stereo math, and subsystem reference
 ├── LICENSE                 # MIT License
 └── README.md
