@@ -150,7 +150,7 @@ Opt-in cross-process `blink.user_timing` tracing with **zero overhead when disab
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build:release` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **CWS ZIP check** (`verify:cws`), **16 Vitest suites (95 tests)**, **8-gate Objective Eval (`97.8/100 A+`, 5/8 at `100/100`)**. |
+| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build:release` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **CWS ZIP check** (`verify:cws`), **16 Vitest suites (98 tests)**, **8-gate Objective Eval (`97.8/100 A+`, 5/8 at `100/100`)**. |
 | **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.3/100 A`**, 38% tear/silhouette weight): `100` stereo, `100` ghost/cut (`0.000` wake/cut ghost), `99.8` SR, `99.1` SBS GPU (`1.079` confetti), `96.8/96.1` orbit silhouettes, `0.778` video interior tear. |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Sub-pixel center-eye linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (media patterns, stereo modes, WebXR, mobile) + [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (UI, Incognito, audio, video continuity). |
@@ -212,29 +212,31 @@ npm run bench:sr             # Runs H.264 CRF-26 480p -> 720p/1080p quality & sp
 
 ## Release Process
 
-Cut a release with **one final version-bump commit**, then push a matching `vX.Y.Z` tag — release notes and the Chrome Web Store summary are generated automatically from the git diff since the previous tag:
+Cut a release with **one final version-bump commit** (with curated `- ...` release bullets in the commit body or annotated tag), then push a matching `vX.Y.Z` tag:
 
 1. **Bump version (Chrome Web Store format: 1–4 integers `0..65535`, non-zero):**
    - Run `npm version X.Y.Z --no-git-tag-version` (updates [`package.json`](package.json) and `package-lock.json`).
    - Update `"version": "X.Y.Z"` in [`public/manifest.json`](public/manifest.json).
-2. **Verify & preview tag-diff summary locally (optional):**
-   ```bash
-   npm run lint && npm run typecheck && npm test && npm run build:release
-   (cd dist && zip -r -9 /tmp/cws-check.zip . -x '*.map' '*.DS_Store' '__MACOSX/*' 'Thumbs.db')
-   npm run verify:cws -- /tmp/cws-check.zip && rm -f /tmp/cws-check.zip
-   npm run release:summary -- --tag vX.Y.Z
-   ```
+2. **Draft & review release notes (optional AI agent helper):**
+   - Auto-draft polished bullets via your local agent CLI (`agy` / `claude` / `RELEASE_NOTES_AGENT_CMD`):
+     ```bash
+     npm run release:notes:agent -- --tag vX.Y.Z --out /tmp/release-msg.txt
+     # Or print only the diff prompt for an active agent session:
+     npm run release:notes:prompt -- --tag vX.Y.Z
+     ```
+   - Edit `/tmp/release-msg.txt` so it contains only the exact `- ...` highlights you want users to see.
 3. **Commit, tag, and push:**
    ```bash
    git add package.json package-lock.json public/manifest.json
-   git commit -m "chore(release): vX.Y.Z"
-   git tag vX.Y.Z
+   git commit -F /tmp/release-msg.txt   # or: git commit -m "chore(release): vX.Y.Z"
+   git tag -a vX.Y.Z -F /tmp/release-msg.txt  # annotated tag or lightweight tag
    git push origin main --tags
    ```
+   - Release note priority (per version, for the recent 5 versions): **1) annotated tag bullets** → **2) release commit body bullets** → **3) raw `prevTag..tag` commits**.
 4. **Automated GitHub Release ([`.github/workflows/release.yml`](.github/workflows/release.yml)):**
    - Runs lint, typecheck, unit tests, and `npm run build:release` (no `.map` files, no `sourceMappingURL`, trimmed JSEP ORT runtime `~8.6 MB`).
-   - Syncs `dist/manifest.json` version and bundles the **recent 5 versions'** tag-diff notes in `dist/release-notes.json` (shown automatically in the popup's **"What's New"** card after Chrome updates the extension), validates CWS ZIP compliance (`scripts/verify-cws-zip.mjs`), signs `.crx` (`CRX_PRIVATE_KEY` secret), and computes `SHA256SUMS.txt`.
-   - Generates GitHub Release notes, plain-text `CWS_RELEASE_NOTES.txt` (attached to the release), and the Actions job summary automatically from the `prevTag..vX.Y.Z` commit diff (`scripts/generate-release-summary.mjs`).
+   - Syncs `dist/manifest.json` version and bundles the **recent 5 versions'** notes in `dist/release-notes.json` (auto-shown in the popup's **"What's New"** card after Chrome updates the extension), validates CWS ZIP compliance (`scripts/verify-cws-zip.mjs`), signs `.crx` (`CRX_PRIVATE_KEY` secret), and computes `SHA256SUMS.txt`.
+   - Generates GitHub Release notes, plain-text `CWS_RELEASE_NOTES.txt` (attached to the release), and the Actions job summary from the curated tag/commit notes (`scripts/generate-release-summary.mjs`).
 5. **Upload to Chrome Web Store:**
    - Download `auto-spatializer-extension-vX.Y.Z.zip` from the GitHub Release and upload it in the Chrome Web Store Developer Dashboard.
    - Copy `CWS_RELEASE_NOTES.txt` (plain text, zero Markdown, `<= 16,000` chars) directly into **Store Listing → Detailed Description** (Chrome Web Store does not read release notes from the `.zip` or expose a separate per-version release notes field).
@@ -266,7 +268,7 @@ auto-spatializer-extension/
 ├── tests/
 │   ├── bench/              # CPU/Chrome micro-benchmarks, VR depth benchmark, 480p SR benchmark
 │   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & 480p SR E2E, Pixel & Perfetto E2E
-│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (95 tests)
+│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (98 tests)
 ├── ARCHITECTURE.md         # Diagrams, shader passes, stereo math, and subsystem reference
 ├── LICENSE                 # MIT License
 └── README.md

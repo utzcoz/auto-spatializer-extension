@@ -8,6 +8,8 @@ const MAX_CWS_DETAILED_DESC_CHARS = 16000;
 const MAX_POPUP_RELEASE_NOTES = 8;
 const MAX_RECENT_RELEASES = 5;
 const MAX_PREV_VERSION_NOTES = 5;
+const AGENT_TIMEOUT_MS = 90000;
+
 const CWS_BASE_DESCRIPTION = [
   'Turn any 2D web video, image, canvas, SVG, or CSS background into real-time stereoscopic 3D',
   'and 6DoF WebXR — 100% locally on your device without modifying host web pages.',
@@ -34,6 +36,76 @@ function runGit(args, cwd) {
   }
 }
 
+function commandExists(cmd) {
+  try {
+    execFileSync('which', [cmd], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extracts curated `- ...` / `* ...` release note bullets from a git commit
+ * body or annotated tag message (ignoring PGP blocks and git trailers).
+ */
+export function parseCuratedBulletLines(messageText) {
+  if (typeof messageText !== 'string' || messageText.trim().length === 0) {
+    return [];
+  }
+  const bullets = [];
+  let inSignature = false;
+  for (const rawLine of messageText.replace(/\r\n/g, '\n').split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('-----BEGIN PGP SIGNATURE-----')) {
+      inSignature = true;
+      continue;
+    }
+    if (line.startsWith('-----END PGP SIGNATURE-----')) {
+      inSignature = false;
+      continue;
+    }
+    if (inSignature || !line) {
+      continue;
+    }
+    if (/^(?:Signed-off-by|Co-authored-by|Reviewed-by|Change-Id):/i.test(line)) {
+      continue;
+    }
+    const match = line.match(/^[-*•]\s+(.+)$/);
+    if (match) {
+      bullets.push(`- ${match[1].trim()}`);
+    }
+  }
+  return bullets;
+}
+
+/**
+ * Reads curated release notes for `tag`/`targetRef` with priority:
+ *   1) Annotated git tag message (`refs/tags/<tag>`)
+ *   2) Target commit message body (`git log -1 --format=%b <ref>`)
+ * Returns `{ source, bullets }` or `null` when no curated bullets are found.
+ */
+export function readCuratedNotesFromGit({ tag = '', targetRef = 'HEAD', cwd = process.cwd() } = {}) {
+  const trimmedTag = typeof tag === 'string' ? tag.trim() : '';
+  if (trimmedTag) {
+    const objType = runGit(['for-each-ref', '--format=%(objecttype)', `refs/tags/${trimmedTag}`], cwd);
+    if (objType === 'tag') {
+      const tagContents = runGit(['for-each-ref', '--format=%(contents)', `refs/tags/${trimmedTag}`], cwd);
+      const tagBullets = parseCuratedBulletLines(tagContents);
+      if (tagBullets.length > 0) {
+        return { source: 'tag', bullets: tagBullets };
+      }
+    }
+  }
+
+  const commitBody = runGit(['log', '-1', '--format=%b', targetRef], cwd);
+  const bodyBullets = parseCuratedBulletLines(commitBody);
+  if (bodyBullets.length > 0) {
+    return { source: 'commit', bullets: bodyBullets };
+  }
+  return null;
+}
+
 /**
  * Resolves the previous git tag before `targetRef` (e.g. `v0.0.4^` -> `v0.0.3`,
  * or `HEAD` -> latest reachable tag).
@@ -45,7 +117,7 @@ export function resolvePreviousTag(targetRef = 'HEAD', cwd = process.cwd()) {
 }
 
 /**
- * Collects commit bullet lines and diff stat between `prevTag` and `targetRef`.
+ * Collects commit bullet lines, changed files, and diff stat between `prevTag` and `targetRef`.
  */
 export function collectTagDiff(targetRef = 'HEAD', prevTag = null, cwd = process.cwd()) {
   const resolvedPrev = prevTag ?? resolvePreviousTag(targetRef, cwd);
@@ -62,18 +134,23 @@ export function collectTagDiff(targetRef = 'HEAD', prevTag = null, cwd = process
     .map((line) => line.trim())
     .filter(Boolean);
   const diffStat = resolvedPrev ? runGit(['diff', '--shortstat', range], cwd) : '';
-  return { prevTag: resolvedPrev, targetRef, range, commits, diffStat };
+  const rawFiles = resolvedPrev ? runGit(['diff', '--name-only', range], cwd) : '';
+  const changedFiles = rawFiles
+    .split('\n')
+    .map((f) => f.trim())
+    .filter(Boolean);
+  return { prevTag: resolvedPrev, targetRef, range, commits, diffStat, changedFiles };
 }
 
 /**
- * Converts git commit bullets into plain-text user-facing Chrome Web Store lines
+ * Converts git commit or curated bullets into plain-text user-facing lines
  * (strips commit hashes, markdown syntax, and release-bump boilerplate).
  */
 export function formatCwsPlainBullets(commits = []) {
   const cleaned = [];
   for (const raw of commits) {
     const text = raw
-      .replace(/^\s*[-*]\s*/, '')
+      .replace(/^\s*[-*•]\s*/, '')
       .replace(/\s+\([0-9a-f]{7,12}\)$/i, '')
       .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
       .replace(/[`*]/g, '')
@@ -96,18 +173,142 @@ function normalizeReleaseNotesList(commits, maxItems) {
 }
 
 /**
+ * Builds a concise prompt for an AI coding agent to synthesize clean, accurate
+ * user-facing release notes from a git tag diff.
+ */
+export function buildAgentReleasePrompt({
+  tag,
+  prevTag = null,
+  commits = [],
+  diffStat = '',
+  changedFiles = [],
+}) {
+  const label = tag || 'next release';
+  const rangeLabel = prevTag ? `${prevTag}..${label}` : label;
+  const commitLines = commits.length > 0 ? commits.join('\n') : '- (no commits found)';
+  const filesPreview = changedFiles.slice(0, 25).join(', ');
+  return [
+    `Write concise, user-facing release notes for Chrome extension release ${label} (${rangeLabel}).`,
+    'Rules:',
+    '- Output ONLY 3 to 6 bullet lines, each starting with "- ".',
+    '- Plain text only: no Markdown bold/backticks/links, no headings, no intro/outro, no commit hashes.',
+    '- Merge related commits and omit internal churn, reverted experiments, or CI-only refactors.',
+    '- Focus on accurate, concrete user-visible improvements.',
+    '',
+    diffStat ? `Diff stat: ${diffStat}` : '',
+    filesPreview ? `Changed files: ${filesPreview}` : '',
+    'Commits:',
+    commitLines,
+  ]
+    .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''))
+    .join('\n');
+}
+
+/**
+ * Extracts sanitized `- ...` bullet lines from agent stdout.
+ */
+export function parseAgentBulletOutput(rawOutput) {
+  if (typeof rawOutput !== 'string' || rawOutput.trim().length === 0) {
+    return [];
+  }
+  const stripped = rawOutput.replace(/```[\s\S]*?```/g, (block) =>
+    block.replace(/^```[^\n]*\n?/, '').replace(/\n?```$/, ''),
+  );
+  const candidates = [];
+  for (const rawLine of stripped.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = rawLine.trim();
+    if (/^[-*•]\s+/.test(trimmed)) {
+      candidates.push(trimmed);
+    }
+  }
+  if (candidates.length === 0) {
+    return [];
+  }
+  const formatted = formatCwsPlainBullets(candidates);
+  return [...new Set(formatted)].slice(0, MAX_POPUP_RELEASE_NOTES);
+}
+
+/**
+ * Resolves the agent CLI invocation for `--agent [spec]`.
+ * Supports `auto` (checks `RELEASE_NOTES_AGENT_CMD`, then `agy`, `claude`, `gemini`),
+ * preset names (`agy`, `claude`, `gemini`), or custom command strings.
+ */
+export function resolveAgentInvocation(agentSpec = 'auto', existsFn = commandExists) {
+  const spec = typeof agentSpec === 'string' && agentSpec.trim().length > 0 ? agentSpec.trim() : 'auto';
+  const envCmd = process.env.RELEASE_NOTES_AGENT_CMD?.trim();
+
+  if (spec === 'auto') {
+    if (envCmd) {
+      const parts = envCmd.split(/\s+/).filter(Boolean);
+      return { cmd: parts[0], args: parts.slice(1) };
+    }
+    if (existsFn('agy')) {
+      return { cmd: 'agy', args: ['-p', '--disable-slash-commands', '--output-format', 'text'] };
+    }
+    if (existsFn('claude')) {
+      return { cmd: 'claude', args: ['-p'] };
+    }
+    if (existsFn('gemini')) {
+      return { cmd: 'gemini', args: ['-p'] };
+    }
+    return null;
+  }
+
+  if (spec === 'agy') {
+    return { cmd: 'agy', args: ['-p', '--disable-slash-commands', '--output-format', 'text'] };
+  }
+  if (spec === 'claude') {
+    return { cmd: 'claude', args: ['-p'] };
+  }
+  if (spec === 'gemini') {
+    return { cmd: 'gemini', args: ['-p'] };
+  }
+  const parts = spec.split(/\s+/).filter(Boolean);
+  return parts.length > 0 ? { cmd: parts[0], args: parts.slice(1) } : null;
+}
+
+/**
+ * Invokes the resolved agent CLI with the release prompt and returns sanitized bullets.
+ */
+export function generateNotesWithAgent(prompt, agentSpec = 'auto', cwd = process.cwd()) {
+  const invocation = resolveAgentInvocation(agentSpec);
+  if (!invocation) {
+    throw new Error(
+      'No agent CLI found (tried RELEASE_NOTES_AGENT_CMD, agy, claude, gemini). ' +
+        'Use --agent-prompt to inspect the prompt or set --agent "<command>".',
+    );
+  }
+  const stdout = execFileSync(invocation.cmd, [...invocation.args, prompt], {
+    cwd,
+    encoding: 'utf8',
+    timeout: AGENT_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const bullets = parseAgentBulletOutput(stdout);
+  if (bullets.length === 0) {
+    throw new Error(`Agent "${invocation.cmd}" returned no valid "- ..." release note bullets.`);
+  }
+  return bullets;
+}
+
+/**
  * Collects up to `maxVersions` (default 5) recent version changelogs from git
- * tag history, starting with the current target release and walking previous tags.
+ * tag history, preferring curated annotated-tag or release-commit bullets over
+ * raw commit subjects for every version.
  */
 export function collectRecentVersionReleases({
   targetRef = 'HEAD',
   tag = '',
   version = '',
   maxVersions = MAX_RECENT_RELEASES,
+  curatedCurrentBullets = null,
   cwd = process.cwd(),
 } = {}) {
   const limit = Math.max(1, Math.min(MAX_RECENT_RELEASES, maxVersions));
-  const rawTags = runGit(['tag', '--merged', targetRef, '--sort=-creatordate'], cwd);
+  const rawTags = runGit(
+    ['tag', '--merged', targetRef, '--sort=-version:refname', '--sort=-creatordate'],
+    cwd,
+  );
   const reachableTags = rawTags
     .split('\n')
     .map((t) => t.trim())
@@ -120,26 +321,34 @@ export function collectRecentVersionReleases({
   const releases = [];
   const currentPrev = olderTags[0] ?? null;
   const currentDiff = collectTagDiff(targetRef, currentPrev, cwd);
+  const currentCurated =
+    Array.isArray(curatedCurrentBullets) && curatedCurrentBullets.length > 0
+      ? { source: 'agent', bullets: curatedCurrentBullets }
+      : readCuratedNotesFromGit({ tag: currentTag, targetRef, cwd });
   const currentDate = runGit(['log', '-1', '--format=%cs', targetRef], cwd) || null;
   releases.push({
     version: currentVersion,
     tag: currentTag,
     date: currentDate,
     prevTag: currentPrev,
-    notes: normalizeReleaseNotesList(currentDiff.commits, MAX_POPUP_RELEASE_NOTES),
+    notes: normalizeReleaseNotesList(
+      currentCurated ? currentCurated.bullets : currentDiff.commits,
+      MAX_POPUP_RELEASE_NOTES,
+    ),
   });
 
   for (let i = 0; i < olderTags.length && releases.length < limit; i++) {
     const verTag = olderTags[i];
     const prevTag = olderTags[i + 1] ?? null;
     const diff = collectTagDiff(verTag, prevTag, cwd);
+    const curated = readCuratedNotesFromGit({ tag: verTag, targetRef: verTag, cwd });
     const date = runGit(['log', '-1', '--format=%cs', verTag], cwd) || null;
     releases.push({
       version: verTag.replace(/^v/i, ''),
       tag: verTag,
       date,
       prevTag,
-      notes: normalizeReleaseNotesList(diff.commits, MAX_PREV_VERSION_NOTES),
+      notes: normalizeReleaseNotesList(curated ? curated.bullets : diff.commits, MAX_PREV_VERSION_NOTES),
     });
   }
 
@@ -210,7 +419,7 @@ export function buildCwsPlainTextReleaseNotes({ tag, commits = [], releases = nu
 }
 
 /**
- * Builds GitHub Release notes markdown from a git version/tag diff.
+ * Builds GitHub Release notes markdown from curated bullets or a git tag diff.
  */
 export function buildTagDiffNotesMarkdown({
   tag,
@@ -234,8 +443,17 @@ export function buildTagDiffNotesMarkdown({
 }
 
 /**
+ * Builds a ready-to-use `git commit -F` / `git tag -a -F` release message.
+ */
+export function buildReleaseCommitMessage({ tag, bullets = [] }) {
+  const label = tag || 'v1.0.0';
+  const cleanBullets = formatCwsPlainBullets(bullets);
+  return `chore(release): ${label}\n\n${cleanBullets.join('\n')}\n`;
+}
+
+/**
  * Builds a concise Chrome Web Store & GitHub Actions release summary markdown
- * from a git version/tag diff and manifest.json.
+ * from curated bullets or a git version/tag diff and manifest.json.
  */
 export function buildTagDiffSummaryMarkdown({
   tag,
@@ -307,7 +525,14 @@ function parseRepoSlug(cwd) {
 }
 
 function parseArgs(argv) {
-  const args = { summary: false, cwsText: false, json: false };
+  const args = {
+    summary: false,
+    cwsText: false,
+    json: false,
+    agent: null,
+    agentPrompt: false,
+    commitMsg: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--summary') {
@@ -316,6 +541,18 @@ function parseArgs(argv) {
       args.cwsText = true;
     } else if (token === '--json') {
       args.json = true;
+    } else if (token === '--agent-prompt') {
+      args.agentPrompt = true;
+    } else if (token === '--commit-msg') {
+      args.commitMsg = true;
+    } else if (token === '--agent') {
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        args.agent = next;
+        i++;
+      } else {
+        args.agent = 'auto';
+      }
     } else if (
       token === '--tag' ||
       token === '--prev-tag' ||
@@ -338,8 +575,47 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const diff = collectTagDiff(targetRef, args['prev-tag'] || null, cwd);
   const repoSlug = parseRepoSlug(cwd);
 
+  if (args.agentPrompt) {
+    const prompt = buildAgentReleasePrompt({
+      tag: tag || targetRef,
+      prevTag: diff.prevTag,
+      commits: diff.commits,
+      diffStat: diff.diffStat,
+      changedFiles: diff.changedFiles,
+    });
+    if (args.out) {
+      fs.mkdirSync(path.dirname(path.resolve(args.out)), { recursive: true });
+      fs.writeFileSync(args.out, `${prompt}\n`);
+    } else {
+      process.stdout.write(`${prompt}\n`);
+    }
+    process.exit(0);
+  }
+
+  let agentBullets = null;
+  if (args.agent) {
+    const prompt = buildAgentReleasePrompt({
+      tag: tag || targetRef,
+      prevTag: diff.prevTag,
+      commits: diff.commits,
+      diffStat: diff.diffStat,
+      changedFiles: diff.changedFiles,
+    });
+    agentBullets = generateNotesWithAgent(prompt, args.agent, cwd);
+  }
+
+  const gitCurated = agentBullets
+    ? { source: 'agent', bullets: agentBullets }
+    : readCuratedNotesFromGit({ tag, targetRef, cwd });
+  const activeBullets = gitCurated ? gitCurated.bullets : diff.commits;
+
   let output;
-  if (args.json) {
+  if (args.commitMsg) {
+    output = buildReleaseCommitMessage({
+      tag: tag || 'v1.0.0',
+      bullets: activeBullets,
+    });
+  } else if (args.json) {
     const manifestPath =
       args.manifest || (fs.existsSync('dist/manifest.json') ? 'dist/manifest.json' : 'public/manifest.json');
     const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, 'utf8')) : {};
@@ -347,13 +623,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       targetRef,
       tag: tag || `v${manifest.version || '1.0.0'}`,
       version: manifest.version || '1.0.0',
+      curatedCurrentBullets: agentBullets,
       cwd,
     });
     const payload = buildReleaseNotesPayload({
       version: manifest.version || '1.0.0',
       tag: tag || `v${manifest.version || '1.0.0'}`,
       prevTag: diff.prevTag,
-      commits: diff.commits,
+      commits: activeBullets,
       releases: recentReleases,
     });
     output = `${JSON.stringify(payload, null, 2)}\n`;
@@ -361,11 +638,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const recentReleases = collectRecentVersionReleases({
       targetRef,
       tag: tag || targetRef,
+      curatedCurrentBullets: agentBullets,
       cwd,
     });
     output = buildCwsPlainTextReleaseNotes({
       tag: tag || targetRef,
-      commits: diff.commits,
+      commits: activeBullets,
       releases: recentReleases,
     });
   } else if (args.summary) {
@@ -376,13 +654,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       targetRef,
       tag: tag || `v${manifest.version || 'next'}`,
       version: manifest.version || '',
+      curatedCurrentBullets: agentBullets,
       cwd,
     });
     const zipStat = args.zip && fs.existsSync(args.zip) ? fs.statSync(args.zip) : null;
     output = buildTagDiffSummaryMarkdown({
       tag: tag || `v${manifest.version || 'next'}`,
       prevTag: diff.prevTag,
-      commits: diff.commits,
+      commits: activeBullets,
       diffStat: diff.diffStat,
       manifest,
       archiveName: args.zip ? path.basename(args.zip) : null,
@@ -394,7 +673,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     output = buildTagDiffNotesMarkdown({
       tag: tag || targetRef,
       prevTag: diff.prevTag,
-      commits: diff.commits,
+      commits: activeBullets,
       diffStat: diff.diffStat,
       repoSlug,
     });

@@ -1,10 +1,20 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  buildAgentReleasePrompt,
   buildCwsPlainTextReleaseNotes,
+  buildReleaseCommitMessage,
   buildReleaseNotesPayload,
   buildTagDiffNotesMarkdown,
   buildTagDiffSummaryMarkdown,
+  collectRecentVersionReleases,
   formatCwsPlainBullets,
+  parseAgentBulletOutput,
+  parseCuratedBulletLines,
+  resolveAgentInvocation,
 } from '../scripts/generate-release-summary.mjs';
 import { isValidCwsVersion, syncManifestVersionObject } from '../scripts/sync-manifest-version.mjs';
 import { validateCwsZipBuffer } from '../scripts/verify-cws-zip.mjs';
@@ -332,5 +342,101 @@ describe('Tag-diff release notes & CWS summary generation', () => {
     expect(cwsText).toContain("What's New in v0.0.6 (2026-12-06):");
     expect(cwsText).toContain("What's New in v0.0.2 (2026-12-02):");
     expect(cwsText).not.toContain('v0.0.1');
+  });
+
+  it('parses curated bullets while ignoring PGP signatures and git trailers', () => {
+    const raw = [
+      'chore(release): v0.0.4',
+      '',
+      '- Material 3 Expressive UI across all surfaces',
+      '* Faster 90Hz WebXR rendering',
+      'Signed-off-by: Dev <dev@example.com>',
+      '-----BEGIN PGP SIGNATURE-----',
+      '- Not a bullet inside signature',
+      '-----END PGP SIGNATURE-----',
+    ].join('\n');
+    expect(parseCuratedBulletLines(raw)).toEqual([
+      '- Material 3 Expressive UI across all surfaces',
+      '- Faster 90Hz WebXR rendering',
+    ]);
+  });
+
+  it('parses agent output cleanly and resolves agent CLI presets', () => {
+    const prompt = buildAgentReleasePrompt({
+      tag: 'v0.0.4',
+      prevTag: 'v0.0.3',
+      commits: sampleCommits,
+      diffStat: '4 files changed',
+      changedFiles: ['src/popup/popup.ts'],
+    });
+    expect(prompt).toContain('v0.0.3..v0.0.4');
+    expect(prompt).toContain('src/popup/popup.ts');
+
+    const parsed = parseAgentBulletOutput(
+      'Here are the notes:\n```text\n- **Material 3** UI polish\n- Faster `WebXR` rendering\n```\n',
+    );
+    expect(parsed).toEqual(['- Material 3 UI polish', '- Faster WebXR rendering']);
+
+    expect(resolveAgentInvocation('auto', (c) => c === 'agy')).toEqual({
+      cmd: 'agy',
+      args: ['-p', '--disable-slash-commands', '--output-format', 'text'],
+    });
+    expect(resolveAgentInvocation('auto', (c) => c === 'claude')).toEqual({
+      cmd: 'claude',
+      args: ['-p'],
+    });
+    expect(resolveAgentInvocation('my-agent --fast')).toEqual({
+      cmd: 'my-agent',
+      args: ['--fast'],
+    });
+    expect(buildReleaseCommitMessage({ tag: 'v0.0.4', bullets: parsed })).toBe(
+      'chore(release): v0.0.4\n\n- Material 3 UI polish\n- Faster WebXR rendering\n',
+    );
+  });
+
+  it('prefers annotated tag notes over release commit body over raw git commits', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-release-git-'));
+    const git = (args) =>
+      execFileSync('git', args, {
+        cwd: dir,
+        stdio: 'ignore',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+      });
+    try {
+      git(['init']);
+      fs.writeFileSync(path.join(dir, 'a.txt'), 'v1\n');
+      git(['add', 'a.txt']);
+      git(['commit', '-m', 'Initial raw commit']);
+      git(['tag', 'v0.0.1']);
+
+      fs.writeFileSync(path.join(dir, 'a.txt'), 'v2\n');
+      git(['add', 'a.txt']);
+      git(['commit', '-m', 'chore(release): v0.0.2\n\n- Curated commit body highlight']);
+      git(['tag', 'v0.0.2']);
+
+      fs.writeFileSync(path.join(dir, 'a.txt'), 'v3\n');
+      git(['add', 'a.txt']);
+      git(['commit', '-m', 'chore(release): v0.0.3\n\n- Commit body overridden by tag']);
+      git(['tag', '-a', 'v0.0.3', '-m', 'Release v0.0.3\n\n- Annotated tag curated note']);
+
+      const releases = collectRecentVersionReleases({
+        targetRef: 'v0.0.3',
+        tag: 'v0.0.3',
+        version: '0.0.3',
+        cwd: dir,
+      });
+      expect(releases.map((r) => r.tag)).toEqual(['v0.0.3', 'v0.0.2', 'v0.0.1']);
+      expect(releases[0].notes).toEqual(['Annotated tag curated note']);
+      expect(releases[1].notes).toEqual(['Curated commit body highlight']);
+      expect(releases[2].notes).toEqual(['Initial raw commit']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
