@@ -272,7 +272,8 @@ What [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes:
 auto-spatializer-extension/
 ├── docs/
 │   ├── cws-privacy-justifications.md  # Chrome Web Store single-purpose & permission justifications
-│   └── screenshots/        # 1280x800 Linux Chrome showcase & Chrome Web Store screenshots
+│   ├── screenshots/        # 1280x800 Linux Chrome showcase & Chrome Web Store screenshots
+│   └── store/              # 440x280 Chrome Web Store small promo tile
 ├── public/                 # MV3 manifest, venice_sunrise_ibl.jpg (+ .license), popup/offscreen/viewer HTML, icons
 ├── scripts/                # Build, lint, CWS ZIP verifier, screenshot generator, release & CRX3 scripts
 ├── src/
