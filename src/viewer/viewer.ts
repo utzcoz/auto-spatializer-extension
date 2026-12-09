@@ -501,6 +501,38 @@ async function init(): Promise<void> {
     }
   }, 450);
 
+  // Live cross-page crop sync: when the captured source tab navigates to a new season/episode
+  // page, keep the WebXR session uninterrupted and re-crop cleanly onto the new video player.
+  chrome.runtime.onMessage.addListener((message) => {
+    if (disposed || !message || typeof message !== 'object') {
+      return;
+    }
+    const msg = message as {
+      type?: string;
+      cropRect?: NormalizedRect | null;
+      title?: string;
+    };
+    if (msg.type !== 'UPDATE_CAPTURE_MEDIA' || !sessionInfo) {
+      return;
+    }
+    if (msg.cropRect !== undefined) {
+      sessionInfo.cropRect = msg.cropRect;
+      useMediaCrop = Boolean(msg.cropRect);
+      toggleCropBtn.style.display = msg.cropRect ? 'inline-flex' : 'none';
+      toggleCropBtn.textContent = useMediaCrop ? 'Crop: Media' : 'Crop: Full Tab';
+      renderer?.setParams({ cropRect: activeCropRect() });
+    }
+    if (msg.title) {
+      sessionInfo.title = msg.title;
+      document.title = `${msg.title} — Auto Spatializer XR`;
+    }
+    renderer?.resetDepthState();
+    hasTuned = false;
+    void chrome.runtime
+      .sendMessage({ type: 'RELEASE_SESSION', sessionId: inferenceSessionId })
+      .catch(() => {});
+  });
+
   void pumpDepth();
 }
 

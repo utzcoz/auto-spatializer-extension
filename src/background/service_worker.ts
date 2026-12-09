@@ -9,7 +9,7 @@ initPerfTracingFromStorage();
 const OFFSCREEN_URL = 'offscreen.html';
 const MAX_FETCH_IMAGE_BYTES = 15 * 1024 * 1024;
 const CAPTURE_SESSION_TTL_MS = 60_000;
-const PENDING_VIDEO_RESUME_TTL_MS = 20_000;
+const PENDING_VIDEO_RESUME_TTL_MS = 45_000;
 
 let offscreenCreating: Promise<void> | null = null;
 let offscreenKnownReady = false;
@@ -43,6 +43,7 @@ let activeSpatialSession: {
   sessionId: string;
 } | null = null;
 let activeViewerTabId: number | null = null;
+let activeViewerSourceTabId: number | null = null;
 const extensionMutedTabs = new Set<number>();
 const pendingVideoResume = new Map<number, { wasInXr: boolean; expiresAt: number }>();
 
@@ -71,6 +72,7 @@ async function handleSpatialAudioFocus(
     if (activeViewerTabId !== null && activeViewerTabId !== tabId) {
       const oldViewerId = activeViewerTabId;
       activeViewerTabId = null;
+      activeViewerSourceTabId = null;
       await chrome.tabs.remove(oldViewerId).catch(() => {});
     }
 
@@ -334,6 +336,7 @@ async function openTabCaptureViewer(
   if (activeViewerTabId !== null) {
     const oldViewerId = activeViewerTabId;
     activeViewerTabId = null;
+    activeViewerSourceTabId = null;
     await chrome.tabs.remove(oldViewerId).catch(() => {});
   }
 
@@ -347,6 +350,7 @@ async function openTabCaptureViewer(
     )
     .catch(() => chrome.tabs.create({ url: viewerUrl, active: true }));
   activeViewerTabId = createdTab.id ?? null;
+  activeViewerSourceTabId = sourceTabId;
   return { ok: true };
 }
 
@@ -514,6 +518,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (req.type === 'PEEK_PENDING_VIDEO_RESUME') {
+    const tabId = sender.tab?.id;
+    if (typeof tabId === 'number') {
+      const entry = pendingVideoResume.get(tabId);
+      if (entry && entry.expiresAt > Date.now()) {
+        sendResponse({ resume: true, wasInXr: entry.wasInXr });
+        return false;
+      }
+      if (entry) {
+        pendingVideoResume.delete(tabId);
+      }
+    }
+    sendResponse({ resume: false, wasInXr: false });
+    return false;
+  }
+
   if (req.type === 'CONSUME_PENDING_VIDEO_RESUME') {
     const tabId = sender.tab?.id;
     if (typeof tabId === 'number') {
@@ -528,11 +548,59 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (req.type === 'FOCUS_TAB_FOR_XR_RESUME') {
+    const tabId = sender.tab?.id;
+    const windowId = sender.tab?.windowId;
+    void (async () => {
+      if (typeof windowId === 'number') {
+        await chrome.windows?.update?.(windowId, { focused: true }).catch(() => {});
+      }
+      if (typeof tabId === 'number') {
+        await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (req.type === 'UPDATE_CAPTURE_MEDIA') {
+    const tabId = sender.tab?.id;
+    if (typeof tabId === 'number' && activeViewerTabId !== null && activeViewerSourceTabId === tabId) {
+      void chrome.tabs
+        .sendMessage(activeViewerTabId, {
+          type: 'UPDATE_CAPTURE_MEDIA',
+          cropRect: req.cropRect,
+          title: req.title,
+        })
+        .catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
   return false;
+});
+
+chrome.tabs?.onUpdated?.addListener((updatedTabId, changeInfo) => {
+  if (
+    changeInfo.status === 'complete' &&
+    activeViewerTabId !== null &&
+    activeViewerSourceTabId === updatedTabId
+  ) {
+    // Source tab navigated to a new season/episode page while XR Tab viewer is streaming:
+    // ask the new page's content script to locate the playing video and sync its cropRect.
+    void chrome.tabs.sendMessage(updatedTabId, { type: 'SYNC_CAPTURED_TAB_MEDIA' }).catch(() => {});
+  }
 });
 
 chrome.tabs?.onRemoved?.addListener((removedTabId) => {
   pendingVideoResume.delete(removedTabId);
+  if (removedTabId === activeViewerTabId) {
+    activeViewerTabId = null;
+    activeViewerSourceTabId = null;
+  } else if (removedTabId === activeViewerSourceTabId) {
+    activeViewerSourceTabId = null;
+  }
   extensionMutedTabs.delete(removedTabId);
   if (activeViewerTabId === removedTabId) {
     activeViewerTabId = null;

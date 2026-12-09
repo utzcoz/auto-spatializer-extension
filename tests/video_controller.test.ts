@@ -3,7 +3,9 @@ import {
   findEligiblePageVideos,
   findPlayerNavButton,
   formatMediaTime,
+  isVideoActivelyPlaying,
   resolveVideoNavigation,
+  selectBestResumableVideo,
   VideoPlaybackController,
 } from '../src/content/video_controller';
 
@@ -361,5 +363,32 @@ describe('VideoPlaybackController and cross-page navigation resolution', () => {
     controller.previousTrack();
     expect(back).toHaveBeenCalledTimes(1);
     controller.dispose();
+  });
+
+  it('selects actively playing videos over paused stubs when resuming across page navigations', () => {
+    const pausedStub = createFakeVideo({ paused: true, src: 'https://example.com/preview.mp4' });
+    (pausedStub as unknown as { videoHeight: number }).videoHeight = 180;
+    const playingEpisode = createFakeVideo({ paused: false, src: 'https://example.com/season2-ep1.mp4' });
+    (playingEpisode as unknown as { videoHeight: number }).videoHeight = 360;
+
+    expect(isVideoActivelyPlaying(pausedStub)).toBe(false);
+    expect(isVideoActivelyPlaying(playingEpisode)).toBe(true);
+
+    const root = {
+      querySelectorAll: (sel: string) => (sel === 'video' ? [pausedStub, playingEpisode] : []),
+    } as unknown as ParentNode;
+    const picked = selectBestResumableVideo(root);
+    expect(picked.activelyPlaying).toBe(true);
+    expect(picked.video).toBe(playingEpisode);
+
+    // When all videos are paused, returns the largest playable candidate with activelyPlaying=false
+    playingEpisode.paused = true;
+    const pausedPick = selectBestResumableVideo(root);
+    expect(pausedPick.activelyPlaying).toBe(false);
+    expect(pausedPick.video).toBe(playingEpisode);
+
+    // Empty page returns null
+    const emptyRoot = { querySelectorAll: () => [] } as unknown as ParentNode;
+    expect(selectBestResumableVideo(emptyRoot)).toEqual({ video: null, activelyPlaying: false });
   });
 });

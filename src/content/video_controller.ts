@@ -212,6 +212,31 @@ function safeQuerySelectorAll(root: ParentNode | null | undefined, selector: str
 /**
  * Returns connected, eligible `<video>` elements on the page, excluding extension nodes.
  */
+export function isVideoActivelyPlaying(video: HTMLVideoElement): boolean {
+  return !video.paused && !video.ended && video.readyState >= 2 && video.videoWidth > 0;
+}
+
+export function selectBestResumableVideo(root?: ParentNode): {
+  video: HTMLVideoElement | null;
+  activelyPlaying: boolean;
+} {
+  const candidates = findEligiblePageVideos(root);
+  if (candidates.length === 0) {
+    return { video: null, activelyPlaying: false };
+  }
+  const playing = candidates.find((v) => isVideoActivelyPlaying(v));
+  if (playing) {
+    return { video: playing, activelyPlaying: true };
+  }
+  // Prefer a video with loaded metadata or larger rendered area over hidden/preload stubs.
+  const ranked = [...candidates].sort((a, b) => {
+    const areaA = a.videoWidth * a.videoHeight || a.clientWidth * a.clientHeight;
+    const areaB = b.videoWidth * b.videoHeight || b.clientWidth * b.clientHeight;
+    return areaB - areaA;
+  });
+  return { video: ranked[0] ?? null, activelyPlaying: false };
+}
+
 export function findEligiblePageVideos(root?: ParentNode): HTMLVideoElement[] {
   const searchRoot = root ?? (typeof document !== 'undefined' ? document : null);
   if (!searchRoot) {

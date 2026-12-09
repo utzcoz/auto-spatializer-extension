@@ -42,6 +42,7 @@ export interface SpatialOverlayCallbacks {
 
 export interface SpatialOverlayOptions {
   autoEnterXr?: boolean;
+  resumeFromNavigation?: boolean;
   preferredXrMode?: XrSessionMode | null;
   preRequestedXrSession?: PreRequestedXrSession | null;
   initialHint?: string;
@@ -108,6 +109,10 @@ export class SpatialOverlay {
   private deferredDepthStarted = false;
   private deferredDepthTimer: number | null = null;
   private oneClickResumeXr = false;
+  private resumeFromNavigation = false;
+  private pageUnloading = false;
+  private wasInXrBeforeUnload = false;
+  private watchedVideoEndedAtMs = 0;
   private pendingResumeClearTimer: number | null = null;
   private videoReplacementWatcher: number | null = null;
   private continuousVideoWatchTimer: number | null = null;
@@ -128,6 +133,7 @@ export class SpatialOverlay {
   ) {
     this.settings = { ...settings };
     this.callbacks = callbacks;
+    this.resumeFromNavigation = Boolean(options?.resumeFromNavigation);
     this.frameSource = new FrameSource(target);
 
     this.host = document.createElement('div');
@@ -536,6 +542,7 @@ export class SpatialOverlay {
       onXrStateChange: (inXr, msg) => {
         if (inXr) {
           this.oneClickResumeXr = false;
+          this.wasInXrBeforeUnload = true;
           this.xrBtn.textContent = 'Exit WebXR';
           this.setHostHiddenForDirectXr(true);
           this.armVideoPlaybackGuard(1800);
@@ -544,6 +551,20 @@ export class SpatialOverlay {
           this.scheduleDeferredDepthPipeline(320);
         } else {
           if (this.directXrSession && !this.disposed) {
+            const recentlyEndedVideo =
+              this.watchedVideoEndedAtMs > 0 && performance.now() - this.watchedVideoEndedAtMs < 20_000;
+            if (this.pageUnloading || recentlyEndedVideo) {
+              // Cross-page navigation or post-episode teardown ended XRSession: preserve
+              // cross-page resume state instead of falsely marking userRequestedExit = true!
+              this.directXrSession = false;
+              void chrome.runtime
+                .sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr: true })
+                .catch(() => {});
+              this.setHostHiddenForDirectXr(false);
+              this.oneClickResumeXr = true;
+              this.scheduleDeferredDepthPipeline(0);
+              return;
+            }
             // If OpenXR/SteamVR aborted a cold first session BEFORE presenting even 1 VR
             // frame, automatically retry once instead of silently bouncing back to off!
             if (this.renderer.xrFramesRendered === 0 && !this.directXrRetried) {
@@ -750,13 +771,22 @@ export class SpatialOverlay {
       this.statusPill.textContent = options.initialHint;
     }
 
-    // One-click-anywhere WebXR resume after a cold OpenXR startup reset requiring fresh gesture.
-    this.canvas.addEventListener('click', () => {
+    // One-click-anywhere WebXR resume after a cold OpenXR startup reset or cross-page navigation
+    // where Chromium requires a fresh user click gesture to re-enter immersive WebXR.
+    const handleOneClickXrResume = (ev: MouseEvent) => {
       if (!this.oneClickResumeXr || this.disposed || this.renderer.isInXr) {
+        return;
+      }
+      const targetEl = ev.target as HTMLElement | null;
+      if (targetEl?.closest?.('button, select, input, label, .bar, .video-bar')) {
         return;
       }
       this.oneClickResumeXr = false;
       void this.tryDirectXrEntry(this.directXrModeUsed, null);
+    };
+    this.canvas.addEventListener('click', handleOneClickXrResume);
+    this.shadow.querySelector('.backdrop')?.addEventListener('click', (ev) => {
+      handleOneClickXrResume(ev as MouseEvent);
     });
 
     if (options?.autoEnterXr) {
@@ -766,6 +796,9 @@ export class SpatialOverlay {
     } else {
       if (options?.preRequestedXrSession) {
         void options.preRequestedXrSession.promise.then((r) => r.session?.end().catch(() => {}));
+      }
+      if (this.resumeFromNavigation) {
+        this.oneClickResumeXr = true;
       }
       void this.checkXrCapability();
       this.scheduleDeferredDepthPipeline(0);
@@ -796,6 +829,15 @@ export class SpatialOverlay {
 
   public get id(): string {
     return this.sessionId;
+  }
+
+  public acceptGrantedXrSession(preRequested: PreRequestedXrSession): void {
+    if (this.disposed || this.renderer.isInXr) {
+      void preRequested.promise.then((r) => r.session?.end().catch(() => {}));
+      return;
+    }
+    this.oneClickResumeXr = false;
+    void this.tryDirectXrEntry(preRequested.mode, preRequested);
   }
 
   private syncInputsFromSettings(): void {
@@ -1092,7 +1134,19 @@ export class SpatialOverlay {
       if (name !== 'NotSupportedError') {
         console.warn('[AutoSpatializer] Direct WebXR entry fell back to 3D overlay:', err);
         this.oneClickResumeXr = true;
-        this.statusPill.textContent = `Click anywhere or Enter WebXR (${message || name || 'retry'})`;
+        if (this.resumeFromNavigation) {
+          // Bring Chromium to front so the headset doesn't stay on an empty void waiting for a
+          // click, and keep the new page's video playing continuously while waiting for 1-click VR.
+          void chrome.runtime.sendMessage({ type: 'FOCUS_TAB_FOR_XR_RESUME' }).catch(() => {});
+          void this.videoController
+            .getVideo()
+            ?.play()
+            ?.catch?.(() => {});
+          this.statusPill.textContent =
+            'Next page playing — click anywhere to resume VR (or XR Tab for nonstop VR)';
+        } else {
+          this.statusPill.textContent = `Click anywhere or Enter WebXR (${message || name || 'retry'})`;
+        }
         this.tabCaptureBtn.style.display = 'inline-flex';
       }
       await this.checkXrCapability();
@@ -1316,11 +1370,12 @@ export class SpatialOverlay {
     if (this.disposed || this.userRequestedExit || !this.frameSource.isVideo) {
       return;
     }
+    this.watchedVideoEndedAtMs = performance.now();
     // Arm cross-page resume in case the site's autoplay countdown redirects to the next video page.
     void chrome.runtime
       .sendMessage({
         type: 'SET_PENDING_VIDEO_RESUME',
-        wasInXr: this.renderer.isInXr,
+        wasInXr: this.renderer.isInXr || this.wasInXrBeforeUnload || this.resumeFromNavigation,
       })
       .catch(() => {});
   };
@@ -1329,10 +1384,11 @@ export class SpatialOverlay {
     if (this.disposed || this.userRequestedExit || !this.frameSource.isVideo) {
       return;
     }
+    this.pageUnloading = true;
     void chrome.runtime
       .sendMessage({
         type: 'SET_PENDING_VIDEO_RESUME',
-        wasInXr: this.renderer.isInXr,
+        wasInXr: this.renderer.isInXr || this.wasInXrBeforeUnload || this.resumeFromNavigation,
       })
       .catch(() => {});
   };
@@ -1340,6 +1396,7 @@ export class SpatialOverlay {
   private onWatchedVideoPlay = (): void => {
     this.userPausedVideo = false;
     this.wasVideoPlayingBeforeXr = true;
+    this.watchedVideoEndedAtMs = 0;
   };
 
   private onWatchedVideoPause = (): void => {
@@ -1357,6 +1414,7 @@ export class SpatialOverlay {
       return;
     }
     this.depthEpoch++;
+    this.watchedVideoEndedAtMs = 0;
     this.clearAiSuperResTexture();
     this.renderer.resetDepthState();
     void chrome.runtime.sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId }).catch(() => {});
@@ -1394,6 +1452,7 @@ export class SpatialOverlay {
 
   private handleInPlaceVideoSrcChange(video: HTMLVideoElement, nextSrc: string): void {
     this.depthEpoch++;
+    this.watchedVideoEndedAtMs = 0;
     this.trackedVideoSrc = nextSrc;
     this.clearAiSuperResTexture();
     this.renderer.resetDepthState();
@@ -1412,6 +1471,7 @@ export class SpatialOverlay {
     if (initial) {
       this.bindWatchedVideoListeners(initial);
     }
+    window.addEventListener('beforeunload', this.onWindowPageHide);
     window.addEventListener('pagehide', this.onWindowPageHide);
     if (this.continuousVideoWatchTimer !== null) {
       clearInterval(this.continuousVideoWatchTimer);
@@ -1423,7 +1483,8 @@ export class SpatialOverlay {
       const cur = this.frameSource.element instanceof HTMLVideoElement ? this.frameSource.element : null;
       const candidates = findEligiblePageVideos();
       if (cur && !cur.isConnected) {
-        const replacement = candidates[0] ?? null;
+        const replacement =
+          candidates.find((c) => !c.paused && !c.ended && c.readyState >= 2) ?? candidates[0] ?? null;
         if (replacement) {
           this.switchToVideoElement(replacement);
         }
@@ -1444,6 +1505,16 @@ export class SpatialOverlay {
           );
           if (playingOther) {
             this.switchToVideoElement(playingOther);
+            return;
+          }
+          if (cur.ended) {
+            // SPA season transition: a fresh replacement <video> may mount paused before autoplay starts.
+            const freshOther = candidates.find(
+              (c) => c !== cur && !c.ended && (c.readyState >= 1 || Boolean(c.currentSrc || c.src)),
+            );
+            if (freshOther) {
+              this.switchToVideoElement(freshOther);
+            }
           }
         }
       }
@@ -1465,6 +1536,7 @@ export class SpatialOverlay {
     this.cancelVideoFrameLoop();
 
     this.depthEpoch++;
+    this.watchedVideoEndedAtMs = 0;
     this.clearAiSuperResTexture();
     this.renderer.resetDepthState();
     this.frameSource.rebindVideo(nextVideo);
@@ -1854,6 +1926,7 @@ export class SpatialOverlay {
       this.continuousVideoWatchTimer = null;
     }
     this.detachWatchedVideoListeners();
+    window.removeEventListener('beforeunload', this.onWindowPageHide);
     window.removeEventListener('pagehide', this.onWindowPageHide);
     if (this.deferredDepthTimer !== null) {
       clearTimeout(this.deferredDepthTimer);
@@ -1916,7 +1989,7 @@ function waitTwoAnimationFrames(): Promise<void> {
   return waitOneAnimationFrame().then(() => waitOneAnimationFrame());
 }
 
-function computeTopViewportNormalizedRect(el: Element): NormalizedRect | null {
+export function computeTopViewportNormalizedRect(el: Element): NormalizedRect | null {
   try {
     const rect = el.getBoundingClientRect();
     let offsetLeft = rect.left;

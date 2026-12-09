@@ -161,7 +161,10 @@ export type RuntimeRequest =
   | { type: 'SPATIAL_AUDIO_FOCUS'; sessionId: string; active: boolean }
   | { type: 'SET_PENDING_VIDEO_RESUME'; wasInXr: boolean }
   | { type: 'CLEAR_PENDING_VIDEO_RESUME' }
-  | { type: 'CONSUME_PENDING_VIDEO_RESUME' };
+  | { type: 'PEEK_PENDING_VIDEO_RESUME' }
+  | { type: 'CONSUME_PENDING_VIDEO_RESUME' }
+  | { type: 'FOCUS_TAB_FOR_XR_RESUME' }
+  | { type: 'UPDATE_CAPTURE_MEDIA'; cropRect: NormalizedRect | null; title?: string };
 
 export const VIDEO_RESOLUTION_MAX_DIM: Record<VideoResolutionPreset, number> = {
   fast: 196,
