@@ -253,7 +253,7 @@ Manual release steps (if you want to edit `release-notes/vX.Y.Z.md` before taggi
 What [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes:
 - Uses **only** the matching version-prefixed `release-notes/vX.Y.Z*.md` file for GitHub Release notes, `CWS_RELEASE_NOTES.txt`, `$GITHUB_STEP_SUMMARY`, and the bundled **recent 5 versions'** `dist/release-notes.json` (auto-shown in the popup's **"What's New"** card).
 - Produces CWS-validated `auto-spatializer-extension-vX.Y.Z.zip` (`~8.6 MB`, zero `.map` / `sourceMappingURL`), signed `.crx`, and `SHA256SUMS.txt`.
-- Upload `auto-spatializer-extension-vX.Y.Z.zip` in the Chrome Web Store Developer Dashboard (and paste `CWS_RELEASE_NOTES.txt` into **Store Listing → Detailed Description** if desired).
+- Upload `auto-spatializer-extension-vX.Y.Z.zip` in the Chrome Web Store Developer Dashboard (paste `CWS_RELEASE_NOTES.txt` into **Store Listing → Detailed Description** and use [`docs/cws-privacy-justifications.md`](docs/cws-privacy-justifications.md) for the **Privacy practices** tab).
 
 ---
 
@@ -270,7 +270,9 @@ What [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes:
 
 ```text
 auto-spatializer-extension/
-├── docs/screenshots/       # 1280x800 Linux Chrome showcase & Chrome Web Store screenshots
+├── docs/
+│   ├── cws-privacy-justifications.md  # Chrome Web Store single-purpose & permission justifications
+│   └── screenshots/        # 1280x800 Linux Chrome showcase & Chrome Web Store screenshots
 ├── public/                 # MV3 manifest, venice_sunrise_ibl.jpg (+ .license), popup/offscreen/viewer HTML, icons
 ├── scripts/                # Build, lint, CWS ZIP verifier, screenshot generator, release & CRX3 scripts
 ├── src/
