@@ -27,9 +27,9 @@ import {
   computeXrEffectiveDepthScale,
   extractXrBinocularFovTangents,
   type FovTangentBounds,
+  findBestXrControlPanelHit,
   forwardDirectionFromQuat,
   getDepthPresetConfig,
-  intersectRayWithAnchoredPanel,
   nextDepthPreset,
   nextSuperResolutionMode,
   nextVrEnvironmentMode,
@@ -2920,6 +2920,16 @@ export class SpatialRenderer {
   private hoverControlId: XrControlId | null = null;
   private seekHoverFrac: number | null = null;
   private hoverHitLocal: { x: number; y: number; z: number } | null = null;
+  private lastHoverControl: {
+    panel: XrControlPanel;
+    u: number;
+    atMs: number;
+    source: XRInputSource | null;
+  } | null = null;
+  private xrWasBlurred = false;
+  private xrPendingBlurReturnCheck = false;
+  private lastXrViewerPos: { x: number; y: number; z: number } | null = null;
+  private lastXrViewerYaw: number | null = null;
   private hudVisible = true;
   private hudLastInteractionMs = 0;
   private wakeSuppressUntilMs = 0;
@@ -3922,6 +3932,10 @@ export class SpatialRenderer {
   public recenter(): void {
     this.xrAnchor = null;
     this.xrAnchorWasDefaultZero = false;
+    this.hoverControlId = null;
+    this.seekHoverFrac = null;
+    this.hoverHitLocal = null;
+    this.lastHoverControl = null;
   }
 
   public get isInXr(): boolean {
@@ -4098,6 +4112,11 @@ export class SpatialRenderer {
     this.xrAnchor = null;
     this.xrAnchorWasDefaultZero = false;
     this.xrFramesPresented = 0;
+    this.lastHoverControl = null;
+    this.xrWasBlurred = false;
+    this.xrPendingBlurReturnCheck = false;
+    this.lastXrViewerPos = null;
+    this.lastXrViewerYaw = null;
     this.hudVisible = true;
     this.hudLastInteractionMs = performance.now();
     if (this.rafId !== null) {
@@ -4199,10 +4218,15 @@ export class SpatialRenderer {
     });
     session.addEventListener('visibilitychange', () => {
       const vis = session.visibilityState;
-      if (vis === 'visible' || vis === 'visible-blurred' || vis === 'hidden') {
-        if (vis === 'visible') {
-          this.hudLastInteractionMs = performance.now();
+      if (vis === 'visible-blurred' || vis === 'hidden') {
+        this.xrWasBlurred = true;
+        this.onXrVisibilityChange?.(vis);
+      } else if (vis === 'visible') {
+        if (this.xrWasBlurred) {
+          this.xrWasBlurred = false;
+          this.xrPendingBlurReturnCheck = true;
         }
+        this.hudLastInteractionMs = performance.now();
         this.onXrVisibilityChange?.(vis);
       }
     });
@@ -4214,6 +4238,11 @@ export class SpatialRenderer {
       this.hoverControlId = null;
       this.seekHoverFrac = null;
       this.hoverHitLocal = null;
+      this.lastHoverControl = null;
+      this.xrWasBlurred = false;
+      this.xrPendingBlurReturnCheck = false;
+      this.lastXrViewerPos = null;
+      this.lastXrViewerYaw = null;
       this.controllerRays = [];
       this.wakeSuppressUntilMs = 0;
       this.onXrStateChange?.(false);
@@ -4695,21 +4724,8 @@ export class SpatialRenderer {
       return null;
     }
     const panels = this.getActiveXrPanels();
-    let bestPanel: XrControlPanel | null = null;
-    let bestT = Infinity;
-    let bestU = 0.5;
-    for (const panel of panels) {
-      if (panel.id === 'dock-bg') {
-        continue;
-      }
-      const hit = intersectRayWithAnchoredPanel(origin, dir, this.xrAnchor, panel);
-      if (hit.hit && hit.t < bestT) {
-        bestPanel = panel;
-        bestT = hit.t;
-        bestU = hit.u;
-      }
-    }
-    return bestPanel ? { panel: bestPanel, t: bestT, u: bestU } : null;
+    const { best } = findBestXrControlPanelHit(origin, dir, this.xrAnchor, panels);
+    return best ? { panel: best.panel, t: best.t, u: best.u } : null;
   }
 
   private handleXrSelect(event: XRInputSourceEvent): void {
@@ -4734,12 +4750,23 @@ export class SpatialRenderer {
       return;
     }
     const pose = this.getInputRayPose(event.frame, event.inputSource);
-    if (!pose) {
-      return;
+    let panelHit: { panel: XrControlPanel; u: number } | null = null;
+    if (pose) {
+      const origin = pose.transform.position;
+      const dir = forwardDirectionFromQuat(pose.transform.orientation);
+      const best = this.hitTestHudPanel(origin, dir);
+      if (best) {
+        panelHit = { panel: best.panel, u: best.u };
+      }
+    } else if (
+      this.lastHoverControl &&
+      now - this.lastHoverControl.atMs <= 180 &&
+      (!event.inputSource ||
+        !this.lastHoverControl.source ||
+        this.lastHoverControl.source === event.inputSource)
+    ) {
+      panelHit = { panel: this.lastHoverControl.panel, u: this.lastHoverControl.u };
     }
-    const origin = pose.transform.position;
-    const dir = forwardDirectionFromQuat(pose.transform.orientation);
-    const panelHit = this.hitTestHudPanel(origin, dir);
     this.hudLastInteractionMs = now;
     if (!panelHit) {
       return;
@@ -4789,7 +4816,7 @@ export class SpatialRenderer {
             if (i === 0 && wasActive && !active) {
               sourcePrimaryReleased = true;
             }
-            if (i === 3 && active && !wasActive) {
+            if ((i === 2 || i === 3) && active && !wasActive) {
               sourceThumbstickPressed = true;
             }
             if ((i === 4 || i === 5) && active && !wasActive) {
@@ -4814,28 +4841,24 @@ export class SpatialRenderer {
         let sourceBestPanel: XrControlPanel | null = null;
         let sourceBestU = 0.5;
         if (pose && o && d && this.hudVisible) {
-          for (const panel of panels) {
-            const hit = intersectRayWithAnchoredPanel(o, d, this.xrAnchor, panel);
-            if (!hit.hit) {
-              continue;
-            }
-            if (panel.id === 'dock-bg') {
-              hoveredDockArea = true;
-              continue;
-            }
-            if (hit.t < bestHitT) {
-              bestHitT = hit.t;
-              sourceBestPanel = panel;
-              sourceBestU = hit.u;
-              this.hoverControlId = panel.id;
-              this.hoverHitLocal = {
-                x: panel.x + (hit.u - 0.5) * panel.width,
-                y: panel.y + (0.5 - hit.v) * panel.height,
-                z: panel.z,
-              };
-              if (panel.id === 'video-seek') {
-                this.seekHoverFrac = Math.max(0, Math.min(1, (hit.u - 0.15) / 0.7));
-              }
+          const hitResult = findBestXrControlPanelHit(o, d, this.xrAnchor, panels);
+          if (hitResult.hoveredDockArea) {
+            hoveredDockArea = true;
+          }
+          if (hitResult.best) {
+            const { panel, t, u, v } = hitResult.best;
+            bestHitT = t;
+            sourceBestPanel = panel;
+            sourceBestU = u;
+            this.hoverControlId = panel.id;
+            this.hoverHitLocal = {
+              x: panel.x + (u - 0.5) * panel.width,
+              y: panel.y + (0.5 - v) * panel.height,
+              z: panel.z,
+            };
+            this.lastHoverControl = { panel, u, atMs: now, source };
+            if (panel.id === 'video-seek') {
+              this.seekHoverFrac = Math.max(0, Math.min(1, (u - 0.15) / 0.7));
             }
           }
         }
@@ -4856,8 +4879,9 @@ export class SpatialRenderer {
           this.wakeSuppressedSources.delete(source);
         }
 
-        // Thumbstick click (xr-standard button[3]) recenters screen immediately when not on a panel.
-        if (sourceThumbstickPressed && !sourceBestPanel) {
+        // Thumbstick/touchpad click (xr-standard button[3]/button[2]) ALWAYS recenters immediately,
+        // even when the controller ray rests over the video HUD dock.
+        if (sourceThumbstickPressed) {
           pendingRecenter = true;
           this.hudLastInteractionMs = now;
         }
@@ -4891,14 +4915,17 @@ export class SpatialRenderer {
       }
     }
 
-    if (pendingGamepadClick) {
-      this.hudLastInteractionMs = now;
-      this.executePanelAction(pendingGamepadClick.panel, pendingGamepadClick.u);
-      return;
+    if (this.hoverControlId === null && this.lastHoverControl && now - this.lastHoverControl.atMs > 180) {
+      this.lastHoverControl = null;
     }
     if (pendingRecenter) {
       this.hudLastInteractionMs = now;
       this.recenter();
+      return;
+    }
+    if (pendingGamepadClick) {
+      this.hudLastInteractionMs = now;
+      this.executePanelAction(pendingGamepadClick.panel, pendingGamepadClick.u);
       return;
     }
 
@@ -4940,11 +4967,34 @@ export class SpatialRenderer {
         Math.abs(pose.transform.orientation.x) < 1e-4 &&
         Math.abs(pose.transform.orientation.y) < 1e-4 &&
         Math.abs(pose.transform.orientation.z) < 1e-4);
+    const curPos = pose.transform.position;
+    const curAnchor = computeAnchorFromViewerTransform(curPos, pose.transform.orientation);
+    if (this.xrPendingBlurReturnCheck) {
+      this.xrPendingBlurReturnCheck = false;
+      if (this.xrAnchor && this.lastXrViewerPos && this.lastXrViewerYaw !== null && !isZeroIdentityPose) {
+        const rawDiff = curAnchor.yaw - this.lastXrViewerYaw;
+        const deltaYaw = Math.abs(Math.atan2(Math.sin(rawDiff), Math.cos(rawDiff)));
+        const distPos = Math.hypot(
+          curPos.x - this.lastXrViewerPos.x,
+          curPos.y - this.lastXrViewerPos.y,
+          curPos.z - this.lastXrViewerPos.z,
+        );
+        // When the OpenXR runtime recenters local-floor during a system overlay blur without
+        // emitting XRReferenceSpace.onreset, re-anchor the virtual screen to the new forward.
+        if (deltaYaw >= 0.35 || distPos >= 0.3) {
+          this.recenter();
+        }
+      }
+    }
+    if (!isZeroIdentityPose) {
+      this.lastXrViewerPos = { x: curPos.x, y: curPos.y, z: curPos.z };
+      this.lastXrViewerYaw = curAnchor.yaw;
+    }
     if (
       !this.xrAnchor ||
       (this.xrAnchorWasDefaultZero && !isZeroIdentityPose && this.xrFramesPresented <= 15)
     ) {
-      this.xrAnchor = computeAnchorFromViewerTransform(pose.transform.position, pose.transform.orientation);
+      this.xrAnchor = curAnchor;
       this.xrAnchorWasDefaultZero = isZeroIdentityPose;
     }
 
@@ -4952,7 +5002,7 @@ export class SpatialRenderer {
     // Re-anchor immediately on the same frame if controller RECENTER / thumbstick click
     // cleared `this.xrAnchor`, preventing a null-anchor crash and keeping the screen centered.
     if (!this.xrAnchor) {
-      this.xrAnchor = computeAnchorFromViewerTransform(pose.transform.position, pose.transform.orientation);
+      this.xrAnchor = curAnchor;
       this.xrAnchorWasDefaultZero = isZeroIdentityPose;
     }
     const modelMatrix = buildAnchorModelMatrixInto(this.xrAnchor, this.anchorModelMat);

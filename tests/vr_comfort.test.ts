@@ -7,6 +7,7 @@ import {
   computeXrEffectiveDepthScale,
   DEPTH_PRESETS,
   extractXrBinocularFovTangents,
+  findBestXrControlPanelHit,
   forwardDirectionFromQuat,
   intersectRayWithAnchoredPanel,
   nextDepthPreset,
@@ -171,6 +172,34 @@ describe('depth presets and XR effective depth scaling', () => {
         const overlapY = Math.abs(a.y - b.y) < (a.height + b.height) / 2 - 0.005;
         expect(overlapX && overlapY).toBe(false);
       }
+    }
+  });
+
+  it('hits video-mode CENTER (recenter) reliably without neighbor button theft', () => {
+    const anchor = { x: 0, y: 1.6, z: 0, yaw: 0 };
+    const panels = buildXrControlPanels(2.8, true);
+    const recenter = panels.find((p) => p.id === 'recenter')!;
+    expect(recenter).toBeDefined();
+
+    const aimAt = (localX: number, localY: number) => {
+      const origin = { x: 0, y: 1.6, z: 0 };
+      const dx = localX;
+      const dy = localY;
+      const dz = recenter.z;
+      const len = Math.hypot(dx, dy, dz);
+      return findBestXrControlPanelHit(origin, { x: dx / len, y: dy / len, z: dz / len }, anchor, panels);
+    };
+
+    // Center, top-edge (closest to video-next), and left-edge (closest to depth-focus) must all hit recenter.
+    expect(aimAt(recenter.x, recenter.y).best?.panel.id).toBe('recenter');
+    expect(aimAt(recenter.x, recenter.y + recenter.height * 0.48).best?.panel.id).toBe('recenter');
+    expect(aimAt(recenter.x - recenter.width * 0.48, recenter.y).best?.panel.id).toBe('recenter');
+    expect(aimAt(recenter.x, recenter.y + recenter.height * 0.54).best?.panel.id).toBe('recenter');
+
+    // Every interactive video button center must resolve to itself (zero coplanar array-order theft).
+    for (const p of panels) {
+      if (p.id === 'dock-bg') continue;
+      expect(aimAt(p.x, p.y).best?.panel.id).toBe(p.id);
     }
   });
 });

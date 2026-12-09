@@ -1629,4 +1629,188 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
 
     renderer.dispose();
   });
+
+  it('recenters in video mode via CENTER, null-pose select, thumbstick over dock, and blur', async () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    let xrRaf: ((t: number, f: unknown) => void) | null = null;
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    const thumbBtn = { pressed: false, value: 0 };
+    const controllerSource = {
+      targetRayMode: 'tracked-pointer',
+      targetRaySpace: {},
+      gamepad: {
+        buttons: [
+          { pressed: false, value: 0 },
+          { pressed: false, value: 0 },
+          { pressed: false, value: 0 },
+          thumbBtn,
+        ],
+        axes: [],
+      },
+    };
+    const fakeSession = {
+      visibilityState: 'visible' as 'visible' | 'visible-blurred' | 'hidden',
+      renderState: { baseLayer: null as unknown },
+      inputSources: [controllerSource],
+      updateRenderState: async (s: { baseLayer: unknown }) => {
+        fakeSession.renderState.baseLayer = s.baseLayer;
+      },
+      requestReferenceSpace: async () => ({
+        addEventListener: () => {},
+      }),
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      requestAnimationFrame: (cb: (t: number, f: unknown) => void) => {
+        xrRaf = cb;
+        return 1;
+      },
+      end: async () => {},
+    };
+    class FakeLayer {
+      public readonly framebuffer = { id: 'xr-fb-video-recenter' };
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.0;
+      }
+      getViewport() {
+        return { x: 0, y: 0, width: 1024, height: 1024 };
+      }
+    }
+    setGlobal('XRWebGLLayer', FakeLayer);
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/158.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async () => true,
+        requestSession: async () => fakeSession,
+      },
+    });
+
+    const poses: Array<{ screenWorldPos: { x: number; y: number; z: number } }> = [];
+    const videoActions: string[] = [];
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.34,
+      curvature: 0.1,
+      convergence: 0.44,
+      screenDistance: 2.8,
+      onXrPoseUpdate: (p) => poses.push(p),
+      onVideoAction: (a) => videoActions.push(a.type),
+    });
+    renderer.updateVideoHudState({
+      hasVideo: true,
+      paused: false,
+      currentTime: 12,
+      duration: 120,
+      canSeek: true,
+    });
+    await renderer.enterXr('immersive-vr');
+
+    const videoPanels = buildXrControlPanels(2.8, true);
+    const recenterPanel = videoPanels.find((p) => p.id === 'recenter')!;
+    const playPausePanel = videoPanels.find((p) => p.id === 'video-play-pause')!;
+
+    // Compute a unit quaternion whose local -Z forward points from (0, 1.6, 0) to (lx, 1.6 + ly, lz).
+    const quatLookingAt = (lx: number, ly: number, lz: number) => {
+      const yaw = Math.atan2(-lx, -lz);
+      const horiz = Math.hypot(lx, lz);
+      const pitch = Math.atan2(ly, horiz);
+      const cy = Math.cos(yaw * 0.5);
+      const sy = Math.sin(yaw * 0.5);
+      const cp = Math.cos(pitch * 0.5);
+      const sp = Math.sin(pitch * 0.5);
+      // q = Ry(yaw) * Rx(pitch)
+      return { x: cy * sp, y: sy * cp, z: -sy * sp, w: cy * cp };
+    };
+
+    const headFwd = { x: 0, y: 0, z: 0, w: 1 };
+    const headRight90 = { x: 0, y: -Math.SQRT1_2, z: 0, w: Math.SQRT1_2 };
+    const headLeft90 = { x: 0, y: Math.SQRT1_2, z: 0, w: Math.SQRT1_2 };
+    const rayToRecenterTop = quatLookingAt(
+      recenterPanel.x,
+      recenterPanel.y + recenterPanel.height * 0.48,
+      recenterPanel.z,
+    );
+
+    const makeFrame = (
+      headQuat: { x: number; y: number; z: number; w: number },
+      rayQuat: { x: number; y: number; z: number; w: number } | null,
+    ) => ({
+      getViewerPose: () => ({
+        transform: { position: { x: 0, y: 1.6, z: 0 }, orientation: headQuat },
+        views: [
+          {
+            eye: 'left',
+            projectionMatrix: new Float32Array(16),
+            transform: {
+              position: { x: 0, y: 1.6, z: 0 },
+              orientation: headQuat,
+              inverse: { matrix: new Float32Array(16) },
+            },
+          },
+        ],
+      }),
+      getPose: () =>
+        rayQuat ? { transform: { position: { x: 0, y: 1.6, z: 0 }, orientation: rayQuat } } : null,
+    });
+
+    // Frame 1: anchor established facing -Z.
+    xrRaf!(16, makeFrame(headFwd, rayToRecenterTop));
+    expect(poses.at(-1)!.screenWorldPos.z).toBeLessThan(-2.0);
+
+    // 1. Native `select` aimed at top border of video-mode CENTER recenters to +X
+    //    (and must never be stolen by neighboring `video-next`!).
+    const selectHandlers = listeners.get('select') ?? [];
+    for (const fn of selectHandlers) {
+      fn({ inputSource: controllerSource, frame: makeFrame(headRight90, rayToRecenterTop) });
+    }
+    xrRaf!(32, makeFrame(headRight90, null));
+    expect(videoActions).toEqual([]);
+    expect(poses.at(-1)!.screenWorldPos.x).toBeGreaterThan(2.0);
+
+    // 2. Thumbstick click (buttons[3]) recenters back to -Z EVEN WHILE hovering the video play/pause panel.
+    // Rotate rayToPlayPause into the +X-anchored world space by rotating around Y by -90°.
+    const rayToPlayPauseFromRight = quatLookingAt(-playPausePanel.z, playPausePanel.y, playPausePanel.x);
+    thumbBtn.pressed = true;
+    thumbBtn.value = 1;
+    xrRaf!(48, makeFrame(headFwd, rayToPlayPauseFromRight));
+    expect(poses.at(-1)!.screenWorldPos.z).toBeLessThan(-2.0);
+    thumbBtn.pressed = false;
+    thumbBtn.value = 0;
+
+    // 3. Hover CENTER on a normal frame, then fire `select` whose frame.getPose returns null ->
+    //    live hover fallback recenters cleanly to -X.
+    xrRaf!(64, makeFrame(headFwd, rayToRecenterTop));
+    for (const fn of selectHandlers) {
+      fn({ inputSource: controllerSource, frame: makeFrame(headLeft90, null) });
+    }
+    xrRaf!(80, makeFrame(headLeft90, null));
+    expect(poses.at(-1)!.screenWorldPos.x).toBeLessThan(-2.0);
+
+    // 4. System overlay recenter (visible-blurred -> visible with jumped head yaw)
+    //    recenters to +X even when OpenXR local-floor does not emit onreset.
+    const visHandlers = listeners.get('visibilitychange') ?? [];
+    fakeSession.visibilityState = 'visible-blurred';
+    for (const fn of visHandlers) fn({});
+    fakeSession.visibilityState = 'visible';
+    for (const fn of visHandlers) fn({});
+    xrRaf!(96, makeFrame(headRight90, null));
+    expect(poses.at(-1)!.screenWorldPos.x).toBeGreaterThan(2.0);
+
+    renderer.dispose();
+  });
 });

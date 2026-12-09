@@ -754,8 +754,8 @@ export function intersectRayWithAnchoredPanel(
   }
   const hitX = localOx + t * localDx;
   const hitY = localOy + t * localDy;
-  const halfX = strictBounds ? 0.5 : 0.55;
-  const halfY = strictBounds ? 0.5 : 0.65;
+  const halfX = strictBounds ? 0.5 : 0.53;
+  const halfY = strictBounds ? 0.5 : 0.56;
   const hit =
     Math.abs(hitX - panelLocal.x) <= panelLocal.width * halfX &&
     Math.abs(hitY - panelLocal.y) <= panelLocal.height * halfY;
@@ -764,4 +764,55 @@ export function intersectRayWithAnchoredPanel(
   const u = clamp(rawU, 0, 1);
   const v = clamp(rawV, 0, 1);
   return { hit, t, u, v, rawU, rawV };
+}
+
+export interface XrPanelHitResult {
+  panel: XrControlPanel;
+  t: number;
+  u: number;
+  v: number;
+  strictInside: boolean;
+  centerDist: number;
+}
+
+/**
+ * Raycasts against coplanar XR HUD panels using strict-bounds priority and physical
+ * distance-to-center tie-breaking so earlier panels in the array (e.g. `video-next`
+ * or `depth-focus`) never steal hits from neighbors like `recenter` (`CENTER`).
+ */
+export function findBestXrControlPanelHit(
+  rayOrigin: Vec3Like,
+  rayDir: Vec3Like,
+  anchor: VrAnchor,
+  panels: readonly XrControlPanel[],
+): { best: XrPanelHitResult | null; hoveredDockArea: boolean } {
+  let best: XrPanelHitResult | null = null;
+  let hoveredDockArea = false;
+
+  for (const panel of panels) {
+    const hit = intersectRayWithAnchoredPanel(rayOrigin, rayDir, anchor, panel);
+    if (!hit.hit) {
+      continue;
+    }
+    if (panel.id === 'dock-bg') {
+      hoveredDockArea = true;
+      continue;
+    }
+    const strictInside = Math.abs(hit.rawU - 0.5) <= 0.5 && Math.abs(hit.rawV - 0.5) <= 0.5;
+    const centerDist = Math.hypot((hit.rawU - 0.5) * panel.width, (hit.rawV - 0.5) * panel.height);
+    if (!best) {
+      best = { panel, t: hit.t, u: hit.u, v: hit.v, strictInside, centerDist };
+      continue;
+    }
+    const coplanar = Math.abs(hit.t - best.t) <= 0.002;
+    const isBetter = coplanar
+      ? (strictInside && !best.strictInside) ||
+        (strictInside === best.strictInside && centerDist < best.centerDist)
+      : hit.t < best.t;
+    if (isBetter) {
+      best = { panel, t: hit.t, u: hit.u, v: hit.v, strictInside, centerDist };
+    }
+  }
+
+  return { best, hoveredDockArea };
 }
