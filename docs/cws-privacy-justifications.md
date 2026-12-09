@@ -35,6 +35,7 @@ Copy-paste reference for the **Privacy practices** tab and **Account / Settings*
   - All JavaScript and ONNX Runtime WebAssembly binaries (`ort-wasm-simd-threaded.jsep.{mjs,wasm}`) are bundled inside the extension package. Only static binary ONNX model weights (`.onnx`) are fetched on demand and cached locally.
 - **User data collection:** Leave all personal/user data collection categories **unchecked**.
   - All media frames, depth maps, and settings stay 100% on-device with zero analytics or telemetry.
+- **Privacy policy URL:** `https://github.com/utzcoz/auto-spatializer-extension/blob/main/PRIVACY.md` (source: [`PRIVACY.md`](../PRIVACY.md)).
 - **Developer Program Policies certifications:** Check all 3 certification boxes:
   - I do not sell or transfer user data to third parties, outside of the approved use cases.
   - I do not use or transfer user data for purposes that are unrelated to my item's single purpose.

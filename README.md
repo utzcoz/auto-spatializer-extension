@@ -259,7 +259,7 @@ What [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes:
 
 ## Security & Privacy
 
-- **100% local:** All frames and depth maps stay on-device with zero telemetry.
+- **100% local:** All frames and depth maps stay on-device with zero telemetry — see [`PRIVACY.md`](PRIVACY.md).
 - **Strict IPC:** [`service_worker.ts`](src/background/service_worker.ts) enforces `sender.id === chrome.runtime.id`, restricts capture/cache actions to extension pages, and expires capture tokens after `60s`.
 - **Network hardening:** Image proxy blocks private/metadata IPs pre- and post-redirect, requires `image/*` (`15 MB` cap), and restricts custom model/Ollama endpoints to HTTPS or loopback HTTP.
 - **Prompt safety:** Media titles are sanitized via [`sanitizePromptTitle()`](src/shared/security.ts) before optional LLM tuning.
@@ -290,6 +290,7 @@ auto-spatializer-extension/
 ├── ARCHITECTURE.md         # Diagrams, shader passes, stereo math, and subsystem reference
 ├── LICENSE                 # GNU Affero General Public License v3.0 (AGPL-3.0)
 ├── LICENSE-COMMERCIAL.md   # Commercial dual-license terms
+├── PRIVACY.md              # Privacy Policy (Chrome Web Store privacy policy URL)
 └── README.md
 ```
 
