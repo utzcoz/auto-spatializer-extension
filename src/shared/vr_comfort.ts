@@ -83,12 +83,12 @@ export const DEPTH_PRESETS: Record<DepthPreset, DepthPresetConfig> = {
     id: 'portrait',
     label: 'People / Portrait',
     shortLabel: 'PEOPLE',
-    depthScale: 0.3,
-    convergence: 0.49,
+    depthScale: 0.34,
+    convergence: 0.44,
     curvature: 0.1,
     comfortMode: false,
-    xrDepthBoost: 1.78,
-    depthContrast: 1.18,
+    xrDepthBoost: 1.88,
+    depthContrast: 1.04,
   },
   popout: {
     id: 'popout',
@@ -124,6 +124,25 @@ export function nextVrEnvironmentMode(current: VrEnvironmentMode): VrEnvironment
   if (current === 'ambient') return 'void';
   if (current === 'void') return 'venice';
   return 'ambient';
+}
+
+export type FocusCategory = 'pop' | 'mid' | 'deep';
+
+/**
+ * Classifies stereo convergence into the user-facing Focus category:
+ * - `'pop'` (`<= 0.45`): places the zero-parallax plane behind midground people so their
+ *   entire body, shoulders, and face stand vividly forward in 3D space (best for people).
+ * - `'mid'` (`<= 0.60`): balanced screen-plane convergence.
+ * - `'deep'` (`> 0.60`): window-framed diorama pushing most of the scene behind the screen.
+ */
+export function classifyFocusCategory(convergence: number): FocusCategory {
+  if (convergence <= 0.45) {
+    return 'pop';
+  }
+  if (convergence <= 0.6) {
+    return 'mid';
+  }
+  return 'deep';
 }
 
 export function getDepthPresetConfig(preset?: DepthPreset): DepthPresetConfig {
@@ -660,14 +679,17 @@ export function projectSpatialVertex(params: {
   let deltaInvZ = 0;
   if (dSigned > 0) {
     const fgNorm = dSigned / Math.max(0.2, 1.0 - params.convergence);
-    const fgLifted = isComfort ? fgNorm : fgNorm ** 0.88;
-    const maxPopD = isComfort ? 0.08 : 0.36;
-    const rawPopD = fgLifted * depthRatio * 0.72 * params.popOutScale;
+    // Volume-preserving sculptural foreground ramp: smoothly increases slope toward high fgNorm
+    // to counteract tanh soft-knee compression across upper foreground [0.6..1.0], keeping
+    // people's torsos, cheeks, and noses genuinely round instead of flat cardboard cutouts.
+    const fgSculpted = isComfort ? fgNorm : fgNorm * (0.64 + 0.36 * fgNorm);
+    const maxPopD = isComfort ? 0.08 : 0.5;
+    const rawPopD = fgSculpted * depthRatio * 0.78 * params.popOutScale;
     deltaInvZ = maxPopD * Math.tanh(rawPopD / maxPopD) * edgePop * depthBlend;
   } else {
     const bgNorm = -dSigned / Math.max(0.2, params.convergence);
-    const maxRecessD = Math.min(baseInvZ * 0.34, isComfort ? 0.11 : 0.16);
-    const rawRecessD = bgNorm * depthRatio * 0.38;
+    const maxRecessD = Math.min(baseInvZ * 0.34, isComfort ? 0.11 : 0.15);
+    const rawRecessD = bgNorm * depthRatio * 0.34;
     deltaInvZ = -maxRecessD * Math.tanh(rawRecessD / maxRecessD) * edgeBg * depthBlend;
   }
 

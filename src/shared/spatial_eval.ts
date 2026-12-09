@@ -12,6 +12,7 @@ import {
   computeSafeXrScaleFactor,
   estimateRenderTierRoofline,
 } from './platform_compat';
+import { tuneFromDepthHistogram } from './scene_tuner';
 import {
   applyGpuEasuRcasFilter,
   applyGpuFsr2PassFilter,
@@ -31,6 +32,7 @@ import { DEFAULT_SETTINGS } from './storage';
 import {
   applyVrComfortBounds,
   buildXrControlPanels,
+  classifyFocusCategory,
   computeComfortableScreenSize,
   computeXrEffectiveDepthScale,
   extractXrBinocularFovTangents,
@@ -38,7 +40,7 @@ import {
   projectSpatialVertex,
 } from './vr_comfort';
 
-export interface EvalCategoryResult<TMetrics extends Record<string, number | boolean>> {
+export interface EvalCategoryResult<TMetrics extends Record<string, number | boolean | string>> {
   name: string;
   score: number;
   passed: boolean;
@@ -141,6 +143,16 @@ export interface SpatializerEvaluationReport {
       lowEndSinglePassSr: boolean;
       lowEndLayer1Passes: number;
       thermalDowngradeWorks: boolean;
+    }>;
+    peopleInVideo3dFidelity: EvalCategoryResult<{
+      defaultFocusCategory: string;
+      mediumShotTorsoPopMeters: number;
+      mediumShotHeadPopMeters: number;
+      personBodyToFaceVolumeMeters: number;
+      personCheekToNoseMeters: number;
+      personIntraBodyStereoArcmin: number;
+      personUpperSlopeRetention: number;
+      autoTunerPreservesPopFocus: boolean;
     }>;
   };
 }
@@ -1668,6 +1680,230 @@ export function evaluateLowEndDevicePerformance(): EvalCategories['lowEndDeviceP
   };
 }
 
+/**
+ * Gate 10: End-to-End People-in-Video 3D Volume & Focus Quality.
+ * Synthesizes realistic medium-shot and close-up human video depth frames (background room,
+ * midground furniture, person shoulders/torso, head/cheeks, and nose/hand peak), runs them
+ * through production `normalizeDepthMap` -> `projectSpatialVertex` + `tuneFromDepthHistogram`,
+ * and checks that people feel genuinely sculptural and volumetric (NOT flat cardboard cutouts)
+ * with `FOCUS: POP` as the default focus category.
+ */
+type PeopleInVideo3dResult = SpatializerEvaluationReport['categories']['peopleInVideo3dFidelity'];
+
+export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
+  const dist = DEFAULT_SETTINGS.screenDistance;
+  const preset = DEFAULT_SETTINGS.depthPreset;
+  const cfg = getDepthPresetConfig(preset);
+  const bounds = applyVrComfortBounds({
+    depthScale: DEFAULT_SETTINGS.depthScale,
+    convergence: DEFAULT_SETTINGS.convergence,
+    curvature: DEFAULT_SETTINGS.curvature,
+    comfortMode: DEFAULT_SETTINGS.comfortMode,
+  });
+  const screenSize = computeComfortableScreenSize(16 / 9, dist);
+  const effectiveDepth = computeXrEffectiveDepthScale(
+    bounds.depthScale,
+    dist,
+    preset,
+    DEFAULT_SETTINGS.comfortMode,
+  );
+  const defaultFocusCategory = classifyFocusCategory(bounds.convergence);
+
+  // Build realistic 112x64 medium-shot person-in-video raw depth map:
+  // - Background wall/room (~55% of frame): raw 10..28
+  // - Midground floor/table (~18% of frame): raw 30..48
+  // - Person torso/shoulders (~16% of frame): raw 58..70 (gradient across chest/shoulders)
+  // - Person head/cheeks (~8% of frame): raw 72..82 (ellipsoid head curvature)
+  // - Person nose/foreground hand (~3% of frame): raw 86..96
+  const w = 112;
+  const h = 64;
+  const rawMedium = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const ny = y / (h - 1);
+    for (let x = 0; x < w; x++) {
+      const nx = x / (w - 1);
+      // Background wall gradient + midground floor in bottom third
+      let d = 12 + ny * 14 + Math.abs(nx - 0.5) * 6;
+      if (ny > 0.68) {
+        d = 32 + ((ny - 0.68) / 0.32) * 16;
+      }
+      // Person torso (x in [0.34..0.66], y in [0.42..0.95]) with cylindrical shoulder/chest curvature
+      const tx = (nx - 0.5) / 0.16;
+      const ty = (ny - 0.68) / 0.27;
+      if (tx * tx + ty * ty * 0.55 <= 1.0 && ny >= 0.42) {
+        const chestCurve = Math.sqrt(Math.max(0, 1 - tx * tx));
+        d = Math.max(d, 58 + chestCurve * 12);
+      }
+      // Person head (centered at 0.5, 0.28) with spherical cheek->nose relief
+      const hx = (nx - 0.5) / 0.095;
+      const hy = (ny - 0.28) / 0.14;
+      const hr2 = hx * hx + hy * hy;
+      if (hr2 <= 1.0) {
+        const headSphere = Math.sqrt(Math.max(0, 1 - hr2));
+        d = Math.max(d, 72 + headSphere * 22);
+      }
+      rawMedium[y * w + x] = d;
+    }
+  }
+
+  const normMed = normalizeDepthMap(rawMedium, w, h, null, 0, {
+    enhanceSubjects: true,
+    motionAdaptive: true,
+    spatialSmooth: true,
+  });
+
+  // Also synthesize a close-up portrait (~42% near pixels) to verify auto-tuner preserves POP focus.
+  const rawClose = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const ny = y / (h - 1);
+    for (let x = 0; x < w; x++) {
+      const nx = x / (w - 1);
+      let d = 10 + ny * 12;
+      const dx = (nx - 0.5) / 0.32;
+      const dy = (ny - 0.52) / 0.46;
+      const r2 = dx * dx + dy * dy;
+      if (r2 <= 1.0) {
+        d = 66 + Math.sqrt(Math.max(0, 1 - r2)) * 30;
+      }
+      rawClose[y * w + x] = d;
+    }
+  }
+  const normClose = normalizeDepthMap(rawClose, w, h, null, 0, {
+    enhanceSubjects: true,
+    motionAdaptive: true,
+    spatialSmooth: true,
+  });
+
+  const projectNorm = (normVal: number, u = 0.5, v = 0.45) =>
+    projectSpatialVertex({
+      u,
+      v,
+      rawDepth: normVal,
+      screenWidth: screenSize.width,
+      screenHeight: screenSize.height,
+      screenDistance: dist,
+      depthScale: effectiveDepth,
+      convergence: bounds.convergence,
+      curvature: bounds.curvature,
+      popOutScale: bounds.popOutScale,
+      edgeFeather: bounds.edgeFeather,
+      depthContrast: cfg.depthContrast,
+    });
+
+  // Sample exact pixels from the normalized medium-shot person frame:
+  // Shoulder edge (x=40, y=42), Chest center (x=56, y=42), Outer cheek (x=47, y=18), Nose tip (x=56, y=18)
+  const shoulderN = normMed.nextState.smoothed[42 * w + 40];
+  const chestN = normMed.nextState.smoothed[42 * w + 56];
+  const cheekN = normMed.nextState.smoothed[18 * w + 47];
+  const noseN = normMed.nextState.smoothed[18 * w + 56];
+
+  const screenZ = -dist;
+  const shoulderProj = projectNorm(shoulderN, 40 / w, 42 / h);
+  const chestProj = projectNorm(chestN, 56 / w, 42 / h);
+  const cheekProj = projectNorm(cheekN, 47 / w, 18 / h);
+  const noseProj = projectNorm(noseN, 56 / w, 18 / h);
+
+  const mediumShotTorsoPopMeters = Number((chestProj.z - screenZ).toFixed(4));
+  const mediumShotHeadPopMeters = Number((cheekProj.z - screenZ).toFixed(4));
+  const personBodyToFaceVolumeMeters = Number((noseProj.z - shoulderProj.z).toFixed(4));
+  const personCheekToNoseMeters = Number((noseProj.z - cheekProj.z).toFixed(4));
+  const personIntraBodyStereoArcmin = Number(
+    ((vergenceDegAtZ(noseProj.z) - vergenceDegAtZ(shoulderProj.z)) * 60).toFixed(2),
+  );
+
+  // Measure upper-face vs lower-torso sculpting slope retention (catches concave saturation!):
+  // Compare dZ / dRaw across face (outer cheek -> nose) vs body (shoulder -> outer cheek).
+  const rawShoulder = rawMedium[42 * w + 40];
+  const rawCheek = rawMedium[18 * w + 47];
+  const rawNose = rawMedium[18 * w + 56];
+  const lowerSlope = (cheekProj.z - shoulderProj.z) / Math.max(1e-3, rawCheek - rawShoulder);
+  const upperSlope = (noseProj.z - cheekProj.z) / Math.max(1e-3, rawNose - rawCheek);
+  const personUpperSlopeRetention = Number((upperSlope / Math.max(1e-5, lowerSlope)).toFixed(3));
+
+  const tuneMed = tuneFromDepthHistogram(normMed.depthU8, w, h);
+  const tuneClose = tuneFromDepthHistogram(normClose.depthU8, w, h);
+  const autoTunerPreservesPopFocus =
+    classifyFocusCategory(tuneMed.convergence) === 'pop' &&
+    classifyFocusCategory(tuneClose.convergence) === 'pop';
+
+  const issues: string[] = [];
+  if (defaultFocusCategory !== 'pop') {
+    issues.push(
+      `Default focus category is '${defaultFocusCategory}' (convergence=${bounds.convergence}), ` +
+        `expected 'pop' (<= 0.45) for best 3D people relief`,
+    );
+  }
+  if (mediumShotTorsoPopMeters < 0.48) {
+    issues.push(
+      `Medium-shot person torso pop-out (${mediumShotTorsoPopMeters.toFixed(3)}m < 0.48m) feels plain`,
+    );
+  }
+  if (mediumShotHeadPopMeters < 0.72) {
+    issues.push(
+      `Medium-shot person head pop-out (${mediumShotHeadPopMeters.toFixed(3)}m < 0.72m) is too weak`,
+    );
+  }
+  if (personBodyToFaceVolumeMeters < 0.34) {
+    issues.push(
+      `Person shoulder-to-nose 3D volume (${personBodyToFaceVolumeMeters.toFixed(3)}m < 0.34m) ` +
+        'looks cardboard-flat',
+    );
+  }
+  if (personCheekToNoseMeters < 0.12) {
+    issues.push(
+      `Person cheek-to-nose sculptural relief (${personCheekToNoseMeters.toFixed(3)}m < 0.12m) ` +
+        'is too plain',
+    );
+  }
+  if (personIntraBodyStereoArcmin < 11.0 || personIntraBodyStereoArcmin > 42.0) {
+    issues.push(
+      `Person intra-body stereo disparity (${personIntraBodyStereoArcmin} arcmin) ` +
+        'outside [11.0, 42.0] arcmin volumetric zone',
+    );
+  }
+  if (personUpperSlopeRetention < 0.7) {
+    issues.push(
+      `Upper face depth slope squashed vs torso (${personUpperSlopeRetention} < 0.70 — concave flattening)`,
+    );
+  }
+  if (!autoTunerPreservesPopFocus) {
+    issues.push(
+      `Scene auto-tuner drifts out of POP focus (med=${tuneMed.convergence}, close=${tuneClose.convergence})`,
+    );
+  }
+
+  let score = 100;
+  if (defaultFocusCategory !== 'pop') score -= 22;
+  score -= Math.min(20, Math.max(0, 0.48 - mediumShotTorsoPopMeters) * 70);
+  score -= Math.min(15, Math.max(0, 0.72 - mediumShotHeadPopMeters) * 50);
+  score -= Math.min(20, Math.max(0, 0.34 - personBodyToFaceVolumeMeters) * 80);
+  score -= Math.min(18, Math.max(0, 0.12 - personCheekToNoseMeters) * 180);
+  if (personIntraBodyStereoArcmin < 11.0) {
+    score -= Math.min(18, (11.0 - personIntraBodyStereoArcmin) * 3.5);
+  }
+  if (personUpperSlopeRetention < 0.7) {
+    score -= Math.min(15, (0.7 - personUpperSlopeRetention) * 50);
+  }
+  if (!autoTunerPreservesPopFocus) score -= 12;
+
+  return {
+    name: 'People-in-Video 3D Volume & Focus Quality',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      defaultFocusCategory,
+      mediumShotTorsoPopMeters,
+      mediumShotHeadPopMeters,
+      personBodyToFaceVolumeMeters,
+      personCheekToNoseMeters,
+      personIntraBodyStereoArcmin,
+      personUpperSlopeRetention,
+      autoTunerPreservesPopFocus,
+    },
+    issues,
+  };
+}
+
 export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const stereoPopAndDepth = evaluateStereoPopAndDepth();
   const antiWavingAndTemporalStability = evaluateAntiWavingAndTemporalStability();
@@ -1678,20 +1914,23 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const silhouetteAntiAliasing = evaluateSilhouetteAntiAliasing();
   const videoUpscalingQuality = evaluateVideoUpscalingQuality();
   const lowEndDevicePerformance = evaluateLowEndDevicePerformance();
+  const peopleInVideo3dFidelity = evaluatePeopleInVideo3dFidelity();
 
   const weighted =
-    stereoPopAndDepth.score * 0.18 +
-    silhouetteAntiAliasing.score * 0.12 +
-    antiWavingAndTemporalStability.score * 0.15 +
-    antiFlickerSmoothness.score * 0.09 +
-    hudLegibilityAndLayout.score * 0.08 +
-    spatialAudioFidelity.score * 0.06 +
-    xrMaxResolutionUtilization.score * 0.07 +
-    videoUpscalingQuality.score * 0.11 +
-    lowEndDevicePerformance.score * 0.14;
+    stereoPopAndDepth.score * 0.14 +
+    peopleInVideo3dFidelity.score * 0.14 +
+    silhouetteAntiAliasing.score * 0.11 +
+    antiWavingAndTemporalStability.score * 0.13 +
+    antiFlickerSmoothness.score * 0.08 +
+    hudLegibilityAndLayout.score * 0.07 +
+    spatialAudioFidelity.score * 0.05 +
+    xrMaxResolutionUtilization.score * 0.06 +
+    videoUpscalingQuality.score * 0.1 +
+    lowEndDevicePerformance.score * 0.12;
   const overallScore = clampScore(weighted);
   const allPassed =
     stereoPopAndDepth.passed &&
+    peopleInVideo3dFidelity.passed &&
     silhouetteAntiAliasing.passed &&
     antiWavingAndTemporalStability.passed &&
     antiFlickerSmoothness.passed &&
@@ -1718,6 +1957,7 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
     passed: allPassed,
     categories: {
       stereoPopAndDepth,
+      peopleInVideo3dFidelity,
       silhouetteAntiAliasing,
       antiWavingAndTemporalStability,
       antiFlickerSmoothness,

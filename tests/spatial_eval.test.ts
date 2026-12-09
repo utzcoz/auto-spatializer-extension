@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/shared/spatial_eval';
 
 describe('Objective Spatializer Evaluation System', () => {
-  it('passes all 9 quantitative quality & performance gates with overall score >= 95', () => {
+  it('passes all 10 quantitative quality & performance gates with overall score >= 95', () => {
     const report = evaluateSpatializerObjective();
     console.log(formatEvaluationSummary(report));
 
@@ -101,5 +101,16 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(lowEnd.metrics.lowEndSinglePassSr).toBe(true);
     expect(lowEnd.metrics.lowEndLayer1Passes).toBe(1);
     expect(lowEnd.metrics.thermalDowngradeWorks).toBe(true);
+    // 10. People-in-Video 3D volume, sculptural face relief & FOCUS: POP default
+    const people = report.categories.peopleInVideo3dFidelity;
+    expect(people.passed).toBe(true);
+    expect(people.metrics.defaultFocusCategory).toBe('pop');
+    expect(people.metrics.mediumShotTorsoPopMeters).toBeGreaterThanOrEqual(0.48);
+    expect(people.metrics.mediumShotHeadPopMeters).toBeGreaterThanOrEqual(0.72);
+    expect(people.metrics.personBodyToFaceVolumeMeters).toBeGreaterThanOrEqual(0.34);
+    expect(people.metrics.personCheekToNoseMeters).toBeGreaterThanOrEqual(0.12);
+    expect(people.metrics.personIntraBodyStereoArcmin).toBeGreaterThanOrEqual(11.0);
+    expect(people.metrics.personUpperSlopeRetention).toBeGreaterThanOrEqual(0.7);
+    expect(people.metrics.autoTunerPreservesPopFocus).toBe(true);
   });
 });

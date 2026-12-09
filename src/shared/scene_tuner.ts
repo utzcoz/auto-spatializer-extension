@@ -71,27 +71,28 @@ export function tuneFromDepthHistogram(depthU8: Uint8Array, width: number, heigh
     };
   }
 
-  // Foreground person / portrait subject: explicit natural pop-out in front of the screen
-  // plane while preserving clinical VAC comfort (never flatten behind screen at 0.76!).
+  // Foreground person / portrait subject: keep FOCUS: POP convergence (<= 0.45) so the
+  // entire person (torso, shoulders, head, face) stands out sculpturally in 3D space.
   if (nearRatio > 0.35) {
     return {
       source: 'heuristic',
       sceneType: 'foreground',
-      depthScale: 0.3,
-      convergence: 0.49,
+      depthScale: 0.34,
+      convergence: 0.42,
       curvature: aspect > 1.5 ? 0.14 : 0.1,
-      reason: 'Explicit foreground person 3D separation within VAC comfort zone',
+      reason: 'FOCUS: POP sculptural foreground person 3D separation within VAC comfort zone',
     };
   }
 
-  // Wide landscape / medium-shot room: keep convergence centered so mid-room people pop clearly.
+  // Wide landscape / medium-shot room with people: keep convergence in FOCUS: POP (0.42..0.44)
+  // so medium-shot people pop vividly forward instead of flattening onto the screen plane.
   return {
     source: 'heuristic',
     sceneType: aspect > 1.5 ? 'cinematic' : 'balanced',
-    depthScale: Number(clamp(0.24 + stdDev * 0.35, 0.24, 0.36).toFixed(2)),
-    convergence: Number(clamp(0.48 + mean * 0.14, 0.46, 0.62).toFixed(2)),
+    depthScale: Number(clamp(0.3 + stdDev * 0.28, 0.3, 0.38).toFixed(2)),
+    convergence: Number(clamp(0.41 + mean * 0.06, 0.41, 0.44).toFixed(2)),
     curvature: aspect > 1.6 ? 0.16 : 0.12,
-    reason: 'Rich balanced 3D depth relief with crisp subject separation',
+    reason: 'FOCUS: POP sculptural 3D relief with vivid people-to-background separation',
   };
 }
 
@@ -108,8 +109,8 @@ function summarizeDepthForPrompt(depthU8: Uint8Array, width: number, height: num
     `Media title: ${safeTitle || 'untitled'}`,
     `Aspect: ${width}x${height}, meanNormalizedDepth=${mean}, heuristicType=${heuristic.sceneType}.`,
     'Reply ONLY with JSON matching {"sceneType":"landscape|portrait|ui|cinematic|macro",' +
-      '"depthScale":0.10..0.32,"convergence":0.60..0.82,"curvature":0.06..0.28,"reason":"short"}. ' +
-      'Keep foreground comfortably near/behind convergence.',
+      '"depthScale":0.24..0.40,"convergence":0.38..0.48,"curvature":0.06..0.24,"reason":"short"}. ' +
+      'Favor FOCUS: POP convergence (0.40..0.45) so foreground people have vivid 3D volume.',
   ].join('\n');
 }
 

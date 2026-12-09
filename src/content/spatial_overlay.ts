@@ -1789,11 +1789,22 @@ export class SpatialOverlay {
             Math.min(presetCfg.depthScale * 1.08, this.settings.depthScale * 0.75 + tuning.depthScale * 0.25),
           ).toFixed(3),
         );
-        if (this.settings.convergence <= 0.56) {
+        if (this.settings.convergence <= 0.45) {
+          // Stay strictly inside FOCUS: POP (0.38..0.45) so auto-tuning never flattens people.
+          nextConvergence = Number(
+            Math.max(
+              0.38,
+              Math.min(
+                0.45,
+                this.settings.convergence + (tuning.convergence - this.settings.convergence) * 0.25,
+              ),
+            ).toFixed(3),
+          );
+        } else if (this.settings.convergence <= 0.56) {
           nextConvergence = Number(
             Math.max(
               0.4,
-              Math.min(0.56, this.settings.convergence + (tuning.convergence - 0.65) * 0.06),
+              Math.min(0.56, this.settings.convergence + (tuning.convergence - 0.52) * 0.08),
             ).toFixed(3),
           );
         } else {

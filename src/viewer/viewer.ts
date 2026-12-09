@@ -440,15 +440,23 @@ async function init(): Promise<void> {
                     ),
                   ).toFixed(3),
                 );
-                nextConvergence = Number(
-                  Math.max(
-                    0.4,
-                    Math.min(
-                      Math.max(0.54, presetCfg.convergence + 0.04),
-                      settings.convergence * 0.75 + tuning.convergence * 0.25,
-                    ),
-                  ).toFixed(3),
-                );
+                nextConvergence =
+                  settings.convergence <= 0.45
+                    ? Number(
+                        Math.max(
+                          0.38,
+                          Math.min(0.45, settings.convergence * 0.75 + tuning.convergence * 0.25),
+                        ).toFixed(3),
+                      )
+                    : Number(
+                        Math.max(
+                          0.4,
+                          Math.min(
+                            Math.max(0.54, presetCfg.convergence + 0.04),
+                            settings.convergence * 0.75 + tuning.convergence * 0.25,
+                          ),
+                        ).toFixed(3),
+                      );
                 nextCurvature = Number((settings.curvature * 0.75 + tuning.curvature * 0.25).toFixed(3));
               }
               settings = {

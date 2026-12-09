@@ -35,7 +35,7 @@ describe('tuneFromDepthHistogram', () => {
     }
     const fg = tuneFromDepthHistogram(mixed, 160, 90);
     expect(fg.sceneType).toBe('foreground');
-    expect(fg.depthScale).toBeGreaterThanOrEqual(0.28);
-    expect(fg.convergence).toBeLessThanOrEqual(0.54);
+    expect(fg.depthScale).toBeGreaterThanOrEqual(0.3);
+    expect(fg.convergence).toBeLessThanOrEqual(0.45);
   });
 });

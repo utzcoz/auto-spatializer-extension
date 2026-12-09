@@ -1597,7 +1597,7 @@ async function run() {
     const capturedFrames = [];
     let lastCapturedFrameIdx = -1;
     const totalFrames = videoMeta.frames.length;
-    const deadline = Date.now() + 60_000;
+    const deadline = Date.now() + 120_000;
 
     while (capturedFrames.length < totalFrames && Date.now() < deadline) {
       const timeRes = await cdp.send(

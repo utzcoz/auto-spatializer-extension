@@ -21,6 +21,7 @@ import {
   applyVrComfortBounds,
   buildAnchorModelMatrixInto,
   buildXrControlPanels,
+  classifyFocusCategory,
   computeAnchorFromViewerTransform,
   computeComfortableScreenSize,
   computeXrEffectiveDepthScale,
@@ -1404,14 +1405,16 @@ void main() {
   float deltaInvZ = 0.0;
   if (dSigned > 0.0) {
     float fgNorm = dSigned / max(0.2, 1.0 - uConvergence);
-    float fgLifted = mix(pow(max(fgNorm, 0.0), 0.88), fgNorm, isComfort);
-    float maxPopD = mix(0.36, 0.08, isComfort);
-    float rawPopD = fgLifted * depthRatio * 0.72 * uPopOutScale;
+    // Volume-preserving sculptural foreground ramp: increases slope toward high fgNorm to
+    // counteract tanh soft-knee compression so people's torsos, cheeks, and noses feel round.
+    float fgSculpted = mix(fgNorm * (0.64 + 0.36 * fgNorm), fgNorm, isComfort);
+    float maxPopD = mix(0.50, 0.08, isComfort);
+    float rawPopD = fgSculpted * depthRatio * 0.78 * uPopOutScale;
     deltaInvZ = maxPopD * tanh(rawPopD / maxPopD) * edgePop * uDepthBlend;
   } else {
     float bgNorm = -dSigned / max(0.2, uConvergence);
-    float maxRecessD = min(baseInvZ * 0.34, mix(0.16, 0.11, isComfort));
-    float rawRecessD = bgNorm * depthRatio * 0.38;
+    float maxRecessD = min(baseInvZ * 0.34, mix(0.15, 0.11, isComfort));
+    float rawRecessD = bgNorm * depthRatio * 0.34;
     deltaInvZ = -maxRecessD * tanh(rawRecessD / maxRecessD) * edgeBg * uDepthBlend;
   }
 
@@ -1624,7 +1627,7 @@ void main() {
   ) {
     discard;
   }
-  float halfAa = clamp(guidedFw * 1.02, 0.092, 0.32);
+  float halfAa = clamp(guidedFw * 1.05, 0.096, 0.33);
 
   float fgCov = outerCliffAlpha;
   vec2 rimInwardGrad = vec2(0.0);
@@ -4252,10 +4255,11 @@ export class SpatialRenderer {
   }
 
   private getFocusModeInfo(): { key: string; label: string } {
-    if (this.convergence <= 0.45) {
+    const cat = classifyFocusCategory(this.convergence);
+    if (cat === 'pop') {
       return { key: 'pop', label: 'FOCUS: POP' };
     }
-    if (this.convergence <= 0.6) {
+    if (cat === 'mid') {
       return { key: 'mid', label: 'FOCUS: MID' };
     }
     return { key: 'deep', label: 'FOCUS: DEEP' };

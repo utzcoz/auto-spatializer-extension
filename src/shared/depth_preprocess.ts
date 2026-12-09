@@ -840,7 +840,12 @@ export function normalizeDepthMap(
   const curP25 = sampleView[(sampleCount * 0.25) | 0] ?? curLo;
   const curMed = sampleView[(sampleCount * 0.5) | 0] ?? curLo;
   const curP75 = sampleView[(sampleCount * 0.75) | 0] ?? curMed;
-  const curHi = sampleView[Math.max(0, Math.ceil(sampleCount * 0.98) - 1)] ?? curLo;
+  // Tukey-fenced 99.8th percentile upper bound: preserves 100% of real foreground face/nose
+  // relief in medium-shot videos (where faces sit in the top 2% of pixels) while capping
+  // wild 2%-tail depth outlier spikes so they never pump mid-frame or trigger false scene cuts.
+  const curP98 = sampleView[Math.max(0, Math.ceil(sampleCount * 0.98) - 1)] ?? curLo;
+  const curP998 = sampleView[Math.max(0, sampleCount - 1 - Math.floor(sampleCount * 0.002))] ?? curP98;
+  const curHi = Math.min(curP998, curP98 + Math.max(0, curP98 - curLo) * 0.22);
   const curRange = curHi - curLo;
   const curMedNorm = curRange > 1e-6 ? Math.max(0.2, Math.min(0.8, (curMed - curLo) * (1 / curRange))) : 0.5;
   const curIqrNorm = curRange > 1e-6 ? Math.max(0.1, Math.min(0.9, (curP75 - curP25) * (1 / curRange))) : 0.5;
@@ -878,19 +883,25 @@ export function normalizeDepthMap(
   // - Narrow continuous IQR (iqrNorm <= 0.36, e.g. landscapes/architecture/360° scenes):
   //   boost mid-ground S-curve separation (0.40 mix, 4.0 slope, 0.82 gamma) for deeper
   //   architectural & midground relief without compressing highlights.
-  const shapeValue = (norm: number, activeMedNorm: number, activeIqrNorm: number): number => {
-    if (!enhanceSubjects) {
-      return norm;
-    }
+  const fillShapeLut = (activeMedNorm: number, activeIqrNorm: number): void => {
+    const lutScale = SHAPE_LUT_SIZE - 1;
+    const invLutMax = 1 / lutScale;
     const bimodalT = Math.max(0, Math.min(1, (activeIqrNorm - 0.36) / (0.62 - 0.36)));
-    const gamma = 0.84 + bimodalT * 0.04;
-    const slope = 3.8 - bimodalT * 0.7;
-    const sigmoidMix = 0.4 - bimodalT * 0.12;
-    const gammaExpanded = norm ** gamma;
-    const t = (norm - activeMedNorm) * slope;
-    const sigmoid = 1 / (1 + Math.exp(-t));
-    const blended = (1 - sigmoidMix) * gammaExpanded + sigmoidMix * sigmoid;
-    return blended < 0 ? 0 : Math.min(blended, 1);
+    const gamma = 0.92 + bimodalT * 0.04;
+    const slope = 3.0 - bimodalT * 0.6;
+    const sigmoidMix = 0.22 - bimodalT * 0.08;
+    const oneMinusMix = 1 - sigmoidMix;
+    const b0 = sigmoidMix / (1 + Math.exp(activeMedNorm * slope));
+    const b1 = oneMinusMix + sigmoidMix / (1 + Math.exp(-(1 - activeMedNorm) * slope));
+    const invSpan = b1 > b0 + 1e-6 ? 1 / (b1 - b0) : 1;
+    shapeLut[0] = 0;
+    shapeLut[lutScale] = 1;
+    for (let k = 1; k < lutScale; k++) {
+      const x = k * invLutMax;
+      const raw = oneMinusMix * x ** gamma + sigmoidMix / (1 + Math.exp(-(x - activeMedNorm) * slope));
+      const v = (raw - b0) * invSpan;
+      shapeLut[k] = v <= 0 ? 0 : v >= 1 ? 1 : v;
+    }
   };
 
   const lo = curLo;
@@ -901,13 +912,10 @@ export function normalizeDepthMap(
   let shapeLutReadyForCur = false;
   if (useEma && motionAdaptive && prevState) {
     const prevSmoothedCheck = prevState.smoothed;
-    // Build the 256-entry LUT once for scene-cut checking instead of 1024 Math.pow/Math.exp calls.
+    // Build the LUT once for scene-cut checking instead of 1024 Math.pow/Math.exp calls.
     const lutScale = SHAPE_LUT_SIZE - 1;
     if (enhanceSubjects) {
-      const invLutMax = 1 / lutScale;
-      for (let k = 0; k < SHAPE_LUT_SIZE; k++) {
-        shapeLut[k] = shapeValue(k * invLutMax, curMedNorm, curIqrNorm);
-      }
+      fillShapeLut(curMedNorm, curIqrNorm);
       shapeLutReadyForCur = true;
     }
     const diffStride = Math.max(1, (count / 512) | 0);
@@ -1002,10 +1010,7 @@ export function normalizeDepthMap(
         Math.abs(medNorm - curMedNorm) > 1e-4 ||
         Math.abs(iqrNorm - curIqrNorm) > 1e-4
       ) {
-        const invLutMax = 1 / lutScale;
-        for (let k = 0; k < SHAPE_LUT_SIZE; k++) {
-          shapeLut[k] = shapeValue(k * invLutMax, medNorm, iqrNorm);
-        }
+        fillShapeLut(medNorm, iqrNorm);
       }
       const lut0 = shapeLut[0];
       const lutEnd = shapeLut[lutScale];

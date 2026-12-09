@@ -8,7 +8,7 @@ import {
 } from './model_cache';
 import type { DepthModelId, ExtensionSettings, SrModelId } from './types';
 
-export const CURRENT_SETTINGS_VERSION = 13;
+export const CURRENT_SETTINGS_VERSION = 14;
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: CURRENT_SETTINGS_VERSION,
@@ -20,9 +20,9 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   superResolution: 'gpu',
   vrEnvironment: 'ambient',
   screenDistance: 2.7,
-  depthScale: 0.3,
+  depthScale: 0.34,
   curvature: 0.1,
-  convergence: 0.49,
+  convergence: 0.44,
   videoResolution: 'quality',
   previewMode: 'parallax',
   temporalMultiFrame: false,
@@ -70,14 +70,14 @@ export async function getSettings(): Promise<ExtensionSettings> {
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;
   }
-  // v9..v12 -> v13: migrate to commercial-licensed DA-V2 Small default + balanced explicit
-  // people depth separation (depthScale 0.30, convergence 0.49) without wide disocclusion tears.
+  // v9..v13 -> v14: upgrade portrait default to FOCUS: POP (convergence 0.44, depthScale 0.34)
+  // so people in videos get vivid sculptural 3D volume instead of flat screen-plane depth.
   if (
     savedVer < CURRENT_SETTINGS_VERSION ||
     safeDepthModel !== merged.depthModel ||
     safeSrModel !== merged.srModel
   ) {
-    const upgradePortraitDepth = savedVer < 13 && merged.depthPreset === 'portrait' && !merged.comfortMode;
+    const upgradePortraitDepth = savedVer < 14 && merged.depthPreset === 'portrait' && !merged.comfortMode;
     const migrated: ExtensionSettings = {
       ...merged,
       settingsVersion: CURRENT_SETTINGS_VERSION,
