@@ -12,12 +12,18 @@ for (let v = 0; v < 256; v++) {
   LUT_B[v] = (f - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
 }
 
-let sampleScratch = new Float32Array(4096);
+let sampleScratch = new Float32Array(2048);
 let smoothScratch = new Float32Array(0);
+let smoothRowWScratch = new Float32Array(0);
 let frameScratch = new Float32Array(0);
-let sharpenScratch = new Uint8ClampedArray(0);
+let panPrevScratch = new Float32Array(0);
+let sharpenRowPrev = new Uint8Array(0);
+let sharpenRowCur = new Uint8Array(0);
 let disparityScratch = new Float32Array(0);
-const SHAPE_LUT_SIZE = 1024;
+let resizeX0Scratch = new Int32Array(0);
+let resizeX1Scratch = new Int32Array(0);
+let resizeWxScratch = new Float32Array(0);
+const SHAPE_LUT_SIZE = 512;
 const shapeLut = new Float32Array(SHAPE_LUT_SIZE);
 // 256-entry LUT for exp(-x) over x in [0, 8] eliminates ~600k Math.exp() calls/frame
 // in smoothNormalizedDepthInPlace with < 0.002 max error.
@@ -26,6 +32,13 @@ const EXP_NEG_LUT_SCALE = (EXP_NEG_LUT_SIZE - 1) / 8;
 const EXP_NEG_LUT = new Float32Array(EXP_NEG_LUT_SIZE);
 for (let i = 0; i < EXP_NEG_LUT_SIZE; i++) {
   EXP_NEG_LUT[i] = Math.exp(-i / EXP_NEG_LUT_SCALE);
+}
+// 256-entry LUT for 1 / (2 + w) over w in [0, 2] replaces 2*count float divisions/frame.
+const INV_BILAT_LUT_SIZE = 256;
+const INV_BILAT_LUT_SCALE = (INV_BILAT_LUT_SIZE - 1) / 2;
+const INV_BILAT_LUT = new Float32Array(INV_BILAT_LUT_SIZE);
+for (let i = 0; i < INV_BILAT_LUT_SIZE; i++) {
+  INV_BILAT_LUT[i] = 1 / (2 + i / INV_BILAT_LUT_SCALE);
 }
 
 export interface LinearDepthFloorState {
@@ -52,10 +65,13 @@ export function extractRgbU8(
   const count = width * height;
   const needed = count * 3;
   const dst = out && out.length === needed ? out : new Uint8Array(needed);
+  // Zero-copy Uint8Array view ensures monomorphic TurboFan loads across Uint8ClampedArray callers.
+  const src =
+    rgba instanceof Uint8ClampedArray ? new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength) : rgba;
   for (let i = 0, s = 0, d = 0; i < count; i++, s += 4, d += 3) {
-    dst[d] = rgba[s];
-    dst[d + 1] = rgba[s + 1];
-    dst[d + 2] = rgba[s + 2];
+    dst[d] = src[s];
+    dst[d + 1] = src[s + 1];
+    dst[d + 2] = src[s + 2];
   }
   return dst;
 }
@@ -244,34 +260,109 @@ export function preSharpenRgbaInPlace(
   if (rgba.length < needed) {
     return;
   }
-  if (sharpenScratch.length < needed) {
-    sharpenScratch = new Uint8ClampedArray(needed);
-  }
-  sharpenScratch.set(rgba.subarray(0, needed));
   const rowStride = width * 4;
+  if (sharpenRowPrev.length < rowStride) {
+    sharpenRowPrev = new Uint8Array(rowStride);
+    sharpenRowCur = new Uint8Array(rowStride);
+  }
+  // Zero-copy Uint8Array view avoids Uint8ClampedArray clamp checks on already-bounded [lo, hi] writes.
+  const pix =
+    rgba instanceof Uint8ClampedArray ? new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength) : rgba;
+  let prevRow = sharpenRowPrev;
+  let curRow = sharpenRowCur;
+  // L1-cache-resident 2-row pointer-swapped rolling buffer (1 memcpy/row, ~2 KB footprint).
+  prevRow.set(pix.subarray(0, rowStride));
+  // Pure 32-bit Smi integer fixed-point sharpening (zero float conversions per pixel):
+  // s = vC + (((vC << 2) - (vL + vR + vU + vD)) * kInt >> 10), where kInt = round(k * 256).
   const k = Math.min(0.45, strength);
+  const kInt = Math.round(k * 256);
+  const endX = (width - 1) * 4;
 
   for (let y = 1; y < height - 1; y++) {
-    const row = y * rowStride;
-    for (let x = 1; x < width - 1; x++) {
-      const i = row + x * 4;
-      const iL = i - 4;
-      const iR = i + 4;
-      const iU = i - rowStride;
-      const iD = i + rowStride;
-      for (let c = 0; c < 3; c++) {
-        const vC = sharpenScratch[i + c];
-        const vL = sharpenScratch[iL + c];
-        const vR = sharpenScratch[iR + c];
-        const vU = sharpenScratch[iU + c];
-        const vD = sharpenScratch[iD + c];
-        const avg = (vL + vR + vU + vD) * 0.25;
-        const sharp = vC + (vC - avg) * k;
-        const lo = Math.min(vC, vL, vR, vU, vD);
-        const hi = Math.max(vC, vL, vR, vU, vD);
-        rgba[i + c] = sharp <= lo ? lo : sharp >= hi ? hi : (sharp + 0.5) | 0;
+    const rowOff = y * rowStride;
+    const nextOff = rowOff + rowStride;
+    curRow.set(pix.subarray(rowOff, nextOff));
+    // Carry (L, C, R) in registers across columns to cut horizontal array loads by 3x.
+    let rL = curRow[0];
+    let gL = curRow[1];
+    let bL = curRow[2];
+    let rC = curRow[4];
+    let gC = curRow[5];
+    let bC = curRow[6];
+    for (let xOff = 4; xOff < endX; xOff += 4) {
+      const dstI = rowOff + xOff;
+      const nextI = nextOff + xOff;
+      const rOff = xOff + 4;
+
+      const rR = curRow[rOff];
+      const rU = prevRow[xOff];
+      const rD = pix[nextI];
+      let diff = (rC << 2) - (rL + rR + rU + rD);
+      if (diff > 0) {
+        const s = rC + ((diff * kInt + 512) >> 10);
+        let hi = rC > rL ? rC : rL;
+        if (rR > hi) hi = rR;
+        if (rU > hi) hi = rU;
+        if (rD > hi) hi = rD;
+        pix[dstI] = s > hi ? hi : s;
+      } else if (diff < 0) {
+        const s = rC + ((diff * kInt + 512) >> 10);
+        let lo = rC < rL ? rC : rL;
+        if (rR < lo) lo = rR;
+        if (rU < lo) lo = rU;
+        if (rD < lo) lo = rD;
+        pix[dstI] = s < lo ? lo : s;
       }
+      rL = rC;
+      rC = rR;
+
+      const gR = curRow[rOff + 1];
+      const gU = prevRow[xOff + 1];
+      const gD = pix[nextI + 1];
+      diff = (gC << 2) - (gL + gR + gU + gD);
+      if (diff > 0) {
+        const s = gC + ((diff * kInt + 512) >> 10);
+        let hi = gC > gL ? gC : gL;
+        if (gR > hi) hi = gR;
+        if (gU > hi) hi = gU;
+        if (gD > hi) hi = gD;
+        pix[dstI + 1] = s > hi ? hi : s;
+      } else if (diff < 0) {
+        const s = gC + ((diff * kInt + 512) >> 10);
+        let lo = gC < gL ? gC : gL;
+        if (gR < lo) lo = gR;
+        if (gU < lo) lo = gU;
+        if (gD < lo) lo = gD;
+        pix[dstI + 1] = s < lo ? lo : s;
+      }
+      gL = gC;
+      gC = gR;
+
+      const bR = curRow[rOff + 2];
+      const bU = prevRow[xOff + 2];
+      const bD = pix[nextI + 2];
+      diff = (bC << 2) - (bL + bR + bU + bD);
+      if (diff > 0) {
+        const s = bC + ((diff * kInt + 512) >> 10);
+        let hi = bC > bL ? bC : bL;
+        if (bR > hi) hi = bR;
+        if (bU > hi) hi = bU;
+        if (bD > hi) hi = bD;
+        pix[dstI + 2] = s > hi ? hi : s;
+      } else if (diff < 0) {
+        const s = bC + ((diff * kInt + 512) >> 10);
+        let lo = bC < bL ? bC : bL;
+        if (bR < lo) lo = bR;
+        if (bU < lo) lo = bU;
+        if (bD < lo) lo = bD;
+        pix[dstI + 2] = s < lo ? lo : s;
+      }
+      bL = bC;
+      bC = bR;
     }
+    const tmp = prevRow;
+    prevRow = curRow;
+    curRow = tmp;
   }
 }
 
@@ -336,12 +427,14 @@ export function rgbaToNchwFloat32(
         : outBuffer.subarray(0, needed)
       : new Float32Array(needed);
 
+  const src =
+    rgba instanceof Uint8ClampedArray ? new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength) : rgba;
   const gOffset = pixelCount;
   const bOffset = pixelCount * 2;
   for (let i = 0, base = 0; i < pixelCount; i++, base += 4) {
-    out[i] = LUT_R[rgba[base]];
-    out[gOffset + i] = LUT_G[rgba[base + 1]];
-    out[bOffset + i] = LUT_B[rgba[base + 2]];
+    out[i] = LUT_R[src[base]];
+    out[gOffset + i] = LUT_G[src[base + 1]];
+    out[bOffset + i] = LUT_B[src[base + 2]];
   }
   return out;
 }
@@ -434,11 +527,18 @@ export interface DepthNormalizeOptions {
   rgb?: Uint8Array;
   /** Optional stabilized V3 linear depth floorZ to persist in nextState. */
   floorZ?: number;
+  /** Optional reusable output buffers for zero-allocation steady-state video loops. */
+  outDepthU8?: Uint8Array;
+  outDepth16?: Uint8Array;
+  outSmoothed?: Float32Array;
+  outRgb?: Uint8Array;
+  outLuma?: Uint8Array;
 }
 
 /**
  * Separable 3-tap RGB-guided bilateral filter removes 14x14 ViT patch ripples on smooth
  * walls/skin while locking foreground silhouettes tightly onto RGB edges before EMA.
+ * Uses fully inlined monomorphic loops (zero per-pixel closures) for low-end CPU speed.
  */
 function smoothNormalizedDepthInPlace(
   buf: Float32Array,
@@ -453,61 +553,168 @@ function smoothNormalizedDepthInPlace(
   if (smoothScratch.length < count) {
     smoothScratch = new Float32Array(count);
   }
+  if (smoothRowWScratch.length < width) {
+    smoothRowWScratch = new Float32Array(width);
+  }
   const edgeThresh = 0.08;
-  const invDepthVar = 1 / (0.048 * 0.048);
-  const invRgbVar = 1 / (26 * 26 * 3);
-  const hasRgb = Boolean(rgb && rgb.length >= count * 3);
+  const invDepthVarScale = (1 / (0.048 * 0.048)) * EXP_NEG_LUT_SCALE;
+  const invRgbVarScale = (1 / (26 * 26 * 3)) * EXP_NEG_LUT_SCALE;
+  const lut = EXP_NEG_LUT;
+  const lutMax = EXP_NEG_LUT_SIZE - 1;
+  const invLut = INV_BILAT_LUT;
+  const invScale = INV_BILAT_LUT_SCALE;
+  const dst = smoothScratch;
+  const rowW = smoothRowWScratch;
 
-  const pairWeight = (idxA: number, idxB: number, dA: number, dB: number): number => {
-    const dd = Math.abs(dB - dA);
-    if (dd >= edgeThresh) {
-      return 0;
+  if (rgb && rgb.length >= count * 3) {
+    // Horizontal pass (RGB-guided): exploits exact weight symmetry w(x, x+1) === w(x+1, x)
+    // and register-carried (l, c, r) + RGB values -> 2x fewer weight evaluations & loads.
+    // Note: dd2 < edgeThreshSq (0.0064) guarantees xd <= 99 < lutMax (255), removing redundant bounds checks.
+    const edgeThreshSq = edgeThresh * edgeThresh;
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      const endX = width - 1;
+      let l = buf[row];
+      dst[row] = l;
+      let c = buf[row + 1];
+      const o0 = row * 3;
+      const rL = rgb[o0];
+      const gL = rgb[o0 + 1];
+      const bL = rgb[o0 + 2];
+      let rC = rgb[o0 + 3];
+      let gC = rgb[o0 + 4];
+      let bC = rgb[o0 + 5];
+      let wl = 0;
+      let dd = l - c;
+      let dd2 = dd * dd;
+      if (dd2 < edgeThreshSq) {
+        const dr = rL - rC;
+        const dg = gL - gC;
+        const db = bL - bC;
+        const d2 = dr * dr + dg * dg + db * db;
+        if (d2 < 16224) wl = lut[(dd2 * invDepthVarScale) | 0] * lut[(d2 * invRgbVarScale) | 0];
+      }
+      for (let x = 1, idx = row + 1, oR = o0 + 6; x < endX; x++, idx++, oR += 3) {
+        const r = buf[idx + 1];
+        const rR = rgb[oR];
+        const gR = rgb[oR + 1];
+        const bR = rgb[oR + 2];
+        let wr = 0;
+        dd = r - c;
+        dd2 = dd * dd;
+        if (dd2 < edgeThreshSq) {
+          const dr = rR - rC;
+          const dg = gR - gC;
+          const db = bR - bC;
+          const d2 = dr * dr + dg * dg + db * db;
+          if (d2 < 16224) wr = lut[(dd2 * invDepthVarScale) | 0] * lut[(d2 * invRgbVarScale) | 0];
+        }
+        dst[idx] = (c * 2 + l * wl + r * wr) * invLut[((wl + wr) * invScale) | 0];
+        l = c;
+        c = r;
+        rC = rR;
+        gC = gR;
+        bC = bR;
+        wl = wr;
+      }
+      dst[row + endX] = c;
     }
-    const xd = dd * dd * invDepthVar;
-    let w = xd >= 8 ? 0 : EXP_NEG_LUT[(xd * EXP_NEG_LUT_SCALE) | 0];
-    if (hasRgb && rgb) {
-      const oA = idxA * 3;
-      const oB = idxB * 3;
-      const dr = rgb[oB] - rgb[oA];
-      const dg = rgb[oB + 1] - rgb[oA + 1];
-      const db = rgb[oB + 2] - rgb[oA + 2];
-      const xc = (dr * dr + dg * dg + db * db) * invRgbVar;
-      w *= xc >= 8 ? 0 : EXP_NEG_LUT[(xc * EXP_NEG_LUT_SCALE) | 0];
-    }
-    return w;
-  };
 
-  // Horizontal pass: buf -> smoothScratch
-  for (let y = 0; y < height; y++) {
-    const row = y * width;
-    smoothScratch[row] = buf[row];
-    for (let x = 1; x < width - 1; x++) {
-      const idx = row + x;
-      const c = buf[idx];
-      const l = buf[idx - 1];
-      const r = buf[idx + 1];
-      const wl = pairWeight(idx, idx - 1, c, l);
-      const wr = pairWeight(idx, idx + 1, c, r);
-      smoothScratch[idx] = (c * 2 + l * wl + r * wr) / (2 + wl + wr);
+    // Vertical pass (RGB-guided): exploits exact vertical weight symmetry w(y, y+1) === w(y+1, y)
+    // via an L1-cache rowW[] buffer -> 2x fewer vertical weight evaluations & RGB loads.
+    const lastRow = (height - 1) * width;
+    const rowRgbStride = width * 3;
+    for (let x = 0, o0 = 0, o1 = rowRgbStride; x < width; x++, o0 += 3, o1 += 3) {
+      const top = dst[x];
+      buf[x] = top;
+      buf[lastRow + x] = dst[lastRow + x];
+      const below = dst[width + x];
+      let w0 = 0;
+      const dd = below - top;
+      const dd2 = dd * dd;
+      if (dd2 < edgeThreshSq) {
+        const dr = rgb[o1] - rgb[o0];
+        const dg = rgb[o1 + 1] - rgb[o0 + 1];
+        const db = rgb[o1 + 2] - rgb[o0 + 2];
+        const d2 = dr * dr + dg * dg + db * db;
+        if (d2 < 16224) w0 = lut[(dd2 * invDepthVarScale) | 0] * lut[(d2 * invRgbVarScale) | 0];
+      }
+      rowW[x] = w0;
     }
-    smoothScratch[row + width - 1] = buf[row + width - 1];
+    for (let y = 1; y < height - 1; y++) {
+      const row = y * width;
+      let uIdx = row - width;
+      let idx = row;
+      let dIdx = row + width;
+      let oC = row * 3;
+      let oD = oC + rowRgbStride;
+      for (let x = 0; x < width; x++, uIdx++, idx++, dIdx++, oC += 3, oD += 3) {
+        const c = dst[idx];
+        const u = dst[uIdx];
+        const d = dst[dIdx];
+        const wu = rowW[x];
+        let wd = 0;
+        const dd = d - c;
+        const dd2 = dd * dd;
+        if (dd2 < edgeThreshSq) {
+          const dr = rgb[oD] - rgb[oC];
+          const dg = rgb[oD + 1] - rgb[oC + 1];
+          const db = rgb[oD + 2] - rgb[oC + 2];
+          const d2 = dr * dr + dg * dg + db * db;
+          if (d2 < 16224) wd = lut[(dd2 * invDepthVarScale) | 0] * lut[(d2 * invRgbVarScale) | 0];
+        }
+        buf[idx] = (c * 2 + u * wu + d * wd) * invLut[((wu + wd) * invScale) | 0];
+        rowW[x] = wd;
+      }
+    }
+    return;
   }
 
-  // Vertical pass: smoothScratch -> buf
+  // Depth-only fast path (symmetric weight reuse, zero RGB indexing, zero float divisions)
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const endX = width - 1;
+    let l = buf[row];
+    dst[row] = l;
+    let c = buf[row + 1];
+    const dl = l > c ? l - c : c - l;
+    const xl = dl < edgeThresh ? (dl * dl * invDepthVarScale) | 0 : lutMax + 1;
+    let wl = xl <= lutMax ? lut[xl] : 0;
+    for (let x = 1; x < endX; x++) {
+      const r = buf[row + x + 1];
+      const dr = r > c ? r - c : c - r;
+      const xr = dr < edgeThresh ? (dr * dr * invDepthVarScale) | 0 : lutMax + 1;
+      const wr = xr <= lutMax ? lut[xr] : 0;
+      dst[row + x] = (c * 2 + l * wl + r * wr) * invLut[((wl + wr) * invScale) | 0];
+      l = c;
+      c = r;
+      wl = wr;
+    }
+    dst[row + endX] = c;
+  }
+  const lastRow = (height - 1) * width;
   for (let x = 0; x < width; x++) {
-    buf[x] = smoothScratch[x];
-    buf[(height - 1) * width + x] = smoothScratch[(height - 1) * width + x];
+    const top = dst[x];
+    buf[x] = top;
+    buf[lastRow + x] = dst[lastRow + x];
+    const below = dst[width + x];
+    const dd = below > top ? below - top : top - below;
+    const xd = dd < edgeThresh ? (dd * dd * invDepthVarScale) | 0 : lutMax + 1;
+    rowW[x] = xd <= lutMax ? lut[xd] : 0;
   }
   for (let y = 1; y < height - 1; y++) {
     const row = y * width;
     for (let x = 0; x < width; x++) {
       const idx = row + x;
-      const c = smoothScratch[idx];
-      const u = smoothScratch[idx - width];
-      const d = smoothScratch[idx + width];
-      const wu = pairWeight(idx, idx - width, c, u);
-      const wd = pairWeight(idx, idx + width, c, d);
-      buf[idx] = (c * 2 + u * wu + d * wd) / (2 + wu + wd);
+      const c = dst[idx];
+      const u = dst[idx - width];
+      const d = dst[idx + width];
+      const wu = rowW[x];
+      const dd = d > c ? d - c : c - d;
+      const xd = dd < edgeThresh ? (dd * dd * invDepthVarScale) | 0 : lutMax + 1;
+      const wd = xd <= lutMax ? lut[xd] : 0;
+      buf[idx] = (c * 2 + u * wu + d * wd) * invLut[((wu + wd) * invScale) | 0];
+      rowW[x] = wd;
     }
   }
 }
@@ -616,8 +823,8 @@ export function normalizeDepthMap(
     throw new Error(`Expected ${count} depth samples, got ${rawDepth.length}`);
   }
 
-  // Sample strided values into a reusable typed scratch buffer for fast native sort.
-  const sampleStride = Math.max(1, (count / 4096) | 0);
+  // Sample <=1024 strided values into a reusable typed scratch buffer for fast native sort (~0.04ms).
+  const sampleStride = Math.max(1, (count / 1024) | 0);
   const sampleCount = Math.ceil(count / sampleStride);
   if (sampleScratch.length < sampleCount) {
     sampleScratch = new Float32Array(sampleCount);
@@ -638,9 +845,16 @@ export function normalizeDepthMap(
   const curMedNorm = curRange > 1e-6 ? Math.max(0.2, Math.min(0.8, (curMed - curLo) * (1 / curRange))) : 0.5;
   const curIqrNorm = curRange > 1e-6 ? Math.max(0.1, Math.min(0.9, (curP75 - curP25) * (1 / curRange))) : 0.5;
 
-  const smoothed = new Float32Array(count);
-  const depthU8 = new Uint8Array(count);
-  const depth16 = new Uint8Array(count * 2);
+  const smoothed =
+    options?.outSmoothed && options.outSmoothed.length === count
+      ? options.outSmoothed
+      : new Float32Array(count);
+  const depthU8 =
+    options?.outDepthU8 && options.outDepthU8.length === count ? options.outDepthU8 : new Uint8Array(count);
+  const depth16 =
+    options?.outDepth16 && options.outDepth16.length === count * 2
+      ? options.outDepth16
+      : new Uint8Array(count * 2);
   let useEma = Boolean(
     prevState && prevState.width === width && prevState.height === height && emaAlpha > 0 && emaAlpha < 1,
   );
@@ -679,30 +893,47 @@ export function normalizeDepthMap(
     return blended < 0 ? 0 : Math.min(blended, 1);
   };
 
-  let lo = curLo;
-  let hi = curHi;
+  const lo = curLo;
+  const hi = curHi;
   let medNorm = curMedNorm;
   let iqrNorm = curIqrNorm;
+  let rgbMeanDiff = 0;
+  let shapeLutReadyForCur = false;
   if (useEma && motionAdaptive && prevState) {
     const prevSmoothedCheck = prevState.smoothed;
-    const diffStride = Math.max(1, (count / 1024) | 0);
+    // Build the 256-entry LUT once for scene-cut checking instead of 1024 Math.pow/Math.exp calls.
+    const lutScale = SHAPE_LUT_SIZE - 1;
+    if (enhanceSubjects) {
+      const invLutMax = 1 / lutScale;
+      for (let k = 0; k < SHAPE_LUT_SIZE; k++) {
+        shapeLut[k] = shapeValue(k * invLutMax, curMedNorm, curIqrNorm);
+      }
+      shapeLutReadyForCur = true;
+    }
+    const diffStride = Math.max(1, (count / 512) | 0);
     const invCurRange = curRange > 1e-6 ? 1 / curRange : 0;
     let diffSum = 0;
     let diffN = 0;
+    const lut0 = shapeLut[0];
+    const lutEnd = shapeLut[lutScale];
     for (let i = 0; i < count; i += diffStride) {
-      const raw = rawDepth[i];
-      const finite = Number.isFinite(raw) ? raw : 0;
-      let curNorm = invCurRange > 0 ? (finite - curLo) * invCurRange : 0.5;
+      let curNorm = invCurRange > 0 ? (rawDepth[i] - curLo) * invCurRange : 0.5;
       if (curNorm < 0) curNorm = 0;
       else if (curNorm > 1) curNorm = 1;
-      // Compare in the same shaped space as prevState.smoothed so normal subject shaping
-      // never adds a false ~0.08–0.11 bias that randomly triggers scene-cut EMA resets.
-      const curShaped = shapeValue(curNorm, curMedNorm, curIqrNorm);
-      diffSum += Math.abs(curShaped - prevSmoothedCheck[i]);
+      const curShaped = enhanceSubjects
+        ? curNorm <= 0
+          ? lut0
+          : curNorm >= 1
+            ? lutEnd
+            : shapeLut[(curNorm * lutScale + 0.5) | 0]
+        : curNorm;
+      const d = curShaped - prevSmoothedCheck[i];
+      diffSum += d < 0 ? -d : d;
       diffN++;
     }
     const sceneDiff = diffN > 0 ? diffSum / diffN : 0;
     const rgbStats = prevRgb && curRgb ? computeRgbSceneStats(curRgb, prevRgb) : null;
+    rgbMeanDiff = rgbStats ? rgbStats.meanDiff : 0;
     const lumaDiff = !rgbStats && prevLuma && curLuma ? computeLumaSceneDiff(curLuma, prevLuma) : 0;
     const visualDiff = rgbStats ? rgbStats.meanDiff : lumaDiff;
     const visualChangedFrac = rgbStats ? rgbStats.changedFrac : 0;
@@ -715,21 +946,19 @@ export function normalizeDepthMap(
       useEma = false;
       sceneCut = true;
     } else if (prevState.lo !== undefined && prevState.hi !== undefined) {
-      const boundsAlpha = visualDiff > 0.045 ? 0.42 : 0.08;
-      const candLo = prevState.lo + (curLo - prevState.lo) * boundsAlpha;
-      const candHi = prevState.hi + (curHi - prevState.hi) * boundsAlpha;
-      if (candHi - candLo > 1e-6) {
-        lo = candLo;
-        hi = candHi;
-        medNorm =
-          prevState.medNorm !== undefined
-            ? prevState.medNorm + (curMedNorm - prevState.medNorm) * boundsAlpha
-            : curMedNorm;
-        iqrNorm =
-          prevState.iqrNorm !== undefined
-            ? prevState.iqrNorm + (curIqrNorm - prevState.iqrNorm) * boundsAlpha
-            : curIqrNorm;
-      }
+      // Video Depth Anything (CVPR 2025) affine scale-shift alignment:
+      // Normalize each frame with its own robust (curLo, curHi) so global per-frame affine
+      // scale & offset jitter cancels mathematically (0.000 drift), while temporally damping
+      // the scale-invariant histogram shape descriptors (medNorm, iqrNorm).
+      const shapeAlpha = visualDiff > 0.045 ? 0.42 : sceneDiff < 0.055 ? 0.04 : 0.1;
+      medNorm =
+        prevState.medNorm !== undefined
+          ? prevState.medNorm + (curMedNorm - prevState.medNorm) * shapeAlpha
+          : curMedNorm;
+      iqrNorm =
+        prevState.iqrNorm !== undefined
+          ? prevState.iqrNorm + (curIqrNorm - prevState.iqrNorm) * shapeAlpha
+          : curIqrNorm;
     }
   }
 
@@ -766,31 +995,31 @@ export function normalizeDepthMap(
     }
     const frameBuf = frameScratch.subarray(0, count);
     if (enhanceSubjects) {
-      // Precompute 1024-entry frame-scoped LUT once (~0.02ms) instead of running 2*count
-      // transcendental Math.pow/Math.exp calls (~150k ops on 336x224 video frames).
-      const invLutMax = 1 / (SHAPE_LUT_SIZE - 1);
-      for (let k = 0; k < SHAPE_LUT_SIZE; k++) {
-        shapeLut[k] = shapeValue(k * invLutMax, medNorm, iqrNorm);
-      }
+      // Reuse the 256-entry LUT from scene-cut check whenever shape descriptors didn't drift.
       const lutScale = SHAPE_LUT_SIZE - 1;
-      for (let i = 0; i < count; i++) {
-        const raw = rawDepth[i];
-        const finite = Number.isFinite(raw) ? raw : 0;
-        const norm = (finite - lo) * invRange;
-        if (norm <= 0) {
-          frameBuf[i] = shapeLut[0];
-        } else if (norm >= 1) {
-          frameBuf[i] = shapeLut[lutScale];
-        } else {
-          frameBuf[i] = shapeLut[(norm * lutScale + 0.5) | 0];
+      if (
+        !shapeLutReadyForCur ||
+        Math.abs(medNorm - curMedNorm) > 1e-4 ||
+        Math.abs(iqrNorm - curIqrNorm) > 1e-4
+      ) {
+        const invLutMax = 1 / lutScale;
+        for (let k = 0; k < SHAPE_LUT_SIZE; k++) {
+          shapeLut[k] = shapeValue(k * invLutMax, medNorm, iqrNorm);
         }
       }
-    } else {
+      const lut0 = shapeLut[0];
+      const lutEnd = shapeLut[lutScale];
+      const scaleToLut = invRange * lutScale;
+      const bias = -lo * scaleToLut + 0.5;
       for (let i = 0; i < count; i++) {
-        const raw = rawDepth[i];
-        const finite = Number.isFinite(raw) ? raw : 0;
-        const norm = (finite - lo) * invRange;
-        frameBuf[i] = norm < 0 ? 0 : Math.min(norm, 1);
+        const k = (rawDepth[i] * scaleToLut + bias) | 0;
+        frameBuf[i] = k <= 0 ? lut0 : k >= lutScale ? lutEnd : shapeLut[k];
+      }
+    } else {
+      const bias = -lo * invRange;
+      for (let i = 0; i < count; i++) {
+        const norm = rawDepth[i] * invRange + bias;
+        frameBuf[i] = norm <= 0 ? 0 : norm >= 1 ? 1 : norm;
       }
     }
 
@@ -799,89 +1028,171 @@ export function normalizeDepthMap(
     }
 
     if (prevSmoothed) {
+      // Skip pan search completely when strided RGB diff already confirmed a static camera (< 0.015).
       const pan =
-        motionAdaptive && activePrevRgb && curRgb
+        motionAdaptive && activePrevRgb && curRgb && rgbMeanDiff >= 0.015
           ? estimateGlobalPanShift(curRgb, activePrevRgb, width, height)
           : { dx: 0, dy: 0 };
       const hasPan = pan.dx !== 0 || pan.dy !== 0;
+      // Snapshot prevSmoothed only when panning AND reusing the same buffer in-place.
+      let prevSrc = prevSmoothed;
+      if (hasPan && prevSmoothed === smoothed) {
+        if (panPrevScratch.length < count) {
+          panPrevScratch = new Float32Array(count);
+        }
+        panPrevScratch.set(prevSmoothed);
+        prevSrc = panPrevScratch;
+      }
 
-      for (let i = 0; i < count; i++) {
-        const shaped = frameBuf[i];
-        let prevIdx = i;
-        let outOfPanBounds = false;
-        if (hasPan) {
-          const x = i % width;
-          const y = (i / width) | 0;
-          const px = x - pan.dx;
-          const py = y - pan.dy;
-          if (px < 0 || px >= width || py < 0 || py >= height) {
-            outOfPanBounds = true;
-          } else {
-            prevIdx = py * width + px;
-          }
+      const staticAlpha = Math.max(0.015, emaAlpha * 0.075);
+      const mildAlpha = Math.max(0.05, emaAlpha * 0.25);
+
+      if (!hasPan && !motionAdaptive) {
+        for (let i = 0, b = 0; i < count; i++, b += 2) {
+          const blended = emaAlpha * frameBuf[i] + keep * prevSrc[i];
+          smoothed[i] = blended;
+          const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
+          depthU8[i] = q16 >> 8;
+          depth16[b] = q16 >> 8;
+          depth16[b + 1] = q16 & 0xff;
         }
-        const prevVal = prevSmoothed[prevIdx];
-        let alpha = outOfPanBounds ? 1.0 : emaAlpha;
-        if (motionAdaptive && !outOfPanBounds) {
-          const delta = Math.abs(shaped - prevVal);
-          if (delta <= 0.045) {
-            alpha = Math.max(0.05, emaAlpha * 0.25);
-          } else if (delta >= 0.19) {
-            // Large depth discontinuity = moving foreground silhouette departure/arrival:
-            // snap straight to 1.0 so old person outlines never linger even over matching colors.
-            alpha = 1.0;
-          } else if (delta >= 0.12) {
-            const t = (delta - 0.12) / (0.19 - 0.12);
-            const base = Math.min(0.62, emaAlpha + (delta - 0.045) * 1.4);
-            alpha = base + t * (1.0 - base);
+      } else if (!hasPan && activePrevRgb && curRgb) {
+        for (let i = 0, b = 0, o = 0; i < count; i++, b += 2, o += 3) {
+          const shaped = frameBuf[i];
+          const prevVal = prevSrc[i];
+          const dr = curRgb[o] - activePrevRgb[o];
+          const dg = curRgb[o + 1] - activePrevRgb[o + 1];
+          const db = curRgb[o + 2] - activePrevRgb[o + 2];
+          const adr = dr < 0 ? -dr : dr;
+          const adg = dg < 0 ? -dg : dg;
+          const adb = db < 0 ? -db : db;
+          const rgbDelta = adr > adg ? (adr > adb ? adr : adb) : adg > adb ? adg : adb;
+          let blended: number;
+          if (rgbDelta >= 13) {
+            blended = shaped;
           } else {
-            alpha = Math.min(0.62, emaAlpha + (delta - 0.045) * 1.4);
-          }
-          // Hue-aware RGB motion override: immediately snap moving/changed pixels up to 1.0
-          // (zero residual previous-frame depth ghosting) while keeping truly static pixels calm.
-          if (activePrevRgb && curRgb) {
-            const o = i * 3;
-            const op = prevIdx * 3;
-            const dr = Math.abs(curRgb[o] - activePrevRgb[op]);
-            const dg = Math.abs(curRgb[o + 1] - activePrevRgb[op + 1]);
-            const db = Math.abs(curRgb[o + 2] - activePrevRgb[op + 2]);
-            const rgbDelta = Math.max(dr, dg, db);
-            if (rgbDelta >= 13) {
+            const delta = shaped > prevVal ? shaped - prevVal : prevVal - shaped;
+            let alpha: number;
+            if (delta <= 0.028) {
+              alpha = staticAlpha;
+            } else if (delta <= 0.052) {
+              alpha = staticAlpha + ((delta - 0.028) / 0.024) * (mildAlpha - staticAlpha);
+            } else if (delta >= 0.19) {
               alpha = 1.0;
-            } else if (rgbDelta >= 7) {
-              const motionT = (rgbDelta - 7) / 6;
-              alpha = Math.max(alpha, 0.68 + motionT * 0.32);
-            } else if (rgbDelta <= 5 && delta <= 0.045) {
-              alpha = Math.max(0.05, emaAlpha * 0.25);
+            } else if (delta >= 0.12) {
+              const base = Math.min(0.62, emaAlpha + (delta - 0.045) * 1.4);
+              alpha = base + ((delta - 0.12) / 0.07) * (1.0 - base);
+            } else {
+              alpha = Math.min(0.62, emaAlpha + (delta - 0.045) * 1.4);
             }
-          } else if (activePrevLuma && curLuma) {
-            const lumaDelta = Math.abs(curLuma[i] - activePrevLuma[prevIdx]);
-            if (lumaDelta >= 13) {
-              alpha = 1.0;
-            } else if (lumaDelta >= 7) {
-              const motionT = (lumaDelta - 7) / 6;
-              alpha = Math.max(alpha, 0.68 + motionT * 0.32);
-            } else if (lumaDelta <= 5 && delta <= 0.045) {
-              alpha = Math.max(0.05, emaAlpha * 0.25);
+            if (rgbDelta >= 7) {
+              const motionAlpha = 0.68 + ((rgbDelta - 7) / 6) * 0.32;
+              if (motionAlpha > alpha) alpha = motionAlpha;
             }
+            blended = alpha * shaped + (1 - alpha) * prevVal;
           }
+          smoothed[i] = blended;
+          const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
+          const hi8 = q16 >> 8;
+          depthU8[i] = hi8;
+          depth16[b] = hi8;
+          depth16[b + 1] = q16 & 0xff;
         }
-        const blended = alpha * shaped + (1 - alpha) * prevVal;
-        smoothed[i] = blended;
-        const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
-        depthU8[i] = q16 >> 8;
-        depth16[i * 2] = q16 >> 8;
-        depth16[i * 2 + 1] = q16 & 0xff;
+      } else {
+        for (let i = 0, b = 0; i < count; i++, b += 2) {
+          const shaped = frameBuf[i];
+          let prevIdx = i;
+          let outOfPanBounds = false;
+          if (hasPan) {
+            const x = i % width;
+            const y = (i / width) | 0;
+            const px = x - pan.dx;
+            const py = y - pan.dy;
+            if (px < 0 || px >= width || py < 0 || py >= height) {
+              outOfPanBounds = true;
+            } else {
+              prevIdx = py * width + px;
+            }
+          }
+          const prevVal = prevSrc[prevIdx];
+          let alpha = outOfPanBounds ? 1.0 : emaAlpha;
+          if (motionAdaptive && !outOfPanBounds) {
+            const delta = shaped > prevVal ? shaped - prevVal : prevVal - shaped;
+            if (delta <= 0.028) {
+              alpha = staticAlpha;
+            } else if (delta <= 0.052) {
+              alpha = staticAlpha + ((delta - 0.028) / 0.024) * (mildAlpha - staticAlpha);
+            } else if (delta >= 0.19) {
+              alpha = 1.0;
+            } else if (delta >= 0.12) {
+              const base = Math.min(0.62, emaAlpha + (delta - 0.045) * 1.4);
+              alpha = base + ((delta - 0.12) / 0.07) * (1.0 - base);
+            } else {
+              alpha = Math.min(0.62, emaAlpha + (delta - 0.045) * 1.4);
+            }
+            if (activePrevRgb && curRgb) {
+              const o = i * 3;
+              const op = prevIdx * 3;
+              const adr = Math.abs(curRgb[o] - activePrevRgb[op]);
+              const adg = Math.abs(curRgb[o + 1] - activePrevRgb[op + 1]);
+              const adb = Math.abs(curRgb[o + 2] - activePrevRgb[op + 2]);
+              const rgbDelta = adr > adg ? (adr > adb ? adr : adb) : adg > adb ? adg : adb;
+              if (rgbDelta >= 13) {
+                alpha = 1.0;
+              } else if (rgbDelta >= 7) {
+                const motionAlpha = 0.68 + ((rgbDelta - 7) / 6) * 0.32;
+                if (motionAlpha > alpha) alpha = motionAlpha;
+              } else if (rgbDelta <= 5 && delta <= 0.028) {
+                alpha = staticAlpha;
+              }
+            } else if (activePrevLuma && curLuma) {
+              const lumaDelta = Math.abs(curLuma[i] - activePrevLuma[prevIdx]);
+              if (lumaDelta >= 13) {
+                alpha = 1.0;
+              } else if (lumaDelta >= 7) {
+                const motionAlpha = 0.68 + ((lumaDelta - 7) / 6) * 0.32;
+                if (motionAlpha > alpha) alpha = motionAlpha;
+              } else if (lumaDelta <= 5 && delta <= 0.028) {
+                alpha = staticAlpha;
+              }
+            }
+          }
+          const blended = alpha * shaped + (1 - alpha) * prevVal;
+          smoothed[i] = blended;
+          const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
+          depthU8[i] = q16 >> 8;
+          depth16[b] = q16 >> 8;
+          depth16[b + 1] = q16 & 0xff;
+        }
       }
     } else {
-      for (let i = 0; i < count; i++) {
+      for (let i = 0, b = 0; i < count; i++, b += 2) {
         const shaped = frameBuf[i];
         smoothed[i] = shaped;
         const q16 = shaped <= 0 ? 0 : shaped >= 1 ? 65535 : (shaped * 65535 + 0.5) | 0;
         depthU8[i] = q16 >> 8;
-        depth16[i * 2] = q16 >> 8;
-        depth16[i * 2 + 1] = q16 & 0xff;
+        depth16[b] = q16 >> 8;
+        depth16[b + 1] = q16 & 0xff;
       }
+    }
+  }
+
+  let nextLuma: Uint8Array | undefined;
+  if (curLuma) {
+    if (options?.outLuma && options.outLuma.length === curLuma.length) {
+      options.outLuma.set(curLuma);
+      nextLuma = options.outLuma;
+    } else {
+      nextLuma = new Uint8Array(curLuma);
+    }
+  }
+  let nextRgb: Uint8Array | undefined;
+  if (curRgb) {
+    if (options?.outRgb && options.outRgb.length === curRgb.length) {
+      options.outRgb.set(curRgb);
+      nextRgb = options.outRgb;
+    } else {
+      nextRgb = new Uint8Array(curRgb);
     }
   }
 
@@ -898,8 +1209,8 @@ export function normalizeDepthMap(
       medNorm,
       iqrNorm,
       floorZ: options?.floorZ ?? prevState?.floorZ,
-      luma: curLuma ? new Uint8Array(curLuma) : undefined,
-      rgb: curRgb ? new Uint8Array(curRgb) : undefined,
+      luma: nextLuma,
+      rgb: nextRgb,
     },
   };
 }
@@ -996,31 +1307,46 @@ export function resizeRgbU8(
   const scaleY = srcH / dstH;
   const maxX = srcW - 1;
   const maxY = srcH - 1;
+  if (resizeX0Scratch.length < dstW) {
+    resizeX0Scratch = new Int32Array(dstW);
+    resizeX1Scratch = new Int32Array(dstW);
+    resizeWxScratch = new Float32Array(dstW);
+  }
+  for (let x = 0; x < dstW; x++) {
+    const fx = (x + 0.5) * scaleX - 0.5;
+    const x0 = fx <= 0 ? 0 : fx >= maxX ? maxX : fx | 0;
+    const x1 = x0 < maxX ? x0 + 1 : maxX;
+    resizeX0Scratch[x] = x0 * 3;
+    resizeX1Scratch[x] = x1 * 3;
+    resizeWxScratch[x] = fx <= 0 ? 0 : fx >= maxX ? 0 : fx - x0;
+  }
   for (let y = 0; y < dstH; y++) {
     const fy = (y + 0.5) * scaleY - 0.5;
     const y0 = fy <= 0 ? 0 : fy >= maxY ? maxY : fy | 0;
     const y1 = y0 < maxY ? y0 + 1 : maxY;
     const wy = fy <= 0 ? 0 : fy >= maxY ? 0 : fy - y0;
     const iwy = 1 - wy;
-    const row0 = y0 * srcW;
-    const row1 = y1 * srcW;
-    const dstRow = y * dstW;
-    for (let x = 0; x < dstW; x++) {
-      const fx = (x + 0.5) * scaleX - 0.5;
-      const x0 = fx <= 0 ? 0 : fx >= maxX ? maxX : fx | 0;
-      const x1 = x0 < maxX ? x0 + 1 : maxX;
-      const wx = fx <= 0 ? 0 : fx >= maxX ? 0 : fx - x0;
+    const row0 = y0 * srcW * 3;
+    const row1 = y1 * srcW * 3;
+    let d = y * dstW * 3;
+    for (let x = 0; x < dstW; x++, d += 3) {
+      const x0b = resizeX0Scratch[x];
+      const x1b = resizeX1Scratch[x];
+      const wx = resizeWxScratch[x];
       const iwx = 1 - wx;
-      const o00 = (row0 + x0) * 3;
-      const o10 = (row0 + x1) * 3;
-      const o01 = (row1 + x0) * 3;
-      const o11 = (row1 + x1) * 3;
-      const d = (dstRow + x) * 3;
-      for (let c = 0; c < 3; c++) {
-        const top = srcRgb[o00 + c] * iwx + srcRgb[o10 + c] * wx;
-        const bot = srcRgb[o01 + c] * iwx + srcRgb[o11 + c] * wx;
-        dst[d + c] = (top * iwy + bot * wy + 0.5) | 0;
-      }
+      const o00 = row0 + x0b;
+      const o10 = row0 + x1b;
+      const o01 = row1 + x0b;
+      const o11 = row1 + x1b;
+      const t0 = srcRgb[o00] * iwx + srcRgb[o10] * wx;
+      const b0 = srcRgb[o01] * iwx + srcRgb[o11] * wx;
+      dst[d] = (t0 * iwy + b0 * wy + 0.5) | 0;
+      const t1 = srcRgb[o00 + 1] * iwx + srcRgb[o10 + 1] * wx;
+      const b1 = srcRgb[o01 + 1] * iwx + srcRgb[o11 + 1] * wx;
+      dst[d + 1] = (t1 * iwy + b1 * wy + 0.5) | 0;
+      const t2 = srcRgb[o00 + 2] * iwx + srcRgb[o10 + 2] * wx;
+      const b2 = srcRgb[o01 + 2] * iwx + srcRgb[o11 + 2] * wx;
+      dst[d + 2] = (t2 * iwy + b2 * wy + 0.5) | 0;
     }
   }
   return dst;

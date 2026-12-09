@@ -94,6 +94,174 @@ export function computeOptimalMeshGrid(
   return { cols: 192, rows: 108 };
 }
 
+export type RenderQualityTier = 'low' | 'balanced' | 'high';
+
+export interface AdaptiveRenderTierConfig {
+  tier: RenderQualityTier;
+  meshCols: number;
+  meshRows: number;
+  guidedFboW: number;
+  guidedFboH: number;
+  inpaintFboW: number;
+  inpaintFboH: number;
+  /** 1 = SGSR-inspired single-pass edge-directed upscaling (zero intermediate FBO write). */
+  srPasses: 1 | 2;
+  srMaxTargetW: number;
+  srMaxTargetH: number;
+  /** 1 = single-pass Layer 1 (saves 1 full mesh draw/eye on tile-based low-end GPUs); 2 = core + AA rim. */
+  layer1Passes: 1 | 2;
+  /** 4 = fast 4-tap Tent-RGSS; 8 = full 8-tap Double-RGSS on silhouette rim pixels. */
+  rgssTaps: 4 | 8;
+  /** Initial WebGPU/WASM video depth long-edge dimension (multiple of 14). */
+  initialDepthMaxDim: number;
+}
+
+export interface RenderTierRoofline {
+  offscreenVramMb: number;
+  estimatedTexFetchesPerFrameM: number;
+  verticesPerEye: number;
+  drawCallsPerEye: number;
+}
+
+/**
+ * Selects an adaptive GPU/CPU render tier purely from runtime capabilities and optional
+ * observed frame time (no device-model or CPU-architecture sniffing).
+ */
+export function computeAdaptiveRenderTier(opts: {
+  platform: PlatformKind;
+  hardwareConcurrency?: number;
+  maxTextureSize?: number;
+  avgFrameMs?: number;
+  targetFrameMs?: number;
+}): AdaptiveRenderTierConfig {
+  const cores =
+    typeof opts.hardwareConcurrency === 'number' &&
+    Number.isFinite(opts.hardwareConcurrency) &&
+    opts.hardwareConcurrency > 0
+      ? opts.hardwareConcurrency
+      : 8;
+  const maxTex =
+    typeof opts.maxTextureSize === 'number' && Number.isFinite(opts.maxTextureSize) && opts.maxTextureSize > 0
+      ? opts.maxTextureSize
+      : 8192;
+  const targetMs =
+    typeof opts.targetFrameMs === 'number' && Number.isFinite(opts.targetFrameMs) && opts.targetFrameMs > 0
+      ? opts.targetFrameMs
+      : 11.1;
+  const avgMs =
+    typeof opts.avgFrameMs === 'number' && Number.isFinite(opts.avgFrameMs) && opts.avgFrameMs > 0
+      ? opts.avgFrameMs
+      : 0;
+
+  const isLowCapability = opts.platform === 'android' || cores <= 4 || maxTex < 8192;
+  const isSevereThermal = avgMs > targetMs * 1.25;
+  const isMildThermal = avgMs > targetMs * 1.05;
+
+  if (isLowCapability || isSevereThermal) {
+    // Low-end mobile/integrated GPU & thermal-constrained tier:
+    // - 512x288 JBU + 256x144 inpaint (4x fewer offscreen pixels, ~1.6 MB VRAM)
+    // - SGSR-style 1-pass spatial SR (0 MB SR FBO, zero intermediate write/read)
+    // - 1-pass Layer 1 + 4-tap Tent-RGSS + 128x72 mesh + 182px initial depth dim
+    return {
+      tier: 'low',
+      meshCols: 128,
+      meshRows: 72,
+      guidedFboW: 512,
+      guidedFboH: 288,
+      inpaintFboW: 256,
+      inpaintFboH: 144,
+      srPasses: 1,
+      srMaxTargetW: 1280,
+      srMaxTargetH: 720,
+      layer1Passes: 1,
+      rgssTaps: 4,
+      initialDepthMaxDim: 182,
+    };
+  }
+
+  if (isMildThermal || cores <= 6) {
+    return {
+      tier: 'balanced',
+      meshCols: 160,
+      meshRows: 90,
+      guidedFboW: 800,
+      guidedFboH: 450,
+      inpaintFboW: 400,
+      inpaintFboH: 225,
+      srPasses: 2,
+      srMaxTargetW: 1280,
+      srMaxTargetH: 720,
+      layer1Passes: 1,
+      rgssTaps: 4,
+      initialDepthMaxDim: 224,
+    };
+  }
+
+  const grid = computeOptimalMeshGrid(opts.platform, cores, maxTex);
+  return {
+    tier: 'high',
+    meshCols: grid.cols,
+    meshRows: grid.rows,
+    guidedFboW: 1024,
+    guidedFboH: 576,
+    inpaintFboW: 512,
+    inpaintFboH: 288,
+    srPasses: 2,
+    srMaxTargetW: 1920,
+    srMaxTargetH: 1080,
+    layer1Passes: 2,
+    rgssTaps: 8,
+    initialDepthMaxDim: 252,
+  };
+}
+
+/**
+ * Analytical tile-GPU roofline estimator (offscreen FBO VRAM in MB, millions of offscreen +
+ * dual-eye stereo texture fetches per frame, and per-eye vertex/draw count) for benchmarking
+ * low-end mobile/integrated GPU budgets against high-end desktop/VR headsets.
+ */
+export function estimateRenderTierRoofline(
+  cfg: AdaptiveRenderTierConfig,
+  eyeW = 1440,
+  eyeH = 1440,
+): RenderTierRoofline {
+  // RGBA16F (8 B/px) for guidedDepth + 2x RGBA8 (4 B/px) ping-pong inpaint + optional SR FBO + flow FBOs
+  const guidedBytes = cfg.guidedFboW * cfg.guidedFboH * 8;
+  const inpaintBytes = cfg.inpaintFboW * cfg.inpaintFboH * 4 * 2;
+  const srBytes = cfg.srPasses === 2 ? cfg.srMaxTargetW * cfg.srMaxTargetH * 4 : 0;
+  const flowBytes = 128 * 72 * 4 * 4;
+  const offscreenVramMb = Number(
+    ((guidedBytes + inpaintBytes + srBytes + flowBytes) / (1024 * 1024)).toFixed(2),
+  );
+
+  // Offscreen passes: JBU (28 fetches/px) + 2x Inpaint (40 fetches/px) + optional Pass-1 SR (5 fetches/px)
+  const jbuFetches = cfg.guidedFboW * cfg.guidedFboH * 28;
+  const inpaintFetches = cfg.inpaintFboW * cfg.inpaintFboH * 40 * 2;
+  const srPass1Fetches = cfg.srPasses === 2 ? cfg.srMaxTargetW * cfg.srMaxTargetH * 5 : 0;
+  // Dual-eye stereo screen draws (approx 55% of eye pixels covered by theater screen, 4% silhouette rim)
+  const screenPxBothEyes = eyeW * eyeH * 2 * 0.55;
+  const layer0Fetches = screenPxBothEyes * 4.5;
+  const layer1CoreFetches = screenPxBothEyes * (cfg.srPasses === 1 ? 5.5 : 6.0);
+  const layer1RimFetches = screenPxBothEyes * 0.04 * (cfg.rgssTaps + 2) * cfg.layer1Passes;
+  const vertFetches = (cfg.meshCols + 1) * (cfg.meshRows + 1) * 9 * (1 + cfg.layer1Passes) * 2;
+  const totalFetchesM =
+    (jbuFetches +
+      inpaintFetches +
+      srPass1Fetches +
+      layer0Fetches +
+      layer1CoreFetches +
+      layer1RimFetches +
+      vertFetches) /
+    1e6;
+
+  return {
+    offscreenVramMb,
+    estimatedTexFetchesPerFrameM: Number(totalFetchesM.toFixed(2)),
+    verticesPerEye: (cfg.meshCols + 1) * (cfg.meshRows + 1),
+    drawCallsPerEye: 1 + cfg.layer1Passes,
+  };
+}
+
 /** Reads platform runtime characteristics safely across DOM, worker, and test envs. */
 export function getPlatformRuntimeInfo(): PlatformRuntimeInfo {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';

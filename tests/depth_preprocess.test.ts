@@ -465,4 +465,50 @@ describe('base64 and raw RGB transport helpers', () => {
     expect(disp[0]).toBeCloseTo(1.0, 4);
     expect(disp[2]).toBe(0);
   });
+
+  it('reuses caller-provided output buffers in normalizeDepthMap for zero-alloc steady state', () => {
+    const w = 16;
+    const h = 16;
+    const count = w * h;
+    const raw = new Float32Array(count);
+    const rgb = new Uint8Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      raw[i] = 10 + (i % w) * 4 + Math.sin(i * 0.2);
+      rgb[i * 3] = (i * 11) & 0xff;
+      rgb[i * 3 + 1] = (i * 29) & 0xff;
+      rgb[i * 3 + 2] = (i * 53) & 0xff;
+    }
+    const outDepthU8 = new Uint8Array(count);
+    const outDepth16 = new Uint8Array(count * 2);
+    const outSmoothedA = new Float32Array(count);
+    const outSmoothedB = new Float32Array(count);
+    const outRgbA = new Uint8Array(count * 3);
+    const outRgbB = new Uint8Array(count * 3);
+
+    const r1 = normalizeDepthMap(raw, w, h, null, 0.3, {
+      rgb,
+      spatialSmooth: true,
+      outDepthU8,
+      outDepth16,
+      outSmoothed: outSmoothedA,
+      outRgb: outRgbA,
+    });
+    expect(r1.depthU8).toBe(outDepthU8);
+    expect(r1.depth16).toBe(outDepth16);
+    expect(r1.nextState.smoothed).toBe(outSmoothedA);
+    expect(r1.nextState.rgb).toBe(outRgbA);
+
+    const r2 = normalizeDepthMap(raw, w, h, r1.nextState, 0.3, {
+      rgb,
+      spatialSmooth: true,
+      outDepthU8,
+      outDepth16,
+      outSmoothed: outSmoothedB,
+      outRgb: outRgbB,
+    });
+    expect(r2.depthU8).toBe(outDepthU8);
+    expect(r2.depth16).toBe(outDepth16);
+    expect(r2.nextState.smoothed).toBe(outSmoothedB);
+    expect(r2.nextState.rgb).toBe(outRgbB);
+  });
 });

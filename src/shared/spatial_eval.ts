@@ -1,15 +1,28 @@
 import { canSafelySpatializeVideoAudio, computeXrAudioPose } from '../content/spatial_audio';
-import { normalizeDepthMap, type TemporalDepthState } from './depth_preprocess';
-import { computeSafeXrScaleFactor } from './platform_compat';
+import {
+  extractRgbU8,
+  normalizeDepthMap,
+  preSharpenRgbaInPlace,
+  rgbaToNchwFloat32,
+  type TemporalDepthState,
+  unpackDepth16ToFloat32,
+} from './depth_preprocess';
+import {
+  computeAdaptiveRenderTier,
+  computeSafeXrScaleFactor,
+  estimateRenderTierRoofline,
+} from './platform_compat';
 import {
   applyGpuEasuRcasFilter,
   applyGpuFsr2PassFilter,
+  applyLowEndSinglePassSgsrFilter,
   computeContinuousTransitionStart,
   computeJacobianUvDepthSlope,
   computePanelCanvasSize,
   computeRcasLobe,
   computeRgssSilhouetteCoverage,
   computeTwoLayerStretchAlpha,
+  evaluateDepthTransitionEase,
   fitButtonLayout,
   isStretchedOuterCliffTriangle,
   shouldAcceptCliffNeighbor,
@@ -67,6 +80,8 @@ export interface SpatializerEvaluationReport {
     antiWavingAndTemporalStability: EvalCategoryResult<{
       maxRayAngularErrorDeg: number;
       staticBackgroundJitterU8: number;
+      temporalGradientError: number;
+      temporalAlignmentError: number;
       silhouetteEdgeRetention: number;
       sceneCutFirstFrameConvergence: number;
     }>;
@@ -113,6 +128,19 @@ export interface SpatializerEvaluationReport {
       temporalShimmerRatio: number;
       ringingOvershootFrac: number;
       colorBiasU8: number;
+      lowEndSinglePassPsnrDeltaDb: number;
+      lowEndSinglePassAcuityGain: number;
+      lowEndSinglePassRingingFrac: number;
+    }>;
+    lowEndDevicePerformance: EvalCategoryResult<{
+      cpuPipelineMs252: number;
+      cpuSpeedupVsNaiveRef: number;
+      zeroAllocSteadyState: boolean;
+      lowEndVramMb: number;
+      lowEndTexFetchSavingsRatio: number;
+      lowEndSinglePassSr: boolean;
+      lowEndLayer1Passes: number;
+      thermalDowngradeWorks: boolean;
     }>;
   };
 }
@@ -438,6 +466,8 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   let prevU8: Uint8Array | null = null;
   let jitterSqSum = 0;
   let jitterCount = 0;
+  let tgmErrSum = 0;
+  let tgmCount = 0;
   let lastEdgeContrast = 0;
   for (let f = 0; f < 10; f++) {
     const scaleJitter = ((f % 3) - 1) * 0.05;
@@ -455,6 +485,14 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
           jitterSqSum += d * d;
           jitterCount++;
         }
+        // Video Depth Anything (CVPR 2025) Temporal Gradient Matching (TGM) error:
+        // measures frame-to-frame spatial gradient drift |(D_t(x+1)-D_t(x)) - (D_{t-1}(x+1)-D_{t-1}(x))|.
+        for (let x = 1; x < w - 2; x++) {
+          const gCur = (res.depthU8[y * w + x + 1] - res.depthU8[y * w + x]) / 255;
+          const gPrev = (prevU8[y * w + x + 1] - prevU8[y * w + x]) / 255;
+          tgmErrSum += Math.abs(gCur - gPrev);
+          tgmCount++;
+        }
       }
     }
     lastEdgeContrast = (res.depthU8[8 * w + 10] - res.depthU8[8 * w + 9]) / 255;
@@ -462,6 +500,8 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
     state = res.nextState;
   }
   const staticBackgroundJitterU8 = Number(Math.sqrt(jitterSqSum / Math.max(1, jitterCount)).toFixed(3));
+  const temporalAlignmentError = Number((staticBackgroundJitterU8 / 255).toFixed(5));
+  const temporalGradientError = Number((tgmErrSum / Math.max(1, tgmCount)).toFixed(5));
   const silhouetteEdgeRetention = Number(Math.max(0, lastEdgeContrast).toFixed(3));
 
   // 3. Hard scene-cut single-frame convergence (invert background <-> foreground)
@@ -487,6 +527,9 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   if (staticBackgroundJitterU8 > 3.5) {
     issues.push(`Background temporal RMS jitter (${staticBackgroundJitterU8} u8) > 3.5`);
   }
+  if (temporalGradientError > 0.015) {
+    issues.push(`Temporal Gradient Matching (TGM) error (${temporalGradientError}) > 0.015`);
+  }
   if (silhouetteEdgeRetention < 0.72) {
     issues.push(`Silhouette edge retention (${silhouetteEdgeRetention}) < 0.72`);
   }
@@ -497,6 +540,7 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   let score = 100;
   score -= Math.min(40, maxRayAngularErrorDeg * 40);
   score -= Math.min(25, Math.max(0, staticBackgroundJitterU8 - 1.0) * 6);
+  score -= Math.min(15, Math.max(0, temporalGradientError - 0.006) * 1500);
   if (silhouetteEdgeRetention < 0.72) score -= 20;
   if (sceneCutFirstFrameConvergence < 0.8) score -= 20;
 
@@ -507,6 +551,8 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
     metrics: {
       maxRayAngularErrorDeg: Number(maxRayAngularErrorDeg.toFixed(6)),
       staticBackgroundJitterU8,
+      temporalGradientError,
+      temporalAlignmentError,
       silhouetteEdgeRetention,
       sceneCutFirstFrameConvergence,
     },
@@ -518,11 +564,7 @@ export function evaluateAntiFlickerSmoothness(): EvalCategories['antiFlickerSmoo
   // 1. Test real C0-continuous overlapping GPU depth transitions via computeContinuousTransitionStart
   //    when a new depth map arrives mid-crossfade (at 55ms of a 110ms transition).
   const durationMs = 110;
-  const evalEase = (elapsedMs: number) => {
-    const t = Math.max(0, Math.min(1, elapsedMs / durationMs));
-    const inv = 1 - t;
-    return 1 - inv * inv * inv;
-  };
+  const evalEase = (elapsedMs: number) => evaluateDepthTransitionEase(elapsedMs / durationMs);
   let prevBuf: Uint8Array = new Uint8Array([80]);
   let targetBuf: Uint8Array = new Uint8Array([180]);
   const samples: number[] = [];
@@ -1287,6 +1329,49 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
     (shimmerSrSum / Math.max(1e-3, shimmerBaseSum + shimmerN * 1e-4)).toFixed(4),
   );
 
+  // 3) SGSR-inspired low-end single-pass spatial upscaling check (zero intermediate FBO write/read):
+  //    verifies mobile/low-end GPUs still get crisp acuity gain & zero ringing without Pass-1 FBO cost.
+  const lowEnd1080 = applyLowEndSinglePassSgsrFilter(src480, src480W, src480H, gt1080W, gt1080H, 0.48);
+  const lowEndSinglePassPsnrDeltaDb = Number(
+    (rgbPsnr(lowEnd1080, gt1080) - rgbPsnr(base1080, gt1080)).toFixed(3),
+  );
+  let lowGradSum = 0;
+  let lowOvershoot = 0;
+  for (let y = 2; y < gt1080H - 2; y++) {
+    for (let x = 2; x < gt1080W - 2; x++) {
+      const gxL =
+        -lumaOf(lowEnd1080, gt1080W, x - 1, y - 1) +
+        lumaOf(lowEnd1080, gt1080W, x + 1, y - 1) -
+        2 * lumaOf(lowEnd1080, gt1080W, x - 1, y) +
+        2 * lumaOf(lowEnd1080, gt1080W, x + 1, y) -
+        lumaOf(lowEnd1080, gt1080W, x - 1, y + 1) +
+        lumaOf(lowEnd1080, gt1080W, x + 1, y + 1);
+      const gyL =
+        -lumaOf(lowEnd1080, gt1080W, x - 1, y - 1) -
+        2 * lumaOf(lowEnd1080, gt1080W, x, y - 1) -
+        lumaOf(lowEnd1080, gt1080W, x + 1, y - 1) +
+        lumaOf(lowEnd1080, gt1080W, x - 1, y + 1) +
+        2 * lumaOf(lowEnd1080, gt1080W, x, y + 1) +
+        lumaOf(lowEnd1080, gt1080W, x + 1, y + 1);
+      lowGradSum += Math.hypot(gxL, gyL);
+      let minL = 255;
+      let maxL = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const l = lumaOf(base1080, gt1080W, x + dx, y + dy);
+          if (l < minL) minL = l;
+          if (l > maxL) maxL = l;
+        }
+      }
+      const lL = lumaOf(lowEnd1080, gt1080W, x, y);
+      if (lL < minL - 6 || lL > maxL + 6) {
+        lowOvershoot++;
+      }
+    }
+  }
+  const lowEndSinglePassAcuityGain = Number((lowGradSum / Math.max(1e-3, gradBaseSum)).toFixed(4));
+  const lowEndSinglePassRingingFrac = Number((lowOvershoot / Math.max(1, pxCount)).toFixed(5));
+
   const issues: string[] = [];
   if (psnr720DeltaDb < -0.25) {
     issues.push(`480p->720p PSNR regressed by ${psnr720DeltaDb} dB (< -0.25 dB)`);
@@ -1312,6 +1397,17 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
   if (colorBiasU8 > 0.8) {
     issues.push(`480p->1080p luminance bias (${colorBiasU8} u8) > 0.8`);
   }
+  if (lowEndSinglePassPsnrDeltaDb < 0.1 || lowEndSinglePassAcuityGain < 1.04) {
+    issues.push(
+      `Low-end single-pass SGSR quality too weak ` +
+        `(psnrDelta=${lowEndSinglePassPsnrDeltaDb}dB, acuity=${lowEndSinglePassAcuityGain}x)`,
+    );
+  }
+  if (lowEndSinglePassRingingFrac > 0.002) {
+    issues.push(
+      `Low-end single-pass SGSR ringing (${(lowEndSinglePassRingingFrac * 100).toFixed(2)}%) > 0.2%`,
+    );
+  }
 
   let score = 100;
   if (psnr720DeltaDb < -0.1) score -= Math.min(20, (-psnr720DeltaDb - 0.1) * 40);
@@ -1323,6 +1419,9 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
   if (temporalShimmerRatio > 1.25) score -= Math.min(20, (temporalShimmerRatio - 1.25) * 60);
   score -= Math.min(35, ringingOvershootFrac * 5000);
   score -= Math.min(15, Math.max(0, colorBiasU8 - 0.3) * 20);
+  if (lowEndSinglePassPsnrDeltaDb < 0.1) score -= 12;
+  if (lowEndSinglePassAcuityGain < 1.04) score -= 10;
+  score -= Math.min(15, lowEndSinglePassRingingFrac * 5000);
 
   return {
     name: '480p -> 720p/1080p Upscaling Quality',
@@ -1337,6 +1436,233 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
       temporalShimmerRatio,
       ringingOvershootFrac,
       colorBiasU8,
+      lowEndSinglePassPsnrDeltaDb,
+      lowEndSinglePassAcuityGain,
+      lowEndSinglePassRingingFrac,
+    },
+    issues,
+  };
+}
+
+export function evaluateLowEndDevicePerformance(): EvalCategories['lowEndDevicePerformance'] {
+  const highTier = computeAdaptiveRenderTier({
+    platform: 'linux',
+    hardwareConcurrency: 12,
+    maxTextureSize: 8192,
+  });
+  const lowTier = computeAdaptiveRenderTier({
+    platform: 'android',
+    hardwareConcurrency: 4,
+    maxTextureSize: 4096,
+  });
+  const thermalTier = computeAdaptiveRenderTier({
+    platform: 'linux',
+    hardwareConcurrency: 8,
+    maxTextureSize: 8192,
+    avgFrameMs: 14.5,
+    targetFrameMs: 11.1,
+  });
+  const highRoof = estimateRenderTierRoofline(highTier);
+  const lowRoof = estimateRenderTierRoofline(lowTier);
+
+  const lowEndVramMb = lowRoof.offscreenVramMb;
+  const lowEndTexFetchSavingsRatio = Number(
+    (highRoof.estimatedTexFetchesPerFrameM / Math.max(0.1, lowRoof.estimatedTexFetchesPerFrameM)).toFixed(2),
+  );
+  const lowEndSinglePassSr = lowTier.srPasses === 1;
+  const lowEndLayer1Passes = lowTier.layer1Passes;
+  const thermalDowngradeWorks = thermalTier.tier === 'low' || thermalTier.tier === 'balanced';
+
+  // Measure real CPU full-pipeline latency for a 252x140 live video frame:
+  // extractRgbU8 -> preSharpenRgbaInPlace -> rgbaToNchwFloat32 -> normalizeDepthMap -> unpackDepth16ToFloat32
+  const w = 252;
+  const h = 140;
+  const count = w * h;
+  const rgba = new Uint8ClampedArray(count * 4);
+  const rawDepth = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    rgba[i * 4] = (i * 19) & 0xff;
+    rgba[i * 4 + 1] = (i * 47) & 0xff;
+    rgba[i * 4 + 2] = (i * 83) & 0xff;
+    rgba[i * 4 + 3] = 255;
+    rawDepth[i] = 15 + (i % w > 80 && i % w < 170 ? 75 : 0) + Math.sin(i * 0.07) * 2.5;
+  }
+  const rgbBuf = new Uint8Array(count * 3);
+  const rgbStateBuf = new Uint8Array(count * 3);
+  const nchwBuf = new Float32Array(count * 3);
+  const depthU8Out = new Uint8Array(count);
+  const depth16Out = new Uint8Array(count * 2);
+  const smoothedOut = new Float32Array(count);
+  const unpackedOut = new Float32Array(count);
+
+  let state: TemporalDepthState | null = null;
+  let zeroAllocSteadyState = false;
+  const runNormalizeOnly = (): void => {
+    const res = normalizeDepthMap(rawDepth, w, h, state, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb: rgbBuf,
+      outDepthU8: depthU8Out,
+      outDepth16: depth16Out,
+      outSmoothed: smoothedOut,
+      outRgb: rgbStateBuf,
+    });
+    zeroAllocSteadyState =
+      res.depthU8 === depthU8Out &&
+      res.depth16 === depth16Out &&
+      res.nextState.smoothed === smoothedOut &&
+      res.nextState.rgb === rgbStateBuf;
+    state = res.nextState;
+  };
+  const runOnce = (): void => {
+    extractRgbU8(rgba, w, h, rgbBuf);
+    preSharpenRgbaInPlace(rgba, w, h, 0.25);
+    rgbaToNchwFloat32(rgba, w, h, nchwBuf);
+    runNormalizeOnly();
+    unpackDepth16ToFloat32(depth16Out, unpackedOut);
+  };
+  // Fixed unoptimized textbook 252x140 reference kernel (naive Math.pow/Math.exp S-curve shaping +
+  // separable 2-pass Math.exp RGB-guided bilateral filter) run interleaved on the exact same
+  // CPU/cache/frequency. Comparing production normalizeDepthMap (which additionally computes
+  // quantiles, scene-cut detection, RGB-adaptive EMA, and 8/16-bit quantization) against this
+  // naive reference yields a hardware- and CI-load-independent speedup metric.
+  const refBufA = new Float32Array(count);
+  const refBufB = new Float32Array(count);
+  const runNaiveRef = (): number => {
+    const invD = 1 / (0.048 * 0.048);
+    const invC = 1 / (26 * 26 * 3);
+    for (let i = 0; i < count; i++) {
+      const n = Math.max(0, Math.min(1, (rawDepth[i] - 12) / 80));
+      refBufA[i] = 0.65 * n ** 0.86 + 0.35 / (1 + Math.exp(-(n - 0.5) * 3.5));
+    }
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      refBufB[row] = refBufA[row];
+      refBufB[row + w - 1] = refBufA[row + w - 1];
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x;
+        const c = refBufA[i];
+        const l = refBufA[i - 1];
+        const r = refBufA[i + 1];
+        const oC = i * 3;
+        const drL = rgbBuf[oC - 3] - rgbBuf[oC];
+        const dgL = rgbBuf[oC - 2] - rgbBuf[oC + 1];
+        const dbL = rgbBuf[oC - 1] - rgbBuf[oC + 2];
+        const drR = rgbBuf[oC + 3] - rgbBuf[oC];
+        const dgR = rgbBuf[oC + 4] - rgbBuf[oC + 1];
+        const dbR = rgbBuf[oC + 5] - rgbBuf[oC + 2];
+        const wl = Math.exp(-((l - c) * (l - c)) * invD - (drL * drL + dgL * dgL + dbL * dbL) * invC);
+        const wr = Math.exp(-((r - c) * (r - c)) * invD - (drR * drR + dgR * dgR + dbR * dbR) * invC);
+        refBufB[i] = (c * 2 + l * wl + r * wr) / (2 + wl + wr);
+      }
+    }
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = row + x;
+        const c = refBufB[i];
+        const u = refBufB[i - w];
+        const d = refBufB[i + w];
+        const oC = i * 3;
+        const oU = (i - w) * 3;
+        const oD = (i + w) * 3;
+        const drU = rgbBuf[oU] - rgbBuf[oC];
+        const dgU = rgbBuf[oU + 1] - rgbBuf[oC + 1];
+        const dbU = rgbBuf[oU + 2] - rgbBuf[oC + 2];
+        const drD = rgbBuf[oD] - rgbBuf[oC];
+        const dgD = rgbBuf[oD + 1] - rgbBuf[oC + 1];
+        const dbD = rgbBuf[oD + 2] - rgbBuf[oC + 2];
+        const wu = Math.exp(-((u - c) * (u - c)) * invD - (drU * drU + dgU * dgU + dbU * dbU) * invC);
+        const wd = Math.exp(-((d - c) * (d - c)) * invD - (drD * drD + dgD * dgD + dbD * dbD) * invC);
+        refBufA[i] = (c * 2 + u * wu + d * wd) / (2 + wu + wd);
+      }
+    }
+    return refBufA[count >> 1];
+  };
+
+  // Warm up V8 TurboFan cleanly for both kernels before timing interleaved pairs.
+  for (let i = 0; i < 16; i++) {
+    runOnce();
+    runNaiveRef();
+  }
+  const pipeSamples: number[] = [];
+  const speedupSamples: number[] = [];
+  let refSink = 0;
+  for (let i = 0; i < 15; i++) {
+    const t0 = performance.now();
+    runOnce();
+    pipeSamples.push(Math.max(0.001, performance.now() - t0));
+    const tNorm0 = performance.now();
+    runNormalizeOnly();
+    const normMs = Math.max(0.001, performance.now() - tNorm0);
+    const tRef0 = performance.now();
+    refSink += runNaiveRef();
+    const refMs = Math.max(0.001, performance.now() - tRef0);
+    speedupSamples.push(refMs / normMs);
+  }
+  if (refSink === Number.NEGATIVE_INFINITY) {
+    throw new Error('unreachable');
+  }
+  pipeSamples.sort((a, b) => a - b);
+  speedupSamples.sort((a, b) => a - b);
+  const cpuPipelineMs252 = Number(pipeSamples[Math.floor(pipeSamples.length * 0.5)].toFixed(3));
+  const cpuSpeedupVsNaiveRef = Number(speedupSamples[Math.floor(speedupSamples.length * 0.5)].toFixed(2));
+
+  const issues: string[] = [];
+  if (cpuSpeedupVsNaiveRef < 1.8) {
+    issues.push(
+      `252x140 CPU depth pipeline speedup vs naive ref too low (${cpuSpeedupVsNaiveRef}x < 1.8x; ` +
+        `${cpuPipelineMs252} ms)`,
+    );
+  }
+  if (!zeroAllocSteadyState) {
+    issues.push(
+      'normalizeDepthMap allocates fresh TypedArrays every frame instead of reusing output buffers',
+    );
+  }
+  if (lowEndVramMb > 5.0) {
+    issues.push(`Low-end offscreen VRAM footprint (${lowEndVramMb} MB) exceeds 5.0 MB budget`);
+  }
+  if (lowEndTexFetchSavingsRatio < 2.0) {
+    issues.push(`Low-end GPU texture-fetch reduction (${lowEndTexFetchSavingsRatio}x) < 2.0x`);
+  }
+  if (!lowEndSinglePassSr) {
+    issues.push('Low-end tier still runs 2-pass SR FBO instead of single-pass mobile upscaling');
+  }
+  if (lowEndLayer1Passes > 1) {
+    issues.push('Low-end tier still runs 2-pass Layer 1 instead of 1-pass mobile silhouette draw');
+  }
+  if (!thermalDowngradeWorks) {
+    issues.push('Dynamic frame-time thermal downgrade failed to step down tier when exceeding budget');
+  }
+
+  let score = 100;
+  if (cpuSpeedupVsNaiveRef < 2.2) {
+    score -= Math.min(25, (2.2 - cpuSpeedupVsNaiveRef) * 30);
+  }
+  if (!zeroAllocSteadyState) score -= 18;
+  score -= Math.min(20, Math.max(0, lowEndVramMb - 4.5) * 4);
+  if (lowEndTexFetchSavingsRatio < 2.0) {
+    score -= Math.min(20, (2.0 - lowEndTexFetchSavingsRatio) * 20);
+  }
+  if (!lowEndSinglePassSr) score -= 12;
+  if (lowEndLayer1Passes > 1) score -= 10;
+  if (!thermalDowngradeWorks) score -= 10;
+
+  return {
+    name: 'Low-End Device & Real-Time Performance Budget',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      cpuPipelineMs252,
+      cpuSpeedupVsNaiveRef,
+      zeroAllocSteadyState,
+      lowEndVramMb,
+      lowEndTexFetchSavingsRatio,
+      lowEndSinglePassSr,
+      lowEndLayer1Passes,
+      thermalDowngradeWorks,
     },
     issues,
   };
@@ -1351,16 +1677,18 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const xrMaxResolutionUtilization = evaluateXrMaxResolutionUtilization();
   const silhouetteAntiAliasing = evaluateSilhouetteAntiAliasing();
   const videoUpscalingQuality = evaluateVideoUpscalingQuality();
+  const lowEndDevicePerformance = evaluateLowEndDevicePerformance();
 
   const weighted =
-    stereoPopAndDepth.score * 0.22 +
-    silhouetteAntiAliasing.score * 0.14 +
-    antiWavingAndTemporalStability.score * 0.18 +
-    antiFlickerSmoothness.score * 0.1 +
-    hudLegibilityAndLayout.score * 0.1 +
-    spatialAudioFidelity.score * 0.08 +
-    xrMaxResolutionUtilization.score * 0.08 +
-    videoUpscalingQuality.score * 0.1;
+    stereoPopAndDepth.score * 0.18 +
+    silhouetteAntiAliasing.score * 0.12 +
+    antiWavingAndTemporalStability.score * 0.15 +
+    antiFlickerSmoothness.score * 0.09 +
+    hudLegibilityAndLayout.score * 0.08 +
+    spatialAudioFidelity.score * 0.06 +
+    xrMaxResolutionUtilization.score * 0.07 +
+    videoUpscalingQuality.score * 0.11 +
+    lowEndDevicePerformance.score * 0.14;
   const overallScore = clampScore(weighted);
   const allPassed =
     stereoPopAndDepth.passed &&
@@ -1370,7 +1698,8 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
     hudLegibilityAndLayout.passed &&
     spatialAudioFidelity.passed &&
     xrMaxResolutionUtilization.passed &&
-    videoUpscalingQuality.passed;
+    videoUpscalingQuality.passed &&
+    lowEndDevicePerformance.passed;
 
   const grade: SpatializerEvaluationReport['grade'] =
     overallScore >= 97
@@ -1396,6 +1725,7 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
       spatialAudioFidelity,
       xrMaxResolutionUtilization,
       videoUpscalingQuality,
+      lowEndDevicePerformance,
     },
   };
 }

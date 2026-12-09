@@ -32,6 +32,7 @@
     "bench:models": "node tests/bench/depth_model_bench.mjs",
     "bench:sr:setup": "node scripts/setup-sr-benchmark-models.mjs",
     "bench:sr": "node tests/bench/video_sr_bench.mjs",
+    "bench:rsi": "node tests/bench/rsi_perf_bench.mjs",
     "verify-model": "node tests/verify_onnx_model.mjs"
   },
   "dependencies": {

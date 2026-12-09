@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeAdaptiveRenderTier,
   computeOptimalMeshGrid,
   computeSafeXrScaleFactor,
   detectPlatformKind,
+  estimateRenderTierRoofline,
   selectPreferredXrMode,
 } from '../src/shared/platform_compat';
 
@@ -55,5 +57,65 @@ describe('computeSafeXrScaleFactor & computeOptimalMeshGrid', () => {
     expect(computeOptimalMeshGrid('linux', 4)).toEqual({ cols: 128, rows: 72 });
     expect(computeOptimalMeshGrid('linux', 8, 4096)).toEqual({ cols: 128, rows: 72 });
     expect(computeOptimalMeshGrid('windows', 12, 8192)).toEqual({ cols: 192, rows: 108 });
+  });
+});
+
+describe('computeAdaptiveRenderTier & estimateRenderTierRoofline', () => {
+  it('selects high, balanced, and low tiers cleanly and downgrades under thermal load', () => {
+    const high = computeAdaptiveRenderTier({
+      platform: 'linux',
+      hardwareConcurrency: 12,
+      maxTextureSize: 16384,
+    });
+    expect(high.tier).toBe('high');
+    expect(high.srPasses).toBe(2);
+    expect(high.layer1Passes).toBe(2);
+    expect(high.guidedFboW).toBe(1024);
+
+    const balanced = computeAdaptiveRenderTier({
+      platform: 'linux',
+      hardwareConcurrency: 6,
+      maxTextureSize: 8192,
+    });
+    expect(balanced.tier).toBe('balanced');
+    expect(balanced.srPasses).toBe(2);
+    expect(balanced.layer1Passes).toBe(1);
+
+    const mildThermal = computeAdaptiveRenderTier({
+      platform: 'linux',
+      hardwareConcurrency: 12,
+      maxTextureSize: 16384,
+      avgFrameMs: 12.5,
+      targetFrameMs: 11.1,
+    });
+    expect(mildThermal.tier).toBe('balanced');
+
+    const low = computeAdaptiveRenderTier({
+      platform: 'android',
+      hardwareConcurrency: 4,
+      maxTextureSize: 4096,
+    });
+    expect(low.tier).toBe('low');
+    expect(low.srPasses).toBe(1);
+    expect(low.layer1Passes).toBe(1);
+    expect(low.rgssTaps).toBe(4);
+    expect(low.guidedFboW).toBe(512);
+    expect(low.inpaintFboW).toBe(256);
+
+    const thermal = computeAdaptiveRenderTier({
+      platform: 'linux',
+      hardwareConcurrency: 12,
+      maxTextureSize: 16384,
+      avgFrameMs: 22,
+      targetFrameMs: 11.1,
+    });
+    expect(thermal.tier).toBe('low');
+
+    const highRoof = estimateRenderTierRoofline(high);
+    const lowRoof = estimateRenderTierRoofline(low);
+    expect(lowRoof.offscreenVramMb).toBeLessThan(highRoof.offscreenVramMb / 4);
+    expect(
+      highRoof.estimatedTexFetchesPerFrameM / lowRoof.estimatedTexFetchesPerFrameM,
+    ).toBeGreaterThanOrEqual(2.0);
   });
 });

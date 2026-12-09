@@ -109,6 +109,10 @@ interface MultiFrameVideoState {
 
 const temporalStates = new Map<string, TemporalDepthState>();
 const multiFrameStates = new Map<string, MultiFrameVideoState>();
+const sessionDepthScratch = new Map<
+  string,
+  { pixelCount: number; u8: Uint8Array; u16: Uint8Array; smoothed: Float32Array; rgb: Uint8Array }
+>();
 const inFlightSessions = new Set<string>();
 const MAX_STATIC_DEPTH_CACHE_ENTRIES = 32;
 const staticDepthCache = new Map<
@@ -210,6 +214,7 @@ async function getSession(
   loadedDepthKey = sessionKey;
   staticDepthCache.clear();
   temporalStates.clear();
+  sessionDepthScratch.clear();
   multiFrameStates.clear();
   modelStatus = {
     state: 'downloading',
@@ -663,6 +668,17 @@ async function runDepthInference(
             ? convertLinearDepthToDisparity(rawModelOutput, pixelCount, undefined, floorState, validMask)
             : rawModelOutput;
         const emaAlpha = isVideo ? (payload.comfortMode === false ? 0.32 : 0.24) : 0;
+        let outReuse = sessionDepthScratch.get(sessionId);
+        if (isVideo && (!outReuse || outReuse.pixelCount !== pixelCount)) {
+          outReuse = {
+            pixelCount,
+            u8: new Uint8Array(pixelCount),
+            u16: new Uint8Array(pixelCount * 2),
+            smoothed: new Float32Array(pixelCount),
+            rgb: new Uint8Array(pixelCount * 3),
+          };
+          sessionDepthScratch.set(sessionId, outReuse);
+        }
         const normSpan = traceStart('AS:ort.normalizeDepth', 'AutoSpatializer: Inference');
         const norm = normalizeDepthMap(rawDisparity, width, height, prevState, emaAlpha, {
           enhanceSubjects: true,
@@ -670,6 +686,10 @@ async function runDepthInference(
           spatialSmooth: isVideo,
           rgb: curRgb,
           floorZ: floorState.outFloorZ,
+          outDepthU8: isVideo ? outReuse?.u8 : undefined,
+          outDepth16: isVideo ? outReuse?.u16 : undefined,
+          outSmoothed: isVideo ? outReuse?.smoothed : undefined,
+          outRgb: isVideo ? outReuse?.rgb : undefined,
         });
         traceEnd(normSpan);
         depthU8 = norm.depthU8;
@@ -1310,6 +1330,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     srSessionPromise = null;
     loadedSrKey = null;
     temporalStates.clear();
+    sessionDepthScratch.clear();
     multiFrameStates.clear();
     staticDepthCache.clear();
     staticSrCache.clear();
@@ -1324,6 +1345,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'RELEASE_SESSION') {
     const sid = String(message.sessionId ?? '');
     temporalStates.delete(sid);
+    sessionDepthScratch.delete(sid);
     multiFrameStates.delete(sid);
     sendResponse({ ok: true });
     return false;

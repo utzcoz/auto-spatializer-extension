@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/shared/spatial_eval';
 
 describe('Objective Spatializer Evaluation System', () => {
-  it('passes all 8 quantitative quality gates with overall score >= 90', () => {
+  it('passes all 9 quantitative quality & performance gates with overall score >= 95', () => {
     const report = evaluateSpatializerObjective();
     console.log(formatEvaluationSummary(report));
 
     expect(report.passed).toBe(true);
-    expect(report.overallScore).toBeGreaterThanOrEqual(90);
+    expect(report.overallScore).toBeGreaterThanOrEqual(95);
 
     // 1. Clinical zero-dizziness two-layer pop-out, <=1.1° fusion span, near-zero VAC & 68°x48° FOV
     const stereo = report.categories.stereoPopAndDepth;
@@ -32,11 +32,13 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(stereo.metrics.narrowHmdClampedFovHDeg).toBeLessThanOrEqual(66);
     expect(stereo.metrics.hudClearsScreen).toBe(true);
 
-    // 2. Zero monocular waving & high temporal stability
+    // 2. Zero monocular waving & high temporal stability (including Video Depth Anything TGM/TAE)
     const antiWave = report.categories.antiWavingAndTemporalStability;
     expect(antiWave.passed).toBe(true);
     expect(antiWave.metrics.maxRayAngularErrorDeg).toBeLessThan(0.001);
-    expect(antiWave.metrics.staticBackgroundJitterU8).toBeLessThan(3.5);
+    expect(antiWave.metrics.staticBackgroundJitterU8).toBeLessThan(1.5);
+    expect(antiWave.metrics.temporalGradientError).toBeLessThan(0.003);
+    expect(antiWave.metrics.temporalAlignmentError).toBeLessThan(0.006);
     expect(antiWave.metrics.sceneCutFirstFrameConvergence).toBeGreaterThanOrEqual(0.8);
 
     // 3. Monotonic flicker-free overlapping transitions, NaN-safe RCAS & smooth-pan EMA stability
@@ -77,7 +79,7 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(aa.metrics.maxSinglePixelAlphaStep).toBeLessThanOrEqual(0.62);
     expect(aa.metrics.intermediateAaSamples).toBeGreaterThanOrEqual(2);
 
-    // 8. 480p -> 720p/1080p upscaling quality & strict anti-ringing fidelity
+    // 8. 480p -> 720p/1080p upscaling quality, strict anti-ringing & low-end SGSR fidelity
     const up = report.categories.videoUpscalingQuality;
     expect(up.passed).toBe(true);
     expect(up.metrics.psnr720DeltaDb).toBeGreaterThanOrEqual(-0.25);
@@ -85,5 +87,19 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(up.metrics.acuityGain1080).toBeGreaterThanOrEqual(1.04);
     expect(up.metrics.ringingOvershootFrac).toBeLessThanOrEqual(0.005);
     expect(up.metrics.colorBiasU8).toBeLessThanOrEqual(0.8);
+    expect(up.metrics.lowEndSinglePassPsnrDeltaDb).toBeGreaterThanOrEqual(0.3);
+    expect(up.metrics.lowEndSinglePassAcuityGain).toBeGreaterThanOrEqual(1.04);
+    expect(up.metrics.lowEndSinglePassRingingFrac).toBeLessThanOrEqual(0.002);
+
+    // 9. Low-end device CPU, memory & tile-GPU real-time budget
+    const lowEnd = report.categories.lowEndDevicePerformance;
+    expect(lowEnd.passed).toBe(true);
+    expect(lowEnd.metrics.cpuSpeedupVsNaiveRef).toBeGreaterThanOrEqual(1.35);
+    expect(lowEnd.metrics.zeroAllocSteadyState).toBe(true);
+    expect(lowEnd.metrics.lowEndVramMb).toBeLessThanOrEqual(5.0);
+    expect(lowEnd.metrics.lowEndTexFetchSavingsRatio).toBeGreaterThanOrEqual(1.8);
+    expect(lowEnd.metrics.lowEndSinglePassSr).toBe(true);
+    expect(lowEnd.metrics.lowEndLayer1Passes).toBe(1);
+    expect(lowEnd.metrics.thermalDowngradeWorks).toBe(true);
   });
 });
