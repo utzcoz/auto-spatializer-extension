@@ -19,6 +19,7 @@ import {
   applyLowEndSinglePassSgsrFilter,
   computeContinuousTransitionStart,
   computeJacobianUvDepthSlope,
+  computeLayer1VertexDepth,
   computePanelCanvasSize,
   computeRcasLobe,
   computeRgssSilhouetteCoverage,
@@ -153,6 +154,16 @@ export interface SpatializerEvaluationReport {
       personIntraBodyStereoArcmin: number;
       personUpperSlopeRetention: number;
       autoTunerPreservesPopFocus: boolean;
+    }>;
+    geometricDistortionFidelity: EvalCategoryResult<{
+      disparityNonlinearityRatio: number;
+      maxPlanarLineBendDeg: number;
+      minBinocularJacobianStationary: number;
+      minBinocularJacobianHeadSway: number;
+      maxBorderFoldSlope: number;
+      interiorSlopeFalseLiftError: number;
+      ring1BgSupportLift: number;
+      normalizePlanarRmsError: number;
     }>;
   };
 }
@@ -1849,10 +1860,10 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
         'looks cardboard-flat',
     );
   }
-  if (personCheekToNoseMeters < 0.12) {
+  if (personCheekToNoseMeters < 0.095 || personCheekToNoseMeters > 0.16) {
     issues.push(
-      `Person cheek-to-nose sculptural relief (${personCheekToNoseMeters.toFixed(3)}m < 0.12m) ` +
-        'is too plain',
+      `Person cheek-to-nose sculptural relief (${personCheekToNoseMeters.toFixed(3)}m) ` +
+        'outside [0.095, 0.160]m natural anatomical zone',
     );
   }
   if (personIntraBodyStereoArcmin < 11.0 || personIntraBodyStereoArcmin > 42.0) {
@@ -1877,7 +1888,8 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
   score -= Math.min(20, Math.max(0, 0.48 - mediumShotTorsoPopMeters) * 70);
   score -= Math.min(15, Math.max(0, 0.72 - mediumShotHeadPopMeters) * 50);
   score -= Math.min(20, Math.max(0, 0.34 - personBodyToFaceVolumeMeters) * 80);
-  score -= Math.min(18, Math.max(0, 0.12 - personCheekToNoseMeters) * 180);
+  score -= Math.min(18, Math.max(0, 0.095 - personCheekToNoseMeters) * 200);
+  score -= Math.min(15, Math.max(0, personCheekToNoseMeters - 0.16) * 180);
   if (personIntraBodyStereoArcmin < 11.0) {
     score -= Math.min(18, (11.0 - personIntraBodyStereoArcmin) * 3.5);
   }
@@ -1904,6 +1916,251 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
   };
 }
 
+/**
+ * Gate 11: Geometric Distortion & Stereo Linearity.
+ * Measures real optical/geometric warping visible in binocular VR headsets:
+ * 1. Foreground disparity linearity (`maxSlope / minSlope` of `1/|z(d)|` — catches convex
+ *    quadratic ballooning / Pinocchio warping on faces & tilted surfaces).
+ * 2. Binocular straight-line bending (`maxPlanarLineBendDeg`) on tilted 3D planes viewed
+ *    from left/right eyes (`±IPD/2` — catches screen curvature & nonlinear disparity bowing).
+ * 3. Binocular Jacobian stretch & fold-over safety (`J_x(e) = 1 - e * D * d(invZ)/dx`)
+ *    across realistic soft `3.5%`-wide depth transitions at stationary IPD (`0.032 m`) and
+ *    gentle head sway (`0.08 m`, must stay strictly positive with zero rubber-sheet fold-over).
+ * 4. Frame-border edge-feather crease slope (`|dz/dy|`, `|dz/dx|`) inside visible video
+ *    (`u, v in [0.05..0.95]`), preventing violent funnel-bend distortion on torsos/walls.
+ * 5. Layer 1 vertex cliff-lift fidelity: zero false bloating on smooth continuous foreground
+ *    slopes (`isRealFg = true`) while Ring-1 background support still lifts cleanly.
+ * 6. Depth-normalization planar S-curve RMS error (`normalizeDepthMap` on linear ramp).
+ */
+type GeometricDistortionResult = SpatializerEvaluationReport['categories']['geometricDistortionFidelity'];
+
+export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult {
+  const dist = DEFAULT_SETTINGS.screenDistance;
+  const preset = DEFAULT_SETTINGS.depthPreset;
+  const cfg = getDepthPresetConfig(preset);
+  const bounds = applyVrComfortBounds({
+    depthScale: DEFAULT_SETTINGS.depthScale,
+    convergence: DEFAULT_SETTINGS.convergence,
+    curvature: DEFAULT_SETTINGS.curvature,
+    comfortMode: DEFAULT_SETTINGS.comfortMode,
+  });
+  const screenSize = computeComfortableScreenSize(16 / 9, dist);
+  const effectiveDepth = computeXrEffectiveDepthScale(
+    bounds.depthScale,
+    dist,
+    preset,
+    DEFAULT_SETTINGS.comfortMode,
+  );
+
+  const projectAt = (u: number, v: number, rawDepth: number) =>
+    projectSpatialVertex({
+      u,
+      v,
+      rawDepth,
+      screenWidth: screenSize.width,
+      screenHeight: screenSize.height,
+      screenDistance: dist,
+      depthScale: effectiveDepth,
+      convergence: bounds.convergence,
+      curvature: bounds.curvature,
+      popOutScale: bounds.popOutScale,
+      edgeFeather: bounds.edgeFeather,
+      depthContrast: cfg.depthContrast,
+    });
+
+  // 1. Foreground disparity linearity: sample d(invZ)/dd across foreground [convergence+0.05..0.98]
+  const fgStart = Math.min(0.8, bounds.convergence + 0.05);
+  const fgSteps = 12;
+  let minFgSlope = Infinity;
+  let maxFgSlope = 0;
+  for (let i = 0; i < fgSteps; i++) {
+    const d0 = fgStart + (i / fgSteps) * (0.98 - fgStart);
+    const d1 = fgStart + ((i + 1) / fgSteps) * (0.98 - fgStart);
+    const inv0 = -1 / projectAt(0.5, 0.5, d0).z;
+    const inv1 = -1 / projectAt(0.5, 0.5, d1).z;
+    const slope = (inv1 - inv0) / Math.max(1e-5, d1 - d0);
+    if (slope > 0) {
+      minFgSlope = Math.min(minFgSlope, slope);
+      maxFgSlope = Math.max(maxFgSlope, slope);
+    }
+  }
+  const disparityNonlinearityRatio = Number(
+    (minFgSlope > 1e-6 && Number.isFinite(minFgSlope) ? maxFgSlope / minFgSlope : 99).toFixed(3),
+  );
+
+  // 2. Binocular straight-line bending on tilted 3D planes (horizontal & vertical lines from L/R eyes)
+  const measureLineBendDeg = (pts: Array<{ x: number; y: number; z: number }>, eyeX: number) => {
+    const proj2d = pts.map((p) => {
+      const dz = Math.max(0.25, -p.z);
+      return { ax: (p.x - eyeX) / dz, ay: p.y / dz };
+    });
+    const a = proj2d[0];
+    const b = proj2d[proj2d.length - 1];
+    const vx = b.ax - a.ax;
+    const vy = b.ay - a.ay;
+    const vLen = Math.max(1e-6, Math.hypot(vx, vy));
+    let maxDevRad = 0;
+    for (let i = 1; i < proj2d.length - 1; i++) {
+      const px = proj2d[i].ax - a.ax;
+      const py = proj2d[i].ay - a.ay;
+      const perp = Math.abs(px * vy - py * vx) / vLen;
+      maxDevRad = Math.max(maxDevRad, perp);
+    }
+    return (maxDevRad * 180) / Math.PI;
+  };
+
+  const horizPlanePts = [];
+  const vertPlanePts = [];
+  for (let i = 0; i <= 16; i++) {
+    const t = i / 16;
+    const u = 0.12 + t * 0.76;
+    const v = 0.12 + t * 0.76;
+    const dTilted = 0.32 + t * 0.62;
+    horizPlanePts.push(projectAt(u, 0.35, dTilted));
+    vertPlanePts.push(projectAt(0.35, v, dTilted));
+  }
+  const halfIpd = HUMAN_IPD_METERS * 0.5;
+  const maxPlanarLineBendDeg = Number(
+    Math.max(
+      measureLineBendDeg(horizPlanePts, -halfIpd),
+      measureLineBendDeg(horizPlanePts, halfIpd),
+      measureLineBendDeg(vertPlanePts, -halfIpd),
+      measureLineBendDeg(vertPlanePts, halfIpd),
+    ).toFixed(4),
+  );
+
+  // 3. Binocular Jacobian horizontal stretch & head-sway fold-over safety across realistic
+  //    2.4%-wide (~6 ViT depth texels) soft depth transition:
+  //    J_x(e) = 1 - e * D * d(invZ)/dx. Negative J_x means literal back-facing rubber-sheet fold-over!
+  const rampDu = 0.024;
+  const rampDxMeters = rampDu * screenSize.width;
+  const invZLow = -1 / projectAt(0.48, 0.5, 0.15).z;
+  const invZHigh = -1 / projectAt(0.48 + rampDu, 0.5, 0.95).z;
+  const dInvZdx = Math.abs(invZHigh - invZLow) / rampDxMeters;
+  const minBinocularJacobianStationary = Number((1 - halfIpd * dist * dInvZdx).toFixed(3));
+  const minBinocularJacobianHeadSway = Number((1 - 0.08 * dist * dInvZdx).toFixed(3));
+
+  // 4. Visible frame-border edge-feather crease slope (|dz/dy| and |dz/dx| across visible [0.03..0.97])
+  let maxBorderFoldSlope = 0;
+  const probeBorderSlope = (vertical: boolean) => {
+    const steps = 48;
+    const spanMeters = vertical ? screenSize.height : screenSize.width;
+    let prevPos = 0.03;
+    let prevZ = vertical ? projectAt(0.5, prevPos, 0.92).z : projectAt(prevPos, 0.5, 0.92).z;
+    for (let i = 1; i <= steps; i++) {
+      const curPos = 0.03 + (i / steps) * 0.94;
+      const curZ = vertical ? projectAt(0.5, curPos, 0.92).z : projectAt(curPos, 0.5, 0.92).z;
+      const slope = Math.abs(curZ - prevZ) / Math.max(1e-5, (curPos - prevPos) * spanMeters);
+      maxBorderFoldSlope = Math.max(maxBorderFoldSlope, slope);
+      prevPos = curPos;
+      prevZ = curZ;
+    }
+  };
+  probeBorderSlope(true);
+  probeBorderSlope(false);
+  maxBorderFoldSlope = Number(maxBorderFoldSlope.toFixed(3));
+
+  // 5. Layer 1 vertex cliff-lift fidelity: smooth interior foreground slope vs Ring-1 background cliff
+  const smoothSlopeVert = computeLayer1VertexDepth(0.7, 0.45, 0.8);
+  const interiorSlopeFalseLiftError = Number(Math.abs(smoothSlopeVert.rawDepth - 0.7).toFixed(4));
+  const ring1BgVert = computeLayer1VertexDepth(0.25, 0.25, 0.85);
+  const ring1BgSupportLift = Number(ring1BgVert.cliffLift.toFixed(3));
+
+  // 6. Depth-normalization planar S-curve RMS distortion on a linear ramp (raw 10..90)
+  const rw = 64;
+  const rh = 32;
+  const rawRamp = new Float32Array(rw * rh);
+  for (let y = 0; y < rh; y++) {
+    for (let x = 0; x < rw; x++) {
+      rawRamp[y * rw + x] = 10 + (x / (rw - 1)) * 80;
+    }
+  }
+  const normRamp = normalizeDepthMap(rawRamp, rw, rh, null, 0, {
+    enhanceSubjects: true,
+    motionAdaptive: false,
+    spatialSmooth: false,
+  });
+  let rampErrSq = 0;
+  let rampCnt = 0;
+  for (let x = 4; x < rw - 4; x++) {
+    const expected = x / (rw - 1);
+    const actual = normRamp.nextState.smoothed[16 * rw + x];
+    const diff = actual - expected;
+    rampErrSq += diff * diff;
+    rampCnt++;
+  }
+  const normalizePlanarRmsError = Number(Math.sqrt(rampErrSq / Math.max(1, rampCnt)).toFixed(4));
+
+  const issues: string[] = [];
+  if (disparityNonlinearityRatio > 1.18) {
+    issues.push(
+      `Foreground disparity nonlinearity ratio (${disparityNonlinearityRatio} > 1.18 — ballooning/warping)`,
+    );
+  }
+  if (maxPlanarLineBendDeg > 0.14) {
+    issues.push(
+      `Straight-line binocular bend (${maxPlanarLineBendDeg} deg > 0.14 deg — curved walls/horizons)`,
+    );
+  }
+  if (minBinocularJacobianStationary < 0.78) {
+    issues.push(
+      `Stationary binocular Jacobian (${minBinocularJacobianStationary} < 0.78 — >22% eye stretch/squash)`,
+    );
+  }
+  if (minBinocularJacobianHeadSway < 0.45) {
+    issues.push(
+      `Head-sway binocular Jacobian (${minBinocularJacobianHeadSway} < 0.45 — rubber-sheet fold-over risk)`,
+    );
+  }
+  if (maxBorderFoldSlope > 4.2) {
+    issues.push(
+      `Visible border edge-feather crease slope (${maxBorderFoldSlope} m/m > 4.2 — frame-edge funnel bend)`,
+    );
+  }
+  if (interiorSlopeFalseLiftError > 0.002) {
+    issues.push(
+      `Layer 1 interior slope falsely cliff-lifted by ${interiorSlopeFalseLiftError} (surface terracing)`,
+    );
+  }
+  if (ring1BgSupportLift < 0.95) {
+    issues.push(`Ring-1 background silhouette support lift (${ring1BgSupportLift} < 0.95)`);
+  }
+  if (normalizePlanarRmsError > 0.025) {
+    issues.push(
+      `Depth normalization planar S-curve RMS error (${normalizePlanarRmsError} > 0.025 — bowed planes)`,
+    );
+  }
+
+  let score = 100;
+  score -= Math.min(22, Math.max(0, disparityNonlinearityRatio - 1.18) * 55);
+  score -= Math.min(18, Math.max(0, maxPlanarLineBendDeg - 0.14) * 75);
+  score -= Math.min(18, Math.max(0, 0.78 - minBinocularJacobianStationary) * 110);
+  score -= Math.min(18, Math.max(0, 0.45 - minBinocularJacobianHeadSway) * 55);
+  score -= Math.min(18, Math.max(0, maxBorderFoldSlope - 4.2) * 3.5);
+  if (interiorSlopeFalseLiftError > 0.002) {
+    score -= Math.min(18, interiorSlopeFalseLiftError * 300);
+  }
+  if (ring1BgSupportLift < 0.95) score -= 12;
+  score -= Math.min(15, Math.max(0, normalizePlanarRmsError - 0.025) * 400);
+
+  return {
+    name: 'Geometric Distortion & Stereo Linearity',
+    score: clampScore(score),
+    passed: issues.length === 0,
+    metrics: {
+      disparityNonlinearityRatio,
+      maxPlanarLineBendDeg,
+      minBinocularJacobianStationary,
+      minBinocularJacobianHeadSway,
+      maxBorderFoldSlope,
+      interiorSlopeFalseLiftError,
+      ring1BgSupportLift,
+      normalizePlanarRmsError,
+    },
+    issues,
+  };
+}
+
 export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const stereoPopAndDepth = evaluateStereoPopAndDepth();
   const antiWavingAndTemporalStability = evaluateAntiWavingAndTemporalStability();
@@ -1915,22 +2172,25 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const videoUpscalingQuality = evaluateVideoUpscalingQuality();
   const lowEndDevicePerformance = evaluateLowEndDevicePerformance();
   const peopleInVideo3dFidelity = evaluatePeopleInVideo3dFidelity();
+  const geometricDistortionFidelity = evaluateGeometricDistortionFidelity();
 
   const weighted =
-    stereoPopAndDepth.score * 0.14 +
-    peopleInVideo3dFidelity.score * 0.14 +
-    silhouetteAntiAliasing.score * 0.11 +
-    antiWavingAndTemporalStability.score * 0.13 +
-    antiFlickerSmoothness.score * 0.08 +
-    hudLegibilityAndLayout.score * 0.07 +
+    stereoPopAndDepth.score * 0.12 +
+    peopleInVideo3dFidelity.score * 0.12 +
+    geometricDistortionFidelity.score * 0.14 +
+    silhouetteAntiAliasing.score * 0.1 +
+    antiWavingAndTemporalStability.score * 0.11 +
+    antiFlickerSmoothness.score * 0.07 +
+    hudLegibilityAndLayout.score * 0.06 +
     spatialAudioFidelity.score * 0.05 +
-    xrMaxResolutionUtilization.score * 0.06 +
-    videoUpscalingQuality.score * 0.1 +
-    lowEndDevicePerformance.score * 0.12;
+    xrMaxResolutionUtilization.score * 0.05 +
+    videoUpscalingQuality.score * 0.08 +
+    lowEndDevicePerformance.score * 0.1;
   const overallScore = clampScore(weighted);
   const allPassed =
     stereoPopAndDepth.passed &&
     peopleInVideo3dFidelity.passed &&
+    geometricDistortionFidelity.passed &&
     silhouetteAntiAliasing.passed &&
     antiWavingAndTemporalStability.passed &&
     antiFlickerSmoothness.passed &&
@@ -1958,6 +2218,7 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
     categories: {
       stereoPopAndDepth,
       peopleInVideo3dFidelity,
+      geometricDistortionFidelity,
       silhouetteAntiAliasing,
       antiWavingAndTemporalStability,
       antiFlickerSmoothness,

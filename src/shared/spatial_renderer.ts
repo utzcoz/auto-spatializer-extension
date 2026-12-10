@@ -715,6 +715,31 @@ export function shouldAcceptCliffNeighbor(
 }
 
 /**
+ * Exact TypeScript mirror of `SCREEN_VERT`'s Layer 1 foreground/support vertex depth
+ * calculation. Used by Gate 11 (`geometricDistortionFidelity`) to verify that real
+ * continuous foreground slopes (`isRealFg`) NEVER suffer false upward cliff-lifting
+ * (bloating/terracing) while Ring-1 background support vertices still lift cleanly.
+ */
+export function computeLayer1VertexDepth(
+  selfDepth: number,
+  selfBg: number,
+  maxAcceptedNbrDepth: number,
+): { rawDepth: number; isRealFg: boolean; cliffLift: number } {
+  const smoothstep01 = (e0: number, e1: number, x: number) => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+  const fgDepthDelta = selfDepth - selfBg;
+  const isBgSide = fgDepthDelta < 0.08;
+  const cliffDrop = Math.max(0, maxAcceptedNbrDepth - selfDepth);
+  const cliffLift = smoothstep01(0.08, 0.18, cliffDrop);
+  const isRealFg = !isBgSide && fgDepthDelta >= cliffDrop;
+  const effectiveLift = isRealFg ? 0 : cliffLift;
+  const rawDepth = selfDepth + (maxAcceptedNbrDepth - selfDepth) * effectiveLift;
+  return { rawDepth, isRealFg, cliffLift: effectiveLift };
+}
+
+/**
  * Exact zero-derivative TypeScript mirror of `SCREEN_FRAG`'s double-locked stretched
  * outer-cliff triangle detector. Returns `true` ONLY on pure-background pixels
  * (`fgMask < 0.25`) belonging to triangles connecting lifted Ring-1 background vertices
@@ -1345,11 +1370,14 @@ void main() {
       }
     }
     float cliffDrop = max(0.0, maxNbrR - gInfo.r);
-    float cliffLift = smoothstep(0.06, 0.14, cliffDrop);
+    float cliffLift = smoothstep(0.08, 0.18, cliffDrop);
     bool isRealFg = (!isBgSide) && (fgDepthDelta >= cliffDrop);
-    rawDepth = mix(gInfo.r, maxNbrR, cliffLift);
+    // Lift ONLY Ring-1 background/rim support vertices so continuous real foreground slopes
+    // (faces, shoulders, angled walls) render at exact undistorted depth with zero terracing.
+    float effectiveLift = isRealFg ? 0.0 : cliffLift;
+    rawDepth = mix(gInfo.r, maxNbrR, effectiveLift);
     outIsRealFg = isRealFg ? 1.0 : 0.0;
-    outCliffLift = isRealFg ? 0.0 : cliffLift;
+    outCliffLift = effectiveLift;
   }
 
   // 1. Strictly monotonic cubic S-curve contrast around midpoint 0.5:
@@ -1379,8 +1407,8 @@ void main() {
   //    - Recessed background behind the frame is optically natural (0.25x gentle cushion).
   float fxPop = smoothstep(0.0, uEdgeFeather, aUv.x) *
                 smoothstep(0.0, uEdgeFeather, 1.0 - aUv.x);
-  float fyPop = smoothstep(0.0, uEdgeFeather * 0.85, aUv.y) *
-                smoothstep(0.0, uEdgeFeather * 0.85, 1.0 - aUv.y);
+  float fyPop = smoothstep(0.0, uEdgeFeather, aUv.y) *
+                smoothstep(0.0, uEdgeFeather, 1.0 - aUv.y);
   float edgePop = fxPop * fyPop;
   float bgFeather = max(0.005, uEdgeFeather * 0.25);
   float edgeBg = smoothstep(0.0, bgFeather, aUv.x) *
@@ -1405,11 +1433,10 @@ void main() {
   float deltaInvZ = 0.0;
   if (dSigned > 0.0) {
     float fgNorm = dSigned / max(0.2, 1.0 - uConvergence);
-    // Volume-preserving sculptural foreground ramp: increases slope toward high fgNorm to
-    // counteract tanh soft-knee compression so people's torsos, cheeks, and noses feel round.
-    float fgSculpted = mix(fgNorm * (0.64 + 0.36 * fgNorm), fgNorm, isComfort);
+    // Projective-linear foreground inverse-depth mapping: preserves planar walls, straight
+    // lines, and natural human facial proportions without quadratic ballooning distortion.
     float maxPopD = mix(0.50, 0.08, isComfort);
-    float rawPopD = fgSculpted * depthRatio * 0.78 * uPopOutScale;
+    float rawPopD = fgNorm * depthRatio * 0.74 * uPopOutScale;
     deltaInvZ = maxPopD * tanh(rawPopD / maxPopD) * edgePop * uDepthBlend;
   } else {
     float bgNorm = -dSigned / max(0.2, uConvergence);
@@ -5650,8 +5677,8 @@ export class SpatialRenderer {
               : 0.42
           : 0.25;
     gl.uniform1f(this.uSrSharpen, srSharpen);
-    // Smooth 4.5% (6% comfort mode) Soft Spatial Portal border around media/video.
-    gl.uniform1f(this.uPortalFeather, this.comfortMode ? 0.06 : 0.045);
+    // Smooth 5.5% (6.5% comfort mode) Soft Spatial Portal border aligned with edgeFeather.
+    gl.uniform1f(this.uPortalFeather, this.comfortMode ? 0.065 : 0.055);
     gl.uniform3f(this.uScreenBackdrop, BACKDROP_RGB[0], BACKDROP_RGB[1], BACKDROP_RGB[2]);
     gl.uniform1f(this.uArPassthrough, isArPassthrough ? 1 : 0);
   }

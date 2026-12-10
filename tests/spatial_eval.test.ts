@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/shared/spatial_eval';
 
 describe('Objective Spatializer Evaluation System', () => {
-  it('passes all 10 quantitative quality & performance gates with overall score >= 95', () => {
+  it('passes all 11 quantitative quality & performance gates with overall score >= 95', () => {
     const report = evaluateSpatializerObjective();
     console.log(formatEvaluationSummary(report));
 
@@ -108,9 +108,22 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(people.metrics.mediumShotTorsoPopMeters).toBeGreaterThanOrEqual(0.48);
     expect(people.metrics.mediumShotHeadPopMeters).toBeGreaterThanOrEqual(0.72);
     expect(people.metrics.personBodyToFaceVolumeMeters).toBeGreaterThanOrEqual(0.34);
-    expect(people.metrics.personCheekToNoseMeters).toBeGreaterThanOrEqual(0.12);
+    expect(people.metrics.personCheekToNoseMeters).toBeGreaterThanOrEqual(0.095);
+    expect(people.metrics.personCheekToNoseMeters).toBeLessThanOrEqual(0.16);
     expect(people.metrics.personIntraBodyStereoArcmin).toBeGreaterThanOrEqual(11.0);
     expect(people.metrics.personUpperSlopeRetention).toBeGreaterThanOrEqual(0.7);
     expect(people.metrics.autoTunerPreservesPopFocus).toBe(true);
+
+    // 11. Geometric distortion & stereo projective linearity
+    const geom = report.categories.geometricDistortionFidelity;
+    expect(geom.passed).toBe(true);
+    expect(geom.metrics.disparityNonlinearityRatio).toBeLessThanOrEqual(1.18);
+    expect(geom.metrics.maxPlanarLineBendDeg).toBeLessThanOrEqual(0.14);
+    expect(geom.metrics.minBinocularJacobianStationary).toBeGreaterThanOrEqual(0.78);
+    expect(geom.metrics.minBinocularJacobianHeadSway).toBeGreaterThanOrEqual(0.45);
+    expect(geom.metrics.maxBorderFoldSlope).toBeLessThanOrEqual(4.2);
+    expect(geom.metrics.interiorSlopeFalseLiftError).toBeLessThanOrEqual(0.002);
+    expect(geom.metrics.ring1BgSupportLift).toBeGreaterThanOrEqual(0.95);
+    expect(geom.metrics.normalizePlanarRmsError).toBeLessThanOrEqual(0.025);
   });
 });

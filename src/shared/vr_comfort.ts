@@ -83,12 +83,12 @@ export const DEPTH_PRESETS: Record<DepthPreset, DepthPresetConfig> = {
     id: 'portrait',
     label: 'People / Portrait',
     shortLabel: 'PEOPLE',
-    depthScale: 0.34,
-    convergence: 0.44,
-    curvature: 0.1,
+    depthScale: 0.28,
+    convergence: 0.445,
+    curvature: 0.04,
     comfortMode: false,
-    xrDepthBoost: 1.88,
-    depthContrast: 1.04,
+    xrDepthBoost: 1.66,
+    depthContrast: 1.0,
   },
   popout: {
     id: 'popout',
@@ -575,19 +575,19 @@ export function applyVrComfortBounds(params: {
     return {
       depthScale: Number(clamp(params.depthScale, 0.06, 0.3).toFixed(3)),
       convergence: Number(clamp(params.convergence, 0.6, 0.85).toFixed(3)),
-      curvature: Number(clamp(params.curvature, 0.06, 0.3).toFixed(3)),
+      curvature: Number(clamp(params.curvature, 0.0, 0.3).toFixed(3)),
       popOutScale: 0.55,
-      edgeFeather: 0.095,
+      edgeFeather: 0.14,
     };
   }
   return {
     depthScale: Number(clamp(params.depthScale, 0.05, 0.55).toFixed(3)),
     // Floor convergence at 0.22 so background scenery never pops wholly forward in front of
-    // the stereo window; edgeFeather=0.09 gives a clean floating-window perimeter cushion.
+    // the stereo window; edgeFeather=0.135 gives a smooth, crease-free border taper.
     convergence: Number(clamp(params.convergence, 0.22, 0.85).toFixed(3)),
     curvature: Number(clamp(params.curvature, 0.0, 0.45).toFixed(3)),
     popOutScale: 1.0,
-    edgeFeather: 0.09,
+    edgeFeather: 0.135,
   };
 }
 
@@ -650,9 +650,7 @@ export function projectSpatialVertex(params: {
   //    - Recessed background behind the frame is optically natural and only needs a gentle
   //      0.25x corner cushion.
   const fxPop = smoothstep(0, params.edgeFeather, params.u) * smoothstep(0, params.edgeFeather, 1 - params.u);
-  const fyPop =
-    smoothstep(0, params.edgeFeather * 0.85, params.v) *
-    smoothstep(0, params.edgeFeather * 0.85, 1 - params.v);
+  const fyPop = smoothstep(0, params.edgeFeather, params.v) * smoothstep(0, params.edgeFeather, 1 - params.v);
   const edgePop = fxPop * fyPop;
   const bgFeather = Math.max(0.005, params.edgeFeather * 0.25);
   const edgeBg =
@@ -679,12 +677,10 @@ export function projectSpatialVertex(params: {
   let deltaInvZ = 0;
   if (dSigned > 0) {
     const fgNorm = dSigned / Math.max(0.2, 1.0 - params.convergence);
-    // Volume-preserving sculptural foreground ramp: smoothly increases slope toward high fgNorm
-    // to counteract tanh soft-knee compression across upper foreground [0.6..1.0], keeping
-    // people's torsos, cheeks, and noses genuinely round instead of flat cardboard cutouts.
-    const fgSculpted = isComfort ? fgNorm : fgNorm * (0.64 + 0.36 * fgNorm);
+    // Projective-linear foreground inverse-depth mapping: keeps tilted planes planar, straight
+    // lines straight, and human faces/torsos naturally proportional without quadratic ballooning.
     const maxPopD = isComfort ? 0.08 : 0.5;
-    const rawPopD = fgSculpted * depthRatio * 0.78 * params.popOutScale;
+    const rawPopD = fgNorm * depthRatio * 0.74 * params.popOutScale;
     deltaInvZ = maxPopD * Math.tanh(rawPopD / maxPopD) * edgePop * depthBlend;
   } else {
     const bgNorm = -dSigned / Math.max(0.2, params.convergence);

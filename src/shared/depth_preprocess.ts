@@ -887,9 +887,9 @@ export function normalizeDepthMap(
     const lutScale = SHAPE_LUT_SIZE - 1;
     const invLutMax = 1 / lutScale;
     const bimodalT = Math.max(0, Math.min(1, (activeIqrNorm - 0.36) / (0.62 - 0.36)));
-    const gamma = 0.92 + bimodalT * 0.04;
-    const slope = 3.0 - bimodalT * 0.6;
-    const sigmoidMix = 0.22 - bimodalT * 0.08;
+    const gamma = 0.96 + bimodalT * 0.03;
+    const slope = 3.2 - bimodalT * 1.2;
+    const sigmoidMix = 0.12 - bimodalT * 0.08;
     const oneMinusMix = 1 - sigmoidMix;
     const b0 = sigmoidMix / (1 + Math.exp(activeMedNorm * slope));
     const b1 = oneMinusMix + sigmoidMix / (1 + Math.exp(-(1 - activeMedNorm) * slope));

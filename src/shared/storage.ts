@@ -8,7 +8,7 @@ import {
 } from './model_cache';
 import type { DepthModelId, ExtensionSettings, SrModelId } from './types';
 
-export const CURRENT_SETTINGS_VERSION = 14;
+export const CURRENT_SETTINGS_VERSION = 15;
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: CURRENT_SETTINGS_VERSION,
@@ -20,9 +20,9 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   superResolution: 'gpu',
   vrEnvironment: 'ambient',
   screenDistance: 2.7,
-  depthScale: 0.34,
-  curvature: 0.1,
-  convergence: 0.44,
+  depthScale: 0.28,
+  curvature: 0.04,
+  convergence: 0.445,
   videoResolution: 'quality',
   previewMode: 'parallax',
   temporalMultiFrame: false,
@@ -70,14 +70,14 @@ export async function getSettings(): Promise<ExtensionSettings> {
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;
   }
-  // v9..v13 -> v14: upgrade portrait default to FOCUS: POP (convergence 0.44, depthScale 0.34)
-  // so people in videos get vivid sculptural 3D volume instead of flat screen-plane depth.
+  // v9..v14 -> v15: calibrate portrait default to distortion-free projective-linear FOCUS: POP
+  // (convergence 0.44, depthScale 0.27, curvature 0.04) with zero ballooning or border crease.
   if (
     savedVer < CURRENT_SETTINGS_VERSION ||
     safeDepthModel !== merged.depthModel ||
     safeSrModel !== merged.srModel
   ) {
-    const upgradePortraitDepth = savedVer < 14 && merged.depthPreset === 'portrait' && !merged.comfortMode;
+    const upgradePortraitDepth = savedVer < 15 && merged.depthPreset === 'portrait' && !merged.comfortMode;
     const migrated: ExtensionSettings = {
       ...merged,
       settingsVersion: CURRENT_SETTINGS_VERSION,
@@ -85,6 +85,7 @@ export async function getSettings(): Promise<ExtensionSettings> {
       depthModel: savedVer < 11 && safeDepthModel === 'v3-small' ? DEFAULT_DEPTH_MODEL_ID : safeDepthModel,
       srModel: safeSrModel,
       depthScale: upgradePortraitDepth ? DEFAULT_SETTINGS.depthScale : merged.depthScale,
+      curvature: upgradePortraitDepth ? DEFAULT_SETTINGS.curvature : merged.curvature,
       convergence: upgradePortraitDepth ? DEFAULT_SETTINGS.convergence : merged.convergence,
     };
     void chrome.storage.local.set(migrated).catch(() => {});
