@@ -743,7 +743,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-chrome.tabs?.onUpdated?.addListener((updatedTabId, changeInfo) => {
+chrome.tabs?.onUpdated?.addListener((updatedTabId, changeInfo, tab) => {
+  if (changeInfo.status === 'loading') {
+    // A real new page load started in this tab: if it was in WebXR, bring the Chromium window
+    // back to the foreground cleanly in case beforeunload raced with document teardown.
+    void hydratePendingVideoResume().then(async () => {
+      const entry = pendingVideoResume.get(updatedTabId);
+      if (entry?.wasInXr && entry.expiresAt > Date.now()) {
+        if (typeof tab?.windowId === 'number') {
+          await chrome.windows?.update?.(tab.windowId, { focused: true }).catch(() => {});
+        }
+        await chrome.tabs.update(updatedTabId, { active: true }).catch(() => {});
+      }
+    });
+  }
   if (changeInfo.status !== 'complete' && !changeInfo.url) {
     return;
   }

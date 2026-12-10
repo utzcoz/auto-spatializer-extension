@@ -20,9 +20,6 @@ import type {
 import { getDepthPresetConfig } from '../shared/vr_comfort';
 
 const enabledEl = document.getElementById('enabled') as HTMLInputElement;
-const nonstopCrossPageVrEl = document.getElementById('nonstop-cross-page-vr') as HTMLInputElement | null;
-const launchXrTabBtn = document.getElementById('launch-xr-tab') as HTMLButtonElement | null;
-const xrTabStatusEl = document.getElementById('xr-tab-status') as HTMLDivElement | null;
 const previewEl = document.getElementById('preview-mode') as HTMLSelectElement;
 const videoResEl = document.getElementById('video-res') as HTMLSelectElement;
 const depthPresetEl = document.getElementById('depth-preset') as HTMLSelectElement | null;
@@ -242,9 +239,6 @@ async function refreshModelStatus(): Promise<void> {
 async function init(): Promise<void> {
   const settings = await getSettings();
   enabledEl.checked = settings.enabled;
-  if (nonstopCrossPageVrEl) {
-    nonstopCrossPageVrEl.checked = settings.nonstopCrossPageVr;
-  }
   previewEl.value = settings.previewMode;
   videoResEl.value = settings.videoResolution;
   if (depthPresetEl) {
@@ -285,7 +279,6 @@ async function init(): Promise<void> {
     updateModelHeadings();
     void saveSettings({
       enabled: enabledEl.checked,
-      nonstopCrossPageVr: nonstopCrossPageVrEl?.checked ?? false,
       previewMode: previewEl.value as PreviewMode,
       videoResolution: videoResEl.value as VideoResolutionPreset,
       depthPreset: (depthPresetEl?.value ?? 'cinema') as DepthPreset,
@@ -318,7 +311,6 @@ async function init(): Promise<void> {
 
   for (const el of [
     enabledEl,
-    nonstopCrossPageVrEl,
     previewEl,
     videoResEl,
     depthModelEl,
@@ -339,37 +331,6 @@ async function init(): Promise<void> {
   ]) {
     el?.addEventListener('change', persist);
   }
-
-  launchXrTabBtn?.addEventListener('click', () => {
-    void (async () => {
-      try {
-        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-        const tab = tabs[0];
-        if (!tab?.id) {
-          if (xrTabStatusEl) xrTabStatusEl.textContent = 'No active tab found to capture.';
-          return;
-        }
-        if (xrTabStatusEl) xrTabStatusEl.textContent = 'Opening Nonstop VR (XR Tab)...';
-        const res = (await chrome.runtime.sendMessage({
-          type: 'OPEN_TAB_CAPTURE_VIEWER',
-          cropRect: null,
-          mediaType: 'video',
-          title: tab.title || 'Spatial Video',
-          sourceTabId: tab.id,
-          windowId: tab.windowId,
-        })) as { ok?: boolean; error?: string } | undefined;
-        if (res?.ok) {
-          window.close();
-        } else if (xrTabStatusEl) {
-          xrTabStatusEl.textContent = `XR Tab error: ${res?.error ?? 'Unable to capture this tab'}`;
-        }
-      } catch (err) {
-        if (xrTabStatusEl) {
-          xrTabStatusEl.textContent = `XR Tab error: ${err instanceof Error ? err.message : String(err)}`;
-        }
-      }
-    })();
-  });
 
   preloadBtn.addEventListener('click', () => {
     preloadBtn.disabled = true;

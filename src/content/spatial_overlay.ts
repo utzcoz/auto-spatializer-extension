@@ -119,7 +119,8 @@ export class SpatialOverlay {
   private watchedVideoEl: HTMLVideoElement | null = null;
   private trackedVideoSrc = '';
   private trackedLocationHref = typeof location !== 'undefined' ? location.href : '';
-  private lastResumeHeartbeatAtMs = 0;
+  private spaNavigatedAtMs = 0;
+  private spaMissingVideoSinceMs = 0;
   private userRequestedExit = false;
   private userPausedVideo = false;
   private wasVideoPlayingBeforeXr = false;
@@ -550,31 +551,17 @@ export class SpatialOverlay {
           this.xrBtn.textContent = 'Exit WebXR';
           this.setHostHiddenForDirectXr(true);
           this.armVideoPlaybackGuard(1800);
-          if (this.frameSource.isVideo) {
-            this.heartbeatPendingVideoResume(true);
-          }
+          void chrome.runtime
+            .sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr: true })
+            .catch(() => {});
           // Start heavy WebGPU neural depth only AFTER OpenXR session setup succeeds so
           // cold first-click Adreno/Turnip Vulkan swapchain init never contends with 100MB ONNX.
           this.scheduleDeferredDepthPipeline(320);
         } else {
           if (this.directXrSession && !this.disposed) {
-            const curVid = this.videoController.getVideo();
-            const nearEndOfVideo = Boolean(
-              curVid &&
-                Number.isFinite(curVid.duration) &&
-                curVid.duration > 10 &&
-                curVid.currentTime >= curVid.duration - 10,
-            );
-            const recentlyEndedVideo =
-              this.watchedVideoEndedAtMs > 0 && performance.now() - this.watchedVideoEndedAtMs < 20_000;
-            if (this.pageUnloading || recentlyEndedVideo || nearEndOfVideo) {
-              // Cross-page navigation or post-episode teardown ended XRSession: preserve
-              // cross-page resume state instead of closing or clearing pending resume!
+            if (this.pageUnloading) {
               this.directXrSession = false;
-              this.heartbeatPendingVideoResume(true);
-              this.setHostHiddenForDirectXr(false);
-              this.oneClickResumeXr = true;
-              this.scheduleDeferredDepthPipeline(0);
+              this.dispose();
               return;
             }
             // If OpenXR/SteamVR aborted a cold first session BEFORE presenting even 1 VR
@@ -601,8 +588,27 @@ export class SpatialOverlay {
               }, 150);
               return;
             }
-            // Do NOT set userRequestedExit=true on passive XRSession termination: cross-page
-            // navigations (including iframe teardown) can end XRSession before beforeunload fires!
+            const curVid = this.videoController.getVideo();
+            const nearEndOfVideo = Boolean(
+              curVid &&
+                Number.isFinite(curVid.duration) &&
+                curVid.duration > 10 &&
+                curVid.currentTime >= curVid.duration - 10,
+            );
+            const recentlyEndedVideo =
+              this.watchedVideoEndedAtMs > 0 && performance.now() - this.watchedVideoEndedAtMs < 20_000;
+            if (
+              this.wasInXrBeforeUnload &&
+              this.frameSource.isVideo &&
+              (recentlyEndedVideo || nearEndOfVideo)
+            ) {
+              void chrome.runtime
+                .sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr: true })
+                .catch(() => {});
+              void chrome.runtime.sendMessage({ type: 'FOCUS_TAB_FOR_XR_RESUME' }).catch(() => {});
+            } else {
+              this.userRequestedExit = true;
+            }
             this.directXrSession = false;
             this.dispose();
             return;
@@ -745,6 +751,8 @@ export class SpatialOverlay {
     this.previewSelect.addEventListener('change', onControlChange);
 
     window.addEventListener('keydown', this.onKeyDown, { capture: true });
+    window.addEventListener('beforeunload', this.onWindowPageHide);
+    window.addEventListener('pagehide', this.onWindowPageHide);
     document.documentElement.appendChild(this.host);
     const activeMediaEl = this.frameSource.element;
     this.audioFocus.acquire(activeMediaEl);
@@ -766,7 +774,6 @@ export class SpatialOverlay {
     }
     if (this.frameSource.isVideo) {
       this.startContinuousVideoWatch();
-      this.heartbeatPendingVideoResume(Boolean(options?.autoEnterXr || this.resumeFromNavigation));
     }
     void chrome.runtime
       .sendMessage({
@@ -918,12 +925,18 @@ export class SpatialOverlay {
     this.videoController.togglePlayPause();
   }
 
-  private heartbeatPendingVideoResume(wasInXr: boolean): void {
-    if (this.disposed || this.userRequestedExit || !this.frameSource.isVideo) {
+  private exitXrForPageLoad(): void {
+    if (this.disposed) {
       return;
     }
-    this.lastResumeHeartbeatAtMs = performance.now();
-    void chrome.runtime.sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr }).catch(() => {});
+    this.pageUnloading = true;
+    const wasInXr = this.renderer.isInXr || this.wasInXrBeforeUnload;
+    if (wasInXr) {
+      void this.renderer.exitXr();
+      void chrome.runtime.sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr: true }).catch(() => {});
+      void chrome.runtime.sendMessage({ type: 'FOCUS_TAB_FOR_XR_RESUME' }).catch(() => {});
+    }
+    this.dispose();
   }
 
   private onXrGuardCanPlay = (): void => {
@@ -1209,8 +1222,7 @@ export class SpatialOverlay {
             .getVideo()
             ?.play()
             ?.catch?.(() => {});
-          this.statusPill.textContent =
-            'Next page playing — click anywhere to resume VR (or XR Tab for nonstop VR)';
+          this.statusPill.textContent = 'Next page playing — click anywhere to resume VR';
         } else {
           this.statusPill.textContent = `Click anywhere or Enter WebXR (${message || name || 'retry'})`;
         }
@@ -1303,9 +1315,10 @@ export class SpatialOverlay {
       clearTimeout(this.pendingResumeClearTimer);
       this.pendingResumeClearTimer = null;
     }
-    const wasInXr = this.renderer.isInXr || this.wasInXrBeforeUnload || this.resumeFromNavigation;
-    this.lastResumeHeartbeatAtMs = performance.now();
-    await chrome.runtime.sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr }).catch(() => {});
+    const wasInXr = this.renderer.isInXr || this.wasInXrBeforeUnload;
+    if (wasInXr) {
+      await chrome.runtime.sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr: true }).catch(() => {});
+    }
   }
 
   private watchForReplacementVideo(direction: 'prev' | 'next'): void {
@@ -1440,13 +1453,6 @@ export class SpatialOverlay {
       return;
     }
     this.watchedVideoEndedAtMs = performance.now();
-    // Arm cross-page resume in case the site's autoplay countdown redirects to the next video page.
-    void chrome.runtime
-      .sendMessage({
-        type: 'SET_PENDING_VIDEO_RESUME',
-        wasInXr: this.renderer.isInXr || this.wasInXrBeforeUnload || this.resumeFromNavigation,
-      })
-      .catch(() => {});
   };
 
   private onDocVisibilityChange = (): void => {
@@ -1466,16 +1472,7 @@ export class SpatialOverlay {
   };
 
   private onWindowPageHide = (): void => {
-    if (this.disposed || this.userRequestedExit || !this.frameSource.isVideo) {
-      return;
-    }
-    this.pageUnloading = true;
-    void chrome.runtime
-      .sendMessage({
-        type: 'SET_PENDING_VIDEO_RESUME',
-        wasInXr: this.renderer.isInXr || this.wasInXrBeforeUnload || this.resumeFromNavigation,
-      })
-      .catch(() => {});
+    this.exitXrForPageLoad();
   };
 
   private onWatchedVideoPlay = (): void => {
@@ -1560,8 +1557,6 @@ export class SpatialOverlay {
     if (initial) {
       this.bindWatchedVideoListeners(initial);
     }
-    window.addEventListener('beforeunload', this.onWindowPageHide);
-    window.addEventListener('pagehide', this.onWindowPageHide);
     document.addEventListener('visibilitychange', this.onDocVisibilityChange);
     if (this.continuousVideoWatchTimer !== null) {
       clearInterval(this.continuousVideoWatchTimer);
@@ -1570,19 +1565,15 @@ export class SpatialOverlay {
       if (this.disposed || !this.frameSource.isVideo) {
         return;
       }
-      // Keep cross-page resume token warm in chrome.storage.session so MV3 SW sleep or dropped
-      // beforeunload messages never lose VR resume state when a season finishes and navigates.
       const now = performance.now();
-      if (!this.userRequestedExit && now - this.lastResumeHeartbeatAtMs >= 25_000) {
-        this.heartbeatPendingVideoResume(
-          this.renderer.isInXr || this.wasInXrBeforeUnload || this.resumeFromNavigation,
-        );
-      }
-      // Detect SPA season navigation (history.pushState URL change without full document reload)
-      // so a paused next-season video resumes automatically.
+      // Detect SPA route change (history.pushState URL change without full document reload):
+      // keep same-page multi-episode playback running, but auto-exit WebXR if the SPA navigates
+      // away to a page with no video left.
       const curHref = typeof location !== 'undefined' ? location.href : '';
       if (curHref && this.trackedLocationHref && curHref !== this.trackedLocationHref) {
         this.trackedLocationHref = curHref;
+        this.spaNavigatedAtMs = now;
+        this.spaMissingVideoSinceMs = 0;
         if (!this.userPausedVideo) {
           this.wasVideoPlayingBeforeXr = true;
           this.armVideoPlaybackGuard(4500);
@@ -1594,10 +1585,20 @@ export class SpatialOverlay {
         const replacement =
           candidates.find((c) => !c.paused && !c.ended && c.readyState >= 2) ?? candidates[0] ?? null;
         if (replacement) {
+          this.spaMissingVideoSinceMs = 0;
           this.switchToVideoElement(replacement);
+          return;
+        }
+        if (this.spaNavigatedAtMs > 0 && this.renderer.isInXr) {
+          if (this.spaMissingVideoSinceMs === 0) {
+            this.spaMissingVideoSinceMs = now;
+          } else if (now - this.spaMissingVideoSinceMs >= 2000) {
+            this.exitXrForPageLoad();
+          }
         }
         return;
       }
+      this.spaMissingVideoSinceMs = 0;
       if (cur) {
         const curSrc = cur.currentSrc || cur.src || '';
         if (curSrc && this.trackedVideoSrc && curSrc !== this.trackedVideoSrc) {

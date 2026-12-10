@@ -21,7 +21,6 @@ export type VrEnvironmentMode = 'ambient' | 'void' | 'venice';
 export interface ExtensionSettings {
   settingsVersion?: number;
   enabled: boolean;
-  nonstopCrossPageVr: boolean;
   comfortMode: boolean;
   depthPreset: DepthPreset;
   depthModel: DepthModelId;

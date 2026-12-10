@@ -1,6 +1,6 @@
 import { initPerfTracingFromStorage, setPerfTracingEnabled } from '../shared/perf_trace';
 import type { XrSessionMode } from '../shared/platform_compat';
-import { type PreRequestedXrSession, SpatialRenderer } from '../shared/spatial_renderer';
+import { SpatialRenderer } from '../shared/spatial_renderer';
 import { getSettings, onSettingsChanged } from '../shared/storage';
 import type { ExtensionSettings } from '../shared/types';
 import { AudioFocusManager } from './audio_focus';
@@ -16,7 +16,6 @@ let currentSettings: ExtensionSettings;
 let activeOverlay: SpatialOverlay | null = null;
 let detector: MediaDetector | null = null;
 let cachedXrMode: XrSessionMode | null = null;
-let pendingGrantedXrSession: PreRequestedXrSession | null = null;
 let capturedMediaSyncTimer: number | null = null;
 let capturedVideoController: VideoPlaybackController | null = null;
 const remoteAudioFocus = new AudioFocusManager();
@@ -29,60 +28,7 @@ function closeActiveOverlay(): void {
   detector?.setSuppressed(false);
 }
 
-function openMediaSpatializer(
-  media: MediaTarget,
-  fromUserGesture = true,
-  initialHint?: string,
-  extra?: {
-    autoEnterXr?: boolean;
-    resumeFromNavigation?: boolean;
-    preRequestedXrSession?: PreRequestedXrSession | null;
-  },
-): void {
-  if (!currentSettings.enabled) {
-    return;
-  }
-  if (fromUserGesture && media.kind === 'video' && currentSettings.nonstopCrossPageVr) {
-    const vid = media.element instanceof HTMLVideoElement ? media.element : null;
-    if (vid?.paused && !vid.ended) {
-      void vid.play()?.catch?.(() => {});
-    }
-    const cropRect = computeTopViewportNormalizedRect(media.element);
-    void chrome.runtime
-      .sendMessage({
-        type: 'OPEN_TAB_CAPTURE_VIEWER',
-        cropRect,
-        mediaType: 'video',
-        title: document.title || 'Spatial Video',
-      })
-      .then((res) => {
-        const reply = res as { ok?: boolean; error?: string } | undefined;
-        if (!reply?.ok) {
-          const fallbackHint =
-            reply?.error && /activeTab|invoked/i.test(reply.error)
-              ? 'Tip: click the extension icon -> Launch Nonstop VR (XR Tab) for nonstop cross-page VR'
-              : initialHint;
-          openDirectMediaSpatializer(media, false, fallbackHint, extra);
-        }
-      })
-      .catch(() => {
-        openDirectMediaSpatializer(media, false, initialHint, extra);
-      });
-    return;
-  }
-  openDirectMediaSpatializer(media, fromUserGesture, initialHint, extra);
-}
-
-function openDirectMediaSpatializer(
-  media: MediaTarget,
-  fromUserGesture = true,
-  initialHint?: string,
-  extra?: {
-    autoEnterXr?: boolean;
-    resumeFromNavigation?: boolean;
-    preRequestedXrSession?: PreRequestedXrSession | null;
-  },
-): void {
+function openMediaSpatializer(media: MediaTarget, fromUserGesture = true, initialHint?: string): void {
   if (!currentSettings.enabled) {
     return;
   }
@@ -100,10 +46,8 @@ function openDirectMediaSpatializer(
       },
     },
     {
-      autoEnterXr: extra?.autoEnterXr ?? fromUserGesture,
-      resumeFromNavigation: extra?.resumeFromNavigation ?? false,
+      autoEnterXr: fromUserGesture,
       preferredXrMode: cachedXrMode,
-      preRequestedXrSession: extra?.preRequestedXrSession ?? null,
       initialHint,
     },
   );
@@ -238,40 +182,9 @@ async function init(): Promise<void> {
     }
   });
 
-  // W3C WebXR Navigation (`sessiongranted`): if the browser grants a seamless cross-page XR
-  // session on navigation, synchronously request it inside the event and hand it to the overlay.
-  const xrNav = (navigator as Navigator & { xr?: EventTarget }).xr;
-  xrNav?.addEventListener?.('sessiongranted', () => {
-    if (!currentSettings.enabled) {
-      return;
-    }
-    const mode = cachedXrMode ?? 'immersive-vr';
-    const preReq = SpatialRenderer.preRequestXrSession(mode);
-    if (!preReq) {
-      return;
-    }
-    if (activeOverlay) {
-      activeOverlay.acceptGrantedXrSession(preReq);
-      return;
-    }
-    const { video } = selectBestResumableVideo();
-    if (video) {
-      openMediaSpatializer({ kind: 'video', element: video }, false, undefined, {
-        autoEnterXr: true,
-        resumeFromNavigation: true,
-        preRequestedXrSession: preReq,
-      });
-    } else {
-      pendingGrantedXrSession = preReq;
-    }
-  });
-
   if (currentSettings.enabled) {
     void (async () => {
       try {
-        // Race-free XR Tab capture check: if an active XR Tab viewer is streaming this tab,
-        // sync the new page's video player + cropRect directly into the uninterrupted XR Tab
-        // instead of opening a duplicate in-page overlay.
         const capRes = (await chrome.runtime.sendMessage({
           type: 'CHECK_CAPTURED_TAB_MEDIA',
         })) as { captured?: boolean } | undefined;
@@ -279,46 +192,23 @@ async function init(): Promise<void> {
           void syncCapturedTabMedia();
           return;
         }
-        // Non-destructive peek first so both top-frame and iframe video players can race safely;
-        // only the frame that actually finds a playing/resumable video consumes the token.
-        const peekRes = (await chrome.runtime.sendMessage({
-          type: 'PEEK_PENDING_VIDEO_RESUME',
-        })) as { resume?: boolean; wasInXr?: boolean } | undefined;
-        if (!peekRes?.resume || !currentSettings.enabled || activeOverlay) {
-          return;
+        // When a previous page automatically exited WebXR on page navigation, restore Chromium
+        // window focus cleanly on the new page without auto-opening a broken spatial overlay.
+        if (window === window.top) {
+          const resumeRes = (await chrome.runtime.sendMessage({
+            type: 'CONSUME_PENDING_VIDEO_RESUME',
+          })) as { resume?: boolean; wasInXr?: boolean } | undefined;
+          if (resumeRes?.resume && resumeRes.wasInXr) {
+            void chrome.runtime.sendMessage({ type: 'FOCUS_TAB_FOR_XR_RESUME' }).catch(() => {});
+            window.setTimeout(() => {
+              if (!document.hasFocus()) {
+                void chrome.runtime.sendMessage({ type: 'FOCUS_TAB_FOR_XR_RESUME' }).catch(() => {});
+              }
+            }, 250);
+          }
         }
-        // If Chromium was left unfocused/hidden behind the XR runtime after previous page unload,
-        // bring the tab forward first so sites that auto-pause background tabs begin playing!
-        if (peekRes.wasInXr && (document.visibilityState !== 'visible' || !document.hasFocus())) {
-          void chrome.runtime.sendMessage({ type: 'FOCUS_TAB_FOR_XR_RESUME' }).catch(() => {});
-        }
-        const match = await waitForResumableVideoElement(20_000);
-        if (!match || !currentSettings.enabled || activeOverlay) {
-          return;
-        }
-        const resumeRes = (await chrome.runtime.sendMessage({
-          type: 'CONSUME_PENDING_VIDEO_RESUME',
-        })) as { resume?: boolean; wasInXr?: boolean } | undefined;
-        if (!resumeRes?.resume || !currentSettings.enabled || activeOverlay) {
-          return;
-        }
-        const granted = pendingGrantedXrSession;
-        pendingGrantedXrSession = null;
-        void match.video.play()?.catch?.(() => {});
-        const hint = resumeRes.wasInXr
-          ? match.pausedByPolicy
-            ? 'New page paused — click anywhere to play & resume VR'
-            : 'Next page playing — resuming VR (or click anywhere to continue VR)'
-          : match.pausedByPolicy
-            ? 'New page paused — click Play to continue'
-            : undefined;
-        openMediaSpatializer({ kind: 'video', element: match.video }, false, hint, {
-          autoEnterXr: Boolean(resumeRes.wasInXr),
-          resumeFromNavigation: true,
-          preRequestedXrSession: granted,
-        });
       } catch {
-        // Ignore resume errors during extension reload/navigation races.
+        // Ignore messaging errors during extension reload/navigation races.
       }
     })();
   }

@@ -586,6 +586,11 @@ async function run() {
     cdp.onEvent((msg) => {
       if (msg.method === 'Runtime.executionContextCreated') {
         contexts.push(msg.params.context);
+      } else if (msg.method === 'Runtime.executionContextDestroyed') {
+        const idx = contexts.findIndex((c) => c.id === msg.params.executionContextId);
+        if (idx >= 0) contexts.splice(idx, 1);
+      } else if (msg.method === 'Runtime.executionContextsCleared') {
+        contexts.length = 0;
       } else if (msg.method === 'Runtime.exceptionThrown') {
         runtimeErrors.push(msg.params.exceptionDetails.text);
       }
@@ -605,7 +610,7 @@ async function run() {
     await sleep(2000);
 
     function getExtensionContextId() {
-      const extCtx = contexts.find(
+      const extCtx = contexts.findLast(
         (c) =>
           c.auxData &&
           c.auxData.frameId === topFrameId &&
@@ -613,7 +618,7 @@ async function run() {
           c.origin?.startsWith('chrome-extension://'),
       );
       if (extCtx) return extCtx.id;
-      return contexts.find(
+      return contexts.findLast(
         (c) => c.auxData && c.auxData.frameId === topFrameId && c.auxData.isDefault === false,
       )?.id;
     }
@@ -1318,9 +1323,9 @@ async function run() {
     console.log('  [PASS] 4B Android 390x844 touch viewport & Exit button bounds verified');
 
     // =========================================================================
-    // SUITE 5: Cross-Page Season Navigation Resume (Paused / Autoplay-Blocked)
+    // SUITE 5: Auto-Exit WebXR on New Page Load & Clean Popup Controls
     // =========================================================================
-    console.log('\n--- Suite 5: Cross-Page Season Navigation Resume (Paused New Page) ---');
+    console.log('\n--- Suite 5: Auto-Exit WebXR on New Page Load ---');
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false }, pageSession);
     await cdp.send(
       'Emulation.setUserAgentOverride',
@@ -1333,87 +1338,112 @@ async function run() {
       pageSession,
     );
 
-    // 5A: Open Season 1 video page and spatialize its active <video>
+    // 5A: Open Season 1 video page, enable WebXR mock, and enter immersive-vr via 3D button
     await cdp.send('Page.navigate', { url: `${baseUrl}/season1.html` }, pageSession);
     let s1Btn = null;
-    const s1Deadline = Date.now() + 10000;
+    const s1Deadline = Date.now() + 12000;
     while (!s1Btn && Date.now() < s1Deadline) {
       await sleep(250);
+      const urlRes = await cdp.send(
+        'Runtime.evaluate',
+        { expression: 'location.pathname', returnByValue: true },
+        pageSession,
+      );
+      if (urlRes.result.value !== '/season1.html') {
+        continue;
+      }
       const s1Dom = await inspectDomState();
       s1Btn = s1Dom.topDetectorButtons.find((b) => b.title.includes('video')) ?? null;
     }
     assert(s1Btn, 'Missing detector button on /season1.html');
+    const s1ExtCtxId = getExtensionContextId();
+    assert(s1ExtCtxId, 'Missing isolated content-script context on /season1.html');
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: s1ExtCtxId,
+        expression: buildWebXrMockScript({ 'immersive-vr': true, 'immersive-ar': false }),
+        returnByValue: true,
+      },
+      pageSession,
+    );
     await clickNode(s1Btn.nodeId);
-    const s1Ov = await waitForOverlayDepthReady(25000);
-    console.log(`  [PASS] 5A Season 1 video spatialized (${s1Ov.statusText})`);
+    let s1XrOv = null;
+    for (let i = 0; i < 30; i++) {
+      s1XrOv = (await inspectDomState()).overlays[0] ?? null;
+      if (s1XrOv && s1XrOv.xrText === 'Exit WebXR') {
+        break;
+      }
+      await sleep(100);
+    }
+    assert(s1XrOv && s1XrOv.xrText === 'Exit WebXR', 'Expected active immersive-vr session on /season1.html');
+    // Record XRSession.end() calls in same-origin sessionStorage so we can verify after navigation.
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: s1ExtCtxId,
+        expression: `(() => {
+          sessionStorage.setItem('__xr_ended_on_unload', '0');
+          const sess = window.__XR_TEST_STATE__?.sessions?.at(-1);
+          if (!sess) return false;
+          const origEnd = sess.end.bind(sess);
+          sess.end = () => {
+            const next = Number(sessionStorage.getItem('__xr_ended_on_unload') || '0') + 1;
+            sessionStorage.setItem('__xr_ended_on_unload', String(next));
+            return origEnd();
+          };
+          return true;
+        })()`,
+        returnByValue: true,
+      },
+      pageSession,
+    );
+    console.log('  [PASS] 5A Season 1 video entered immersive-vr');
 
-    // 5B: Navigate across pages to Season 2 where autoplay is blocked (NotAllowedError -> paused)
+    // 5B: Navigate to /season2.html -> WebXR must exit cleanly on unload & new page has 0 overlays
     await cdp.send(
       'Runtime.evaluate',
       { expression: `window.location.href = ${JSON.stringify(`${baseUrl}/season2.html`)};` },
       pageSession,
     );
-    // Real MV3 service worker (chrome.storage.session) + content script must auto-open the overlay
-    // on /season2.html even though the new page's video starts paused by autoplay policy.
-    let s2Ov = null;
-    const s2Deadline = Date.now() + 15000;
+    let s2Btn = null;
+    const s2Deadline = Date.now() + 12000;
     while (Date.now() < s2Deadline) {
       await sleep(250);
-      const s2Dom = await inspectDomState();
-      if (s2Dom.overlays.length > 0) {
-        s2Ov = s2Dom.overlays[0];
-        break;
+      const urlRes = await cdp.send(
+        'Runtime.evaluate',
+        { expression: 'location.pathname', returnByValue: true },
+        pageSession,
+      );
+      if (urlRes.result.value === '/season2.html') {
+        const s2Dom = await inspectDomState();
+        s2Btn = s2Dom.topDetectorButtons.find((b) => b.title.includes('video')) ?? null;
+        if (s2Btn) {
+          break;
+        }
       }
     }
-    assert(s2Ov, 'Cross-page season navigation did not auto-open overlay on paused /season2.html');
-    const beforeClickState = await cdp.send(
+    await sleep(900);
+    const s2FinalDom = await inspectDomState();
+    const unloadEndRes = await cdp.send(
       'Runtime.evaluate',
-      {
-        expression:
-          '({ paused: document.getElementById("season-video").paused, ' +
-          'blocked: window.__PLAY_BLOCKED_COUNT__ })',
-        returnByValue: true,
-      },
-      pageSession,
-    );
-    assert(
-      beforeClickState.result.value.blocked >= 1,
-      `Expected autoplay block on /season2.html, got ${JSON.stringify(beforeClickState.result.value)}`,
-    );
-    assert.equal(
-      beforeClickState.result.value.paused,
-      true,
-      'Season 2 video should start paused before user click unlocks autoplay',
-    );
-    console.log(
-      `  [PASS] 5B Cross-page resume opened overlay on paused /season2.html ` +
-        `(blocked=${beforeClickState.result.value.blocked}, status="${s2Ov.statusText}")`,
-    );
-
-    // 5C: Real user click on the resumed overlay canvas must unlock playback AND render depth
-    assert(s2Ov.canvasNodeId, 'Missing canvas inside resumed Season 2 overlay');
-    await clickNode(s2Ov.canvasNodeId);
-    await sleep(450);
-    const afterClickState = await cdp.send(
-      'Runtime.evaluate',
-      {
-        expression: '({ paused: document.getElementById("season-video").paused })',
-        returnByValue: true,
-      },
+      { expression: `Number(sessionStorage.getItem('__xr_ended_on_unload') || '0')`, returnByValue: true },
       pageSession,
     );
     assert.equal(
-      afterClickState.result.value.paused,
-      false,
-      'Clicking resumed overlay must unlock paused Season 2 video playback',
+      unloadEndRes.result.value,
+      1,
+      `Expected XRSession.end() to fire exactly once on page load, got ${unloadEndRes.result.value}`,
     );
-    const s2DepthOv = await waitForOverlayDepthReady(25000);
-    await closeActiveOverlayViaExit();
-    console.log(
-      `  [PASS] 5C 1-click resume unlocked playback + depth on /season2.html (${s2DepthOv.statusText})`,
+    assert.equal(
+      s2FinalDom.overlays.length,
+      0,
+      'New page load must stay cleanly exited from WebXR with 0 auto-opened overlays',
     );
+    assert(s2Btn, 'Expected normal 3D detector button ready on /season2.html');
+    console.log('  [PASS] 5B New page load auto-exited WebXR cleanly (end()=1, overlays=0, 3D button ready)');
 
-    // 5D: Verify popup Nonstop Cross-Page VR (XR Tab) toggle persists + Launch XR Tab control exists
+    // 5C: Verify popup Nonstop Cross-Page VR (XR Tab) controls were removed
     const verifyPopup = await cdp.send('Target.createTarget', {
       url: `chrome-extension://${extId}/popup.html`,
     });
@@ -1425,28 +1455,18 @@ async function run() {
     const popupCheck = await cdp.send(
       'Runtime.evaluate',
       {
-        expression: `(async () => {
-          const toggle = document.getElementById('nonstop-cross-page-vr');
-          const launchBtn = document.getElementById('launch-xr-tab');
-          if (!toggle || !launchBtn) return { ok: false };
-          toggle.checked = true;
-          toggle.dispatchEvent(new Event('change'));
-          await new Promise((r) => setTimeout(r, 150));
-          const savedOn = await chrome.storage.local.get('nonstopCrossPageVr');
-          toggle.checked = false;
-          toggle.dispatchEvent(new Event('change'));
-          await new Promise((r) => setTimeout(r, 150));
-          return { ok: Boolean(savedOn.nonstopCrossPageVr), hasLaunchBtn: Boolean(launchBtn.textContent) };
-        })()`,
-        awaitPromise: true,
+        expression: `({
+          hasToggle: Boolean(document.getElementById('nonstop-cross-page-vr')),
+          hasLaunchBtn: Boolean(document.getElementById('launch-xr-tab')),
+        })`,
         returnByValue: true,
       },
       verifyPopupSession,
     );
     await cdp.send('Target.closeTarget', { targetId: verifyPopup.targetId });
-    assert.equal(popupCheck.result.value.ok, true, 'Nonstop Cross-Page VR toggle must persist to storage');
-    assert.equal(popupCheck.result.value.hasLaunchBtn, true, 'Launch Nonstop VR (XR Tab) button missing');
-    console.log('  [PASS] 5D Popup Nonstop Cross-Page VR (XR Tab) toggle & launch control verified');
+    assert.equal(popupCheck.result.value.hasToggle, false, 'Nonstop Cross-Page VR toggle should be removed');
+    assert.equal(popupCheck.result.value.hasLaunchBtn, false, 'Launch XR Tab button should be removed');
+    console.log('  [PASS] 5C Popup XR Tab toggle & launch button confirmed removed');
 
     assert.equal(runtimeErrors.length, 0, `Unexpected runtime exceptions: ${JSON.stringify(runtimeErrors)}`);
     console.log('\n[ALL E2E SUITES PASSED] 0 runtime/WebGL errors across all 5 suites.');

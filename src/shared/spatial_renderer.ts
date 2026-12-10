@@ -4339,12 +4339,14 @@ export class SpatialRenderer {
   }
 
   public async exitXr(): Promise<void> {
-    if (this.xrSession) {
+    const session = this.xrSession;
+    if (session) {
+      this.xrSession = null;
+      this.xrMode = null;
       try {
-        await this.xrSession.end();
+        await session.end();
       } catch {
-        this.xrSession = null;
-        this.xrMode = null;
+        // Ignore errors if the XR runtime already terminated the session.
       }
     }
   }

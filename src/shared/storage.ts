@@ -13,7 +13,6 @@ export const CURRENT_SETTINGS_VERSION = 15;
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: CURRENT_SETTINGS_VERSION,
   enabled: true,
-  nonstopCrossPageVr: false,
   comfortMode: false,
   depthPreset: 'portrait',
   depthModel: DEFAULT_DEPTH_MODEL_ID,
