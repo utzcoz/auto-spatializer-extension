@@ -3003,14 +3003,21 @@ export class SpatialRenderer {
     source: XRInputSource | null;
   } | null = null;
   private xrWasBlurred = false;
-  private xrPendingBlurReturnCheck = false;
+  private xrBlurReturnUntilMs = 0;
+  private xrPreBlurPos: { x: number; y: number; z: number } | null = null;
+  private xrPreBlurYaw: number | null = null;
   private lastXrViewerPos: { x: number; y: number; z: number } | null = null;
   private lastXrViewerYaw: number | null = null;
+  private lastXrFrameTimeMs = -1;
   private hudVisible = true;
   private hudLastInteractionMs = 0;
   private wakeSuppressUntilMs = 0;
   private lastNativeSelectMs = -10000;
   private readonly wakeSuppressedSources = new WeakSet<XRInputSource>();
+  private readonly selectStartHitBySource = new WeakMap<
+    XRInputSource,
+    { panel: XrControlPanel; u: number; atMs: number }
+  >();
   private readonly prevGamepadButtons = new WeakMap<XRInputSource, boolean[]>();
   private videoHudState: XrVideoHudState = {
     hasVideo: false,
@@ -4014,6 +4021,7 @@ export class SpatialRenderer {
     this.seekHoverFrac = null;
     this.hoverHitLocal = null;
     this.lastHoverControl = null;
+    this.hudLastInteractionMs = performance.now();
   }
 
   public get isInXr(): boolean {
@@ -4192,9 +4200,12 @@ export class SpatialRenderer {
     this.xrFramesPresented = 0;
     this.lastHoverControl = null;
     this.xrWasBlurred = false;
-    this.xrPendingBlurReturnCheck = false;
+    this.xrBlurReturnUntilMs = 0;
+    this.xrPreBlurPos = null;
+    this.xrPreBlurYaw = null;
     this.lastXrViewerPos = null;
     this.lastXrViewerYaw = null;
+    this.lastXrFrameTimeMs = -1;
     this.hudVisible = true;
     this.hudLastInteractionMs = performance.now();
     if (this.rafId !== null) {
@@ -4280,31 +4291,37 @@ export class SpatialRenderer {
     }
 
     session.addEventListener('selectstart', (event) => {
-      this.handleXrWakeTrigger(event.inputSource);
+      this.handleXrSelectStart(event);
     });
     session.addEventListener('select', (event) => {
       this.handleXrSelect(event);
     });
     session.addEventListener('selectend', (event) => {
       this.wakeSuppressedSources.delete(event.inputSource);
+      this.selectStartHitBySource.delete(event.inputSource);
     });
-    session.addEventListener('squeezestart', (event) => {
-      this.handleXrWakeTrigger(event.inputSource);
+    session.addEventListener('squeezestart', () => {
+      this.handleXrWakeTrigger();
     });
-    session.addEventListener('squeeze', (event) => {
-      this.handleXrWakeTrigger(event.inputSource);
+    session.addEventListener('squeeze', () => {
+      this.handleXrWakeTrigger();
     });
     session.addEventListener('visibilitychange', () => {
       const vis = session.visibilityState;
       if (vis === 'visible-blurred' || vis === 'hidden') {
+        if (!this.xrWasBlurred) {
+          this.xrPreBlurPos = this.lastXrViewerPos ? { ...this.lastXrViewerPos } : null;
+          this.xrPreBlurYaw = this.lastXrViewerYaw;
+        }
         this.xrWasBlurred = true;
         this.onXrVisibilityChange?.(vis);
       } else if (vis === 'visible') {
+        const now = performance.now();
         if (this.xrWasBlurred) {
           this.xrWasBlurred = false;
-          this.xrPendingBlurReturnCheck = true;
+          this.xrBlurReturnUntilMs = now + 1500;
         }
-        this.hudLastInteractionMs = performance.now();
+        this.hudLastInteractionMs = now;
         this.onXrVisibilityChange?.(vis);
       }
     });
@@ -4318,9 +4335,12 @@ export class SpatialRenderer {
       this.hoverHitLocal = null;
       this.lastHoverControl = null;
       this.xrWasBlurred = false;
-      this.xrPendingBlurReturnCheck = false;
+      this.xrBlurReturnUntilMs = 0;
+      this.xrPreBlurPos = null;
+      this.xrPreBlurYaw = null;
       this.lastXrViewerPos = null;
       this.lastXrViewerYaw = null;
+      this.lastXrFrameTimeMs = -1;
       this.controllerRays = [];
       this.wakeSuppressUntilMs = 0;
       this.onXrStateChange?.(false);
@@ -4704,18 +4724,54 @@ export class SpatialRenderer {
     return source.gripSpace ? frame.getPose(source.gripSpace, this.xrRefSpace) : null;
   }
 
-  private handleXrWakeTrigger(source?: XRInputSource): void {
+  private handleXrWakeTrigger(suppressSelectSource?: XRInputSource): void {
     const now = performance.now();
     if (!this.hudVisible) {
       this.hudVisible = true;
       this.hudLastInteractionMs = now;
       this.wakeSuppressUntilMs = now + 450;
-      if (source) {
-        this.wakeSuppressedSources.add(source);
+      if (suppressSelectSource) {
+        this.wakeSuppressedSources.add(suppressSelectSource);
       }
       return;
     }
     this.hudLastInteractionMs = now;
+  }
+
+  private handleXrSelectStart(event: XRInputSourceEvent): void {
+    if (!this.hudVisible) {
+      this.handleXrWakeTrigger(event.inputSource);
+      return;
+    }
+    const now = performance.now();
+    this.hudLastInteractionMs = now;
+    if (!this.xrRefSpace || !this.xrAnchor || !event.inputSource) {
+      return;
+    }
+    const pose = this.getInputRayPose(event.frame, event.inputSource);
+    let hit: { panel: XrControlPanel; u: number } | null = null;
+    if (pose) {
+      const best = this.hitTestHudPanel(
+        pose.transform.position,
+        forwardDirectionFromQuat(pose.transform.orientation),
+      );
+      if (best) {
+        hit = { panel: best.panel, u: best.u };
+      }
+    }
+    if (
+      !hit &&
+      this.lastHoverControl &&
+      now - this.lastHoverControl.atMs <= 180 &&
+      (!this.lastHoverControl.source || this.lastHoverControl.source === event.inputSource)
+    ) {
+      hit = { panel: this.lastHoverControl.panel, u: this.lastHoverControl.u };
+    }
+    if (hit) {
+      this.selectStartHitBySource.set(event.inputSource, { panel: hit.panel, u: hit.u, atMs: now });
+    } else {
+      this.selectStartHitBySource.delete(event.inputSource);
+    }
   }
 
   private executePanelAction(bestPanel: XrControlPanel, bestU: number): void {
@@ -4826,8 +4882,15 @@ export class SpatialRenderer {
     // If selectstart of this exact trigger pull just woke the hidden HUD, consume release cleanly.
     if (event.inputSource && this.wakeSuppressedSources.has(event.inputSource)) {
       this.wakeSuppressedSources.delete(event.inputSource);
+      this.selectStartHitBySource.delete(event.inputSource);
       this.hudLastInteractionMs = now;
-      return;
+      if (now < this.wakeSuppressUntilMs) {
+        return;
+      }
+    }
+    const startHit = event.inputSource ? this.selectStartHitBySource.get(event.inputSource) : undefined;
+    if (event.inputSource) {
+      this.selectStartHitBySource.delete(event.inputSource);
     }
     const pose = this.getInputRayPose(event.frame, event.inputSource);
     let panelHit: { panel: XrControlPanel; u: number } | null = null;
@@ -4838,9 +4901,16 @@ export class SpatialRenderer {
       if (best) {
         panelHit = { panel: best.panel, u: best.u };
       }
-    } else if (
+    }
+    if (!panelHit && startHit && now - startHit.atMs <= 750) {
+      // Preserve the button targeted at trigger-press (`selectstart`) so slight wrist recoil on
+      // trigger release never drops a click on small bottom-row buttons like `CENTER`.
+      panelHit = { panel: startHit.panel, u: startHit.u };
+    }
+    if (
+      !panelHit &&
       this.lastHoverControl &&
-      now - this.lastHoverControl.atMs <= 180 &&
+      now - this.lastHoverControl.atMs <= 250 &&
       (!event.inputSource ||
         !this.lastHoverControl.source ||
         this.lastHoverControl.source === event.inputSource)
@@ -4875,6 +4945,8 @@ export class SpatialRenderer {
     if (sources) {
       for (const source of sources) {
         let sourceButtonActive = false;
+        let sourceButtonRisingEdge = false;
+        let sourcePrimaryActive = false;
         let sourcePrimaryReleased = false;
         let sourceFaceButtonPressed = false;
         let sourceThumbstickPressed = false;
@@ -4885,16 +4957,25 @@ export class SpatialRenderer {
           const buttons = gp.buttons ?? [];
           for (let i = 0; i < buttons.length; i++) {
             const btn = buttons[i];
+            // Require deliberate click for trackpad/thumbstick (i=2/3) so resting a thumb on
+            // force-sensitive touchpads never latches `wasActive=true` and blocks real clicks.
+            const threshold = i === 2 || i === 3 ? 0.85 : 0.25;
             const active = Boolean(
-              btn && (btn.pressed || (typeof btn.value === 'number' && btn.value >= 0.25)),
+              btn && (btn.pressed || (typeof btn.value === 'number' && btn.value >= threshold)),
             );
             next[i] = active;
-            if (active) {
+            const wasActive = Boolean(prev[i]);
+            if (active && i !== 1) {
               sourceButtonActive = true;
             }
-            const wasActive = Boolean(prev[i]);
-            if (i === 0 && wasActive && !active) {
-              sourcePrimaryReleased = true;
+            if (active && !wasActive) {
+              sourceButtonRisingEdge = true;
+            }
+            if (i === 0) {
+              sourcePrimaryActive = active;
+              if (wasActive && !active) {
+                sourcePrimaryReleased = true;
+              }
             }
             if ((i === 2 || i === 3) && active && !wasActive) {
               sourceThumbstickPressed = true;
@@ -4906,8 +4987,9 @@ export class SpatialRenderer {
           this.prevGamepadButtons.set(source, next);
           const axes = gp.axes ?? [];
           for (let i = 0; i < axes.length; i++) {
-            if (Math.abs(axes[i] ?? 0) >= 0.35) {
+            if (Math.abs(axes[i] ?? 0) >= 0.45) {
               sourceButtonActive = true;
+              sourceButtonRisingEdge = true;
               break;
             }
           }
@@ -4943,19 +5025,24 @@ export class SpatialRenderer {
           }
         }
 
-        if (sourceButtonActive) {
+        if (sourceButtonActive || sourceButtonRisingEdge) {
           anyButtonOrStickActive = true;
-          if (!this.hudVisible) {
+          if (!this.hudVisible && sourceButtonRisingEdge) {
             this.hudVisible = true;
             this.hudLastInteractionMs = now;
             this.wakeSuppressUntilMs = now + 450;
-            this.wakeSuppressedSources.add(source);
-          } else {
+            if (sourcePrimaryActive) {
+              this.wakeSuppressedSources.add(source);
+            }
+          } else if (this.hudVisible) {
             this.hudLastInteractionMs = now;
           }
         }
 
-        if (!sourceButtonActive && !sourcePrimaryReleased && this.wakeSuppressedSources.has(source)) {
+        if (
+          (!sourcePrimaryActive && !sourcePrimaryReleased && this.wakeSuppressedSources.has(source)) ||
+          (now >= this.wakeSuppressUntilMs && this.wakeSuppressedSources.has(source))
+        ) {
           this.wakeSuppressedSources.delete(source);
         }
 
@@ -5024,7 +5111,7 @@ export class SpatialRenderer {
     }
   }
 
-  private onXrFrame = (_time: number, frame: XRFrame): void => {
+  private onXrFrame = (time: number, frame: XRFrame): void => {
     if (this.disposed || !this.xrSession || !this.xrRefSpace) {
       return;
     }
@@ -5040,18 +5127,58 @@ export class SpatialRenderer {
     }
     this.xrFramesPresented++;
 
+    const isZeroOriginPose =
+      Math.abs(pose.transform.position.x) < 1e-4 &&
+      Math.abs(pose.transform.position.y) < 1e-4 &&
+      Math.abs(pose.transform.position.z) < 1e-4 &&
+      Math.abs(pose.transform.orientation.x) < 1e-4 &&
+      Math.abs(pose.transform.orientation.y) < 1e-4 &&
+      Math.abs(pose.transform.orientation.z) < 1e-4;
+    // Only treat an exact (0,0,0) identity pose during cold startup (or emulatedPosition) as
+    // untracked; a SteamVR local-floor recenter legitimately lands on (0, eyeY, 0) + identity!
     const isZeroIdentityPose =
-      Boolean(pose.emulatedPosition) ||
-      (Math.abs(pose.transform.position.x) < 1e-4 &&
-        Math.abs(pose.transform.position.z) < 1e-4 &&
-        Math.abs(pose.transform.orientation.x) < 1e-4 &&
-        Math.abs(pose.transform.orientation.y) < 1e-4 &&
-        Math.abs(pose.transform.orientation.z) < 1e-4);
+      Boolean(pose.emulatedPosition) || (this.xrFramesPresented <= 15 && isZeroOriginPose);
     const curPos = pose.transform.position;
     const curAnchor = computeAnchorFromViewerTransform(curPos, pose.transform.orientation);
-    if (this.xrPendingBlurReturnCheck) {
-      this.xrPendingBlurReturnCheck = false;
-      if (this.xrAnchor && this.lastXrViewerPos && this.lastXrViewerYaw !== null && !isZeroIdentityPose) {
+    const wallNowMs = performance.now();
+    const frameTimeMs = Number.isFinite(time) && time > 0 ? time : wallNowMs;
+    const dtMs = this.lastXrFrameTimeMs >= 0 ? frameTimeMs - this.lastXrFrameTimeMs : -1;
+    this.lastXrFrameTimeMs = frameTimeMs;
+
+    if (this.xrBlurReturnUntilMs > 0) {
+      if (wallNowMs > this.xrBlurReturnUntilMs) {
+        this.xrBlurReturnUntilMs = 0;
+        this.xrPreBlurPos = null;
+        this.xrPreBlurYaw = null;
+      } else if (this.xrAnchor && !isZeroIdentityPose) {
+        const refPos = this.xrPreBlurPos ?? this.lastXrViewerPos;
+        const refYaw = this.xrPreBlurYaw ?? this.lastXrViewerYaw;
+        if (refPos && refYaw !== null) {
+          const rawDiff = curAnchor.yaw - refYaw;
+          const deltaYaw = Math.abs(Math.atan2(Math.sin(rawDiff), Math.cos(rawDiff)));
+          const distPos = Math.hypot(curPos.x - refPos.x, curPos.y - refPos.y, curPos.z - refPos.z);
+          // When the OpenXR runtime recenters local-floor during a system overlay blur without
+          // emitting XRReferenceSpace.onreset, catch the shift across the post-blur window.
+          if (deltaYaw >= 0.12 || distPos >= 0.1) {
+            this.xrBlurReturnUntilMs = 0;
+            this.xrPreBlurPos = null;
+            this.xrPreBlurYaw = null;
+            this.recenter();
+          }
+        }
+      }
+    } else if (
+      this.xrAnchor &&
+      this.lastXrViewerPos &&
+      this.lastXrViewerYaw !== null &&
+      !isZeroIdentityPose &&
+      dtMs > 0 &&
+      dtMs <= 120
+    ) {
+      // Direct non-blurring OpenXR runtime recenter (e.g. holding the controller System/Menu
+      // button): viewer pose teleports instantaneously back onto the local-floor origin.
+      const snappedToOrigin = Math.hypot(curPos.x, curPos.z) < 0.25 && Math.abs(curAnchor.yaw) < 0.16;
+      if (snappedToOrigin) {
         const rawDiff = curAnchor.yaw - this.lastXrViewerYaw;
         const deltaYaw = Math.abs(Math.atan2(Math.sin(rawDiff), Math.cos(rawDiff)));
         const distPos = Math.hypot(
@@ -5059,9 +5186,8 @@ export class SpatialRenderer {
           curPos.y - this.lastXrViewerPos.y,
           curPos.z - this.lastXrViewerPos.z,
         );
-        // When the OpenXR runtime recenters local-floor during a system overlay blur without
-        // emitting XRReferenceSpace.onreset, re-anchor the virtual screen to the new forward.
-        if (deltaYaw >= 0.35 || distPos >= 0.3) {
+        const dtSec = Math.max(0.008, dtMs / 1000);
+        if ((deltaYaw >= 0.16 && deltaYaw / dtSec >= 10.0) || (distPos >= 0.15 && distPos / dtSec >= 6.0)) {
           this.recenter();
         }
       }

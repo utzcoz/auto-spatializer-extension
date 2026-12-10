@@ -1802,15 +1802,50 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     xrRaf!(80, makeFrame(headLeft90, null));
     expect(poses.at(-1)!.screenWorldPos.x).toBeLessThan(-2.0);
 
-    // 4. System overlay recenter (visible-blurred -> visible with jumped head yaw)
+    // 4. System overlay recenter (visible-blurred -> visible with delayed pose jump 2 frames later)
     //    recenters to +X even when OpenXR local-floor does not emit onreset.
     const visHandlers = listeners.get('visibilitychange') ?? [];
     fakeSession.visibilityState = 'visible-blurred';
     for (const fn of visHandlers) fn({});
     fakeSession.visibilityState = 'visible';
     for (const fn of visHandlers) fn({});
-    xrRaf!(96, makeFrame(headRight90, null));
+    // Frame 1 after blur still has old pose; Frame 2 delivers the recentered pose.
+    xrRaf!(96, makeFrame(headLeft90, null));
+    xrRaf!(112, makeFrame(headRight90, null));
     expect(poses.at(-1)!.screenWorldPos.x).toBeGreaterThan(2.0);
+
+    // 5. Direct non-blurring SteamVR origin-snap recenter (single-frame teleport from +X back
+    //    to origin -Z) recenters immediately without requiring visibilitychange or onreset.
+    xrRaf!(128, makeFrame(headFwd, null));
+    expect(poses.at(-1)!.screenWorldPos.z).toBeLessThan(-2.0);
+
+    // 6. Trigger-press (`selectstart`) aimed at CENTER followed by wrist recoil off-panel on
+    //    trigger release (`select`), even while holding capacitive grip (`buttons[1]`) after a
+    //    `squeezestart` event, still recenters cleanly to -X.
+    const squeezeStartHandlers = listeners.get('squeezestart') ?? [];
+    const selectStartHandlers = listeners.get('selectstart') ?? [];
+    controllerSource.gamepad.buttons[1] = { pressed: false, value: 0.75 };
+    for (const fn of squeezeStartHandlers) fn({ inputSource: controllerSource });
+    xrRaf!(144, makeFrame(headFwd, rayToRecenterTop));
+    for (const fn of selectStartHandlers) {
+      fn({ inputSource: controllerSource, frame: makeFrame(headFwd, rayToRecenterTop) });
+    }
+    const rayOffPanel = quatLookingAt(0, 1.5, -2.0);
+    for (const fn of selectHandlers) {
+      fn({ inputSource: controllerSource, frame: makeFrame(headLeft90, rayOffPanel) });
+    }
+    xrRaf!(160, makeFrame(headLeft90, rayOffPanel));
+    expect(poses.at(-1)!.screenWorldPos.x).toBeLessThan(-2.0);
+
+    // 7. Light thumb rest on touchpad (`buttons[2].value = 0.35`) must NOT latch `wasActive` and
+    //    block a deliberate click (`pressed = true`) from recentering back to -Z.
+    const padBtn = controllerSource.gamepad.buttons[2];
+    padBtn.value = 0.35;
+    xrRaf!(176, makeFrame(headLeft90, rayOffPanel));
+    padBtn.pressed = true;
+    padBtn.value = 1.0;
+    xrRaf!(192, makeFrame(headFwd, rayOffPanel));
+    expect(poses.at(-1)!.screenWorldPos.z).toBeLessThan(-2.0);
 
     renderer.dispose();
   });
