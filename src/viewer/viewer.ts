@@ -577,6 +577,12 @@ async function init(): Promise<void> {
       .catch(() => {});
   });
 
+  // Notify service worker AFTER tabCapture getUserMedia & message listener are active so the
+  // source tab syncs its live cropRect + video HUD state and unpauses if backgrounded.
+  void chrome.runtime
+    .sendMessage({ type: 'VIEWER_READY', sourceTabId: sessionInfo.sourceTabId })
+    .catch(() => {});
+
   void pumpDepth();
 }
 

@@ -166,6 +166,7 @@ export type RuntimeRequest =
   | { type: 'CONSUME_PENDING_VIDEO_RESUME' }
   | { type: 'FOCUS_TAB_FOR_XR_RESUME' }
   | { type: 'CHECK_CAPTURED_TAB_MEDIA' }
+  | { type: 'VIEWER_READY'; sourceTabId?: number }
   | { type: 'UPDATE_CAPTURE_MEDIA'; cropRect: NormalizedRect | null; title?: string }
   | {
       type: 'CAPTURE_VIDEO_STATE';
