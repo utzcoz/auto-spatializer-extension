@@ -6,7 +6,7 @@ import type { ExtensionSettings } from '../shared/types';
 import { AudioFocusManager } from './audio_focus';
 import { MediaDetector, type MediaTarget } from './media_detector';
 import { computeTopViewportNormalizedRect, SpatialOverlay } from './spatial_overlay';
-import { isVideoActivelyPlaying, selectBestResumableVideo } from './video_controller';
+import { selectBestResumableVideo, waitForResumableVideoElement } from './video_controller';
 
 let currentSettings: ExtensionSettings;
 let activeOverlay: SpatialOverlay | null = null;
@@ -59,103 +59,12 @@ function openMediaSpatializer(
   );
 }
 
-/**
- * Waits up to `timeoutMs` for a video on the newly navigated page that is actively playing
- * (or has a playable media source that begins playing when resumed). Avoids opening an empty
- * spatial overlay on static non-playing pages (e.g. season overview/index pages).
- */
-function waitForResumableVideo(timeoutMs: number): Promise<HTMLVideoElement | null> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let observer: MutationObserver | null = null;
-    let pollTimer: number | null = null;
-    let timeoutTimer: number | null = null;
-    const playAttempted = new WeakSet<HTMLVideoElement>();
-    const playFailed = new WeakSet<HTMLVideoElement>();
-
-    const finish = (video: HTMLVideoElement | null) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      observer?.disconnect();
-      if (pollTimer !== null) clearInterval(pollTimer);
-      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
-      resolve(video);
-    };
-
-    const check = () => {
-      if (settled) {
-        return;
-      }
-      const { video, activelyPlaying } = selectBestResumableVideo();
-      if (!video) {
-        return;
-      }
-      if (activelyPlaying) {
-        finish(video);
-        return;
-      }
-      if (video.ended) {
-        return;
-      }
-      if (!playAttempted.has(video) && (video.readyState >= 1 || Boolean(video.currentSrc || video.src))) {
-        playAttempted.add(video);
-        const onPlaying = () => {
-          video.removeEventListener('playing', onPlaying);
-          if (!settled && video.isConnected && !video.paused && !video.ended) {
-            finish(video);
-          }
-        };
-        video.addEventListener('playing', onPlaying, { once: true });
-        try {
-          const maybePromise = video.play?.();
-          if (maybePromise && typeof maybePromise.then === 'function') {
-            void maybePromise
-              .then(() => {
-                if (!settled && video.isConnected && !video.paused && !video.ended) {
-                  finish(video);
-                }
-              })
-              .catch(() => {
-                playFailed.add(video);
-              });
-          } else if (!video.paused && !video.ended) {
-            finish(video);
-          }
-        } catch {
-          playFailed.add(video);
-        }
-      } else if (playFailed.has(video) && isVideoActivelyPlaying(video)) {
-        finish(video);
-      }
-    };
-
-    check();
-    if (settled) {
-      return;
-    }
-
-    if (typeof MutationObserver !== 'undefined' && document.documentElement) {
-      observer = new MutationObserver(check);
-      observer.observe(document.documentElement, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['src'],
-      });
-    }
-    pollTimer = window.setInterval(check, 250);
-    timeoutTimer = window.setTimeout(() => finish(null), timeoutMs);
-  });
-}
-
 async function syncCapturedTabMedia(): Promise<void> {
-  const video = await waitForResumableVideo(15_000);
-  if (!video) {
+  const match = await waitForResumableVideoElement(15_000);
+  if (!match) {
     return;
   }
-  const cropRect = computeTopViewportNormalizedRect(video);
+  const cropRect = computeTopViewportNormalizedRect(match.video);
   await chrome.runtime
     .sendMessage({
       type: 'UPDATE_CAPTURE_MEDIA',
@@ -229,8 +138,13 @@ async function init(): Promise<void> {
         if (!peekRes?.resume || !currentSettings.enabled || activeOverlay) {
           return;
         }
-        const video = await waitForResumableVideo(20_000);
-        if (!video || !currentSettings.enabled || activeOverlay) {
+        // If Chromium was left unfocused/hidden behind the XR runtime after previous page unload,
+        // bring the tab forward first so sites that auto-pause background tabs begin playing!
+        if (peekRes.wasInXr && (document.visibilityState !== 'visible' || !document.hasFocus())) {
+          void chrome.runtime.sendMessage({ type: 'FOCUS_TAB_FOR_XR_RESUME' }).catch(() => {});
+        }
+        const match = await waitForResumableVideoElement(20_000);
+        if (!match || !currentSettings.enabled || activeOverlay) {
           return;
         }
         const resumeRes = (await chrome.runtime.sendMessage({
@@ -241,19 +155,19 @@ async function init(): Promise<void> {
         }
         const granted = pendingGrantedXrSession;
         pendingGrantedXrSession = null;
-        void video.play()?.catch?.(() => {});
-        openMediaSpatializer(
-          { kind: 'video', element: video },
-          false,
-          resumeRes.wasInXr
-            ? 'Next page playing — resuming VR (or click anywhere to continue VR)'
-            : undefined,
-          {
-            autoEnterXr: Boolean(resumeRes.wasInXr),
-            resumeFromNavigation: true,
-            preRequestedXrSession: granted,
-          },
-        );
+        void match.video.play()?.catch?.(() => {});
+        const hint = resumeRes.wasInXr
+          ? match.pausedByPolicy
+            ? 'New page paused — click anywhere to play & resume VR'
+            : 'Next page playing — resuming VR (or click anywhere to continue VR)'
+          : match.pausedByPolicy
+            ? 'New page paused — click Play to continue'
+            : undefined;
+        openMediaSpatializer({ kind: 'video', element: match.video }, false, hint, {
+          autoEnterXr: Boolean(resumeRes.wasInXr),
+          resumeFromNavigation: true,
+          preRequestedXrSession: granted,
+        });
       } catch {
         // Ignore resume errors during extension reload/navigation races.
       }

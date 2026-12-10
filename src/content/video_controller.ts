@@ -739,3 +739,184 @@ export class VideoPlaybackController {
     }
   }
 }
+
+export interface ResumableVideoMatch {
+  video: HTMLVideoElement;
+  pausedByPolicy: boolean;
+}
+
+/**
+ * Waits up to `timeoutMs` for a playable `<video>` on a newly navigated page.
+ * - Retries `video.play()` when media readiness (`loadedmetadata`/`loadeddata`/`canplay`)
+ *   or `src` updates instead of giving up after a single early `AbortError`.
+ * - If Chromium's autoplay policy or the site's player keeps a mounted playable video
+ *   paused past `pausedFallbackDelayMs` (default 1.6s), still resolves with
+ *   `pausedByPolicy: true` so the spatial overlay can open, focus the browser, and unlock
+ *   playback + WebXR in a single click instead of timing out on an empty void.
+ */
+export function waitForResumableVideoElement(
+  timeoutMs: number,
+  options?: {
+    pausedFallbackDelayMs?: number;
+    pollIntervalMs?: number;
+    selectVideo?: () => { video: HTMLVideoElement | null; activelyPlaying: boolean };
+  },
+): Promise<ResumableVideoMatch | null> {
+  const pausedFallbackDelayMs = options?.pausedFallbackDelayMs ?? 1600;
+  const pollIntervalMs = options?.pollIntervalMs ?? 250;
+  const pickVideo = options?.selectVideo ?? selectBestResumableVideo;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let observer: MutationObserver | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    const playState = new WeakMap<
+      HTMLVideoElement,
+      {
+        attempts: number;
+        lastAttemptMs: number;
+        lastSrc: string;
+        firstPlayableMs: number;
+        blockedByPolicy: boolean;
+      }
+    >();
+    const listenedVideos = new Set<HTMLVideoElement>();
+
+    const cleanupVideoListeners = () => {
+      for (const v of listenedVideos) {
+        v.removeEventListener('playing', check);
+        v.removeEventListener('loadedmetadata', check);
+        v.removeEventListener('loadeddata', check);
+        v.removeEventListener('canplay', check);
+      }
+      listenedVideos.clear();
+    };
+
+    const finish = (match: ResumableVideoMatch | null) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanupVideoListeners();
+      observer?.disconnect();
+      if (pollTimer !== null) clearInterval(pollTimer);
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+      resolve(match);
+    };
+
+    const check = () => {
+      if (settled) {
+        return;
+      }
+      const { video, activelyPlaying } = pickVideo();
+      if (!video) {
+        return;
+      }
+      if (activelyPlaying) {
+        finish({ video, pausedByPolicy: false });
+        return;
+      }
+      if (video.ended) {
+        return;
+      }
+      const curSrc = video.currentSrc || video.src || '';
+      const hasPlayableMedia = video.readyState >= 1 || Boolean(curSrc);
+      if (!hasPlayableMedia) {
+        return;
+      }
+
+      if (!listenedVideos.has(video)) {
+        listenedVideos.add(video);
+        video.addEventListener('playing', check);
+        video.addEventListener('loadedmetadata', check);
+        video.addEventListener('loadeddata', check);
+        video.addEventListener('canplay', check);
+      }
+
+      const now = performance.now();
+      let st = playState.get(video);
+      if (!st) {
+        st = {
+          attempts: 0,
+          lastAttemptMs: 0,
+          lastSrc: curSrc,
+          firstPlayableMs: now,
+          blockedByPolicy: false,
+        };
+        playState.set(video, st);
+      }
+      if (curSrc && curSrc !== st.lastSrc) {
+        st.lastSrc = curSrc;
+        st.attempts = 0;
+        st.blockedByPolicy = false;
+      }
+
+      const canRetryPlay =
+        !st.blockedByPolicy && st.attempts < 4 && (st.attempts === 0 || now - st.lastAttemptMs >= 350);
+      if (canRetryPlay) {
+        st.attempts++;
+        st.lastAttemptMs = now;
+        try {
+          const maybePromise = video.play?.();
+          if (maybePromise && typeof maybePromise.then === 'function') {
+            void maybePromise
+              .then(() => {
+                if (!settled && video.isConnected && !video.paused && !video.ended) {
+                  finish({ video, pausedByPolicy: false });
+                }
+              })
+              .catch((err: unknown) => {
+                const name = err instanceof Error ? err.name : '';
+                if (name === 'NotAllowedError') {
+                  st.blockedByPolicy = true;
+                }
+              });
+          } else if (!video.paused && !video.ended) {
+            finish({ video, pausedByPolicy: false });
+            return;
+          }
+        } catch (err: unknown) {
+          const name = err instanceof Error ? err.name : '';
+          if (name === 'NotAllowedError') {
+            st.blockedByPolicy = true;
+          }
+        }
+      }
+
+      if (isVideoActivelyPlaying(video)) {
+        finish({ video, pausedByPolicy: false });
+        return;
+      }
+      // If autoplay policy rejected play() or the page keeps a mounted video paused past the
+      // grace window, still resolve so the overlay opens, focuses the tab, and resumes on 1 click.
+      if (
+        (st.blockedByPolicy && now - st.firstPlayableMs >= Math.min(450, pausedFallbackDelayMs)) ||
+        now - st.firstPlayableMs >= pausedFallbackDelayMs
+      ) {
+        finish({ video, pausedByPolicy: true });
+      }
+    };
+
+    check();
+    if (settled) {
+      return;
+    }
+
+    if (
+      typeof MutationObserver !== 'undefined' &&
+      typeof document !== 'undefined' &&
+      document.documentElement
+    ) {
+      observer = new MutationObserver(check);
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['src'],
+      });
+    }
+    pollTimer = setInterval(check, pollIntervalMs);
+    timeoutTimer = setTimeout(() => finish(null), timeoutMs);
+  });
+}

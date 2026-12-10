@@ -118,11 +118,15 @@ export class SpatialOverlay {
   private continuousVideoWatchTimer: number | null = null;
   private watchedVideoEl: HTMLVideoElement | null = null;
   private trackedVideoSrc = '';
+  private trackedLocationHref = typeof location !== 'undefined' ? location.href : '';
+  private lastResumeHeartbeatAtMs = 0;
   private userRequestedExit = false;
   private userPausedVideo = false;
   private wasVideoPlayingBeforeXr = false;
   private xrAutoResumeGuardUntilMs = 0;
   private xrResumeRecheckTimer: number | null = null;
+  private xrResumeSecondTimer: number | null = null;
+  private xrResumeCanPlayEl: HTMLVideoElement | null = null;
   private depthEpoch = 0;
 
   constructor(
@@ -546,6 +550,9 @@ export class SpatialOverlay {
           this.xrBtn.textContent = 'Exit WebXR';
           this.setHostHiddenForDirectXr(true);
           this.armVideoPlaybackGuard(1800);
+          if (this.frameSource.isVideo) {
+            this.heartbeatPendingVideoResume(true);
+          }
           // Start heavy WebGPU neural depth only AFTER OpenXR session setup succeeds so
           // cold first-click Adreno/Turnip Vulkan swapchain init never contends with 100MB ONNX.
           this.scheduleDeferredDepthPipeline(320);
@@ -736,20 +743,24 @@ export class SpatialOverlay {
     const activeMediaEl = this.frameSource.element;
     this.audioFocus.acquire(activeMediaEl);
     if (activeMediaEl instanceof HTMLVideoElement) {
-      this.wasVideoPlayingBeforeXr = !activeMediaEl.paused && !activeMediaEl.ended;
+      this.wasVideoPlayingBeforeXr =
+        (!activeMediaEl.paused && !activeMediaEl.ended) || this.resumeFromNavigation;
       if (
-        options?.autoEnterXr &&
+        (options?.autoEnterXr || this.resumeFromNavigation) &&
         activeMediaEl.paused &&
-        !activeMediaEl.ended &&
-        activeMediaEl.currentTime === 0
+        !activeMediaEl.ended
       ) {
         this.wasVideoPlayingBeforeXr = true;
         void activeMediaEl.play()?.catch?.(() => {});
+        if (this.resumeFromNavigation) {
+          this.armVideoPlaybackGuard(5000);
+        }
       }
       this.spatialAudio.attach(activeMediaEl);
     }
     if (this.frameSource.isVideo) {
       this.startContinuousVideoWatch();
+      this.heartbeatPendingVideoResume(Boolean(options?.autoEnterXr || this.resumeFromNavigation));
     }
     void chrome.runtime
       .sendMessage({
@@ -782,6 +793,12 @@ export class SpatialOverlay {
         return;
       }
       this.oneClickResumeXr = false;
+      // Unlock autoplay synchronously inside this fresh user click gesture before entering VR.
+      const v = this.videoController.getVideo();
+      if (v && !this.userPausedVideo && v.paused && !v.ended) {
+        this.wasVideoPlayingBeforeXr = true;
+        void v.play()?.catch?.(() => {});
+      }
       void this.tryDirectXrEntry(this.directXrModeUsed, null);
     };
     this.canvas.addEventListener('click', handleOneClickXrResume);
@@ -895,11 +912,41 @@ export class SpatialOverlay {
     this.videoController.togglePlayPause();
   }
 
+  private heartbeatPendingVideoResume(wasInXr: boolean): void {
+    if (this.disposed || this.userRequestedExit || !this.frameSource.isVideo) {
+      return;
+    }
+    this.lastResumeHeartbeatAtMs = performance.now();
+    void chrome.runtime.sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr }).catch(() => {});
+  }
+
+  private onXrGuardCanPlay = (): void => {
+    if (this.disposed || this.userPausedVideo || !this.wasVideoPlayingBeforeXr) {
+      return;
+    }
+    if (performance.now() > this.xrAutoResumeGuardUntilMs) {
+      this.detachXrGuardCanPlay();
+      return;
+    }
+    const v = this.videoController.getVideo();
+    if (v?.paused && !v.ended) {
+      void v.play()?.catch?.(() => {});
+    }
+  };
+
+  private detachXrGuardCanPlay(): void {
+    if (this.xrResumeCanPlayEl) {
+      this.xrResumeCanPlayEl.removeEventListener('canplay', this.onXrGuardCanPlay);
+      this.xrResumeCanPlayEl.removeEventListener('loadeddata', this.onXrGuardCanPlay);
+      this.xrResumeCanPlayEl = null;
+    }
+  }
+
   private armVideoPlaybackGuard(durationMs: number): void {
     if (this.disposed) {
       return;
     }
-    this.xrAutoResumeGuardUntilMs = performance.now() + durationMs;
+    this.xrAutoResumeGuardUntilMs = Math.max(this.xrAutoResumeGuardUntilMs, performance.now() + durationMs);
     const tryResume = () => {
       if (this.disposed || this.userPausedVideo || !this.wasVideoPlayingBeforeXr) {
         return;
@@ -909,14 +956,28 @@ export class SpatialOverlay {
         void v.play()?.catch?.(() => {});
       }
     };
+    const activeVid = this.videoController.getVideo();
+    if (activeVid && activeVid !== this.xrResumeCanPlayEl) {
+      this.detachXrGuardCanPlay();
+      this.xrResumeCanPlayEl = activeVid;
+      activeVid.addEventListener('canplay', this.onXrGuardCanPlay);
+      activeVid.addEventListener('loadeddata', this.onXrGuardCanPlay);
+    }
     tryResume();
     if (this.xrResumeRecheckTimer !== null) {
       clearTimeout(this.xrResumeRecheckTimer);
+    }
+    if (this.xrResumeSecondTimer !== null) {
+      clearTimeout(this.xrResumeSecondTimer);
     }
     this.xrResumeRecheckTimer = window.setTimeout(() => {
       this.xrResumeRecheckTimer = null;
       tryResume();
     }, 350);
+    this.xrResumeSecondTimer = window.setTimeout(() => {
+      this.xrResumeSecondTimer = null;
+      tryResume();
+    }, 1250);
   }
 
   private handleXrVideoAction(action: XrVideoAction): void {
@@ -1182,6 +1243,11 @@ export class SpatialOverlay {
     if (this.renderer.isInXr) {
       await this.renderer.exitXr();
       return;
+    }
+    const v = this.videoController.getVideo();
+    if (v && !this.userPausedVideo && v.paused && !v.ended) {
+      this.wasVideoPlayingBeforeXr = true;
+      void v.play()?.catch?.(() => {});
     }
     try {
       // Call enterXr synchronously inside click gesture (zero prior await).
@@ -1464,6 +1530,10 @@ export class SpatialOverlay {
     this.inFlight = false;
     this.hasTuned = false;
     this.syncVideoPlaybackUi(this.videoController.getState());
+    if (!this.userPausedVideo) {
+      this.wasVideoPlayingBeforeXr = true;
+      this.armVideoPlaybackGuard(4000);
+    }
   }
 
   private startContinuousVideoWatch(): void {
@@ -1479,6 +1549,24 @@ export class SpatialOverlay {
     this.continuousVideoWatchTimer = window.setInterval(() => {
       if (this.disposed || !this.frameSource.isVideo) {
         return;
+      }
+      // Keep cross-page resume token warm in chrome.storage.session so MV3 SW sleep or dropped
+      // beforeunload messages never lose VR resume state when a season finishes and navigates.
+      const now = performance.now();
+      if (!this.userRequestedExit && now - this.lastResumeHeartbeatAtMs >= 25_000) {
+        this.heartbeatPendingVideoResume(
+          this.renderer.isInXr || this.wasInXrBeforeUnload || this.resumeFromNavigation,
+        );
+      }
+      // Detect SPA season navigation (history.pushState URL change without full document reload)
+      // so a paused next-season video resumes automatically.
+      const curHref = typeof location !== 'undefined' ? location.href : '';
+      if (curHref && this.trackedLocationHref && curHref !== this.trackedLocationHref) {
+        this.trackedLocationHref = curHref;
+        if (!this.userPausedVideo) {
+          this.wasVideoPlayingBeforeXr = true;
+          this.armVideoPlaybackGuard(4500);
+        }
       }
       const cur = this.frameSource.element instanceof HTMLVideoElement ? this.frameSource.element : null;
       const candidates = findEligiblePageVideos();
@@ -1555,6 +1643,10 @@ export class SpatialOverlay {
       // Ignore scroll failures in restricted/headless environments.
     }
     void nextVideo.play()?.catch?.(() => {});
+    if (!this.userPausedVideo) {
+      this.wasVideoPlayingBeforeXr = true;
+      this.armVideoPlaybackGuard(4000);
+    }
 
     this.lastDepthSentAt = 0;
     this.lastDepthCompletedAt = 0;
@@ -1921,6 +2013,11 @@ export class SpatialOverlay {
       clearTimeout(this.xrResumeRecheckTimer);
       this.xrResumeRecheckTimer = null;
     }
+    if (this.xrResumeSecondTimer !== null) {
+      clearTimeout(this.xrResumeSecondTimer);
+      this.xrResumeSecondTimer = null;
+    }
+    this.detachXrGuardCanPlay();
     if (this.continuousVideoWatchTimer !== null) {
       clearInterval(this.continuousVideoWatchTimer);
       this.continuousVideoWatchTimer = null;

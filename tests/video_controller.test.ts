@@ -7,6 +7,7 @@ import {
   resolveVideoNavigation,
   selectBestResumableVideo,
   VideoPlaybackController,
+  waitForResumableVideoElement,
 } from '../src/content/video_controller';
 
 describe('formatMediaTime', () => {
@@ -390,5 +391,50 @@ describe('VideoPlaybackController and cross-page navigation resolution', () => {
     // Empty page returns null
     const emptyRoot = { querySelectorAll: () => [] } as unknown as ParentNode;
     expect(selectBestResumableVideo(emptyRoot)).toEqual({ video: null, activelyPlaying: false });
+  });
+
+  it('retries autoplay on AbortError and resolves paused-by-policy videos cleanly', async () => {
+    // 1. Autoplay blocked by Chromium policy (NotAllowedError) -> resolves quickly with pausedByPolicy=true
+    const blockedVid = createFakeVideo({ paused: true, src: 'https://example.com/season2-ep1.mp4' });
+    blockedVid.play = vi.fn(() => {
+      const err = new Error('play() failed because user did not interact');
+      err.name = 'NotAllowedError';
+      return Promise.reject(err);
+    });
+    const blockedMatch = await waitForResumableVideoElement(2000, {
+      pausedFallbackDelayMs: 60,
+      pollIntervalMs: 15,
+      selectVideo: () => ({ video: blockedVid, activelyPlaying: !blockedVid.paused }),
+    });
+    expect(blockedMatch).toEqual({ video: blockedVid, pausedByPolicy: true });
+
+    // 2. First play() fails with transient AbortError while MSE attaches -> retries & resolves playing
+    let calls = 0;
+    const retryVid = createFakeVideo({ paused: true, src: 'https://example.com/season2-ep2.mp4' });
+    retryVid.play = vi.fn(() => {
+      calls++;
+      if (calls === 1) {
+        const err = new Error('The play() request was interrupted');
+        err.name = 'AbortError';
+        return Promise.reject(err);
+      }
+      retryVid.paused = false;
+      return Promise.resolve();
+    });
+    const retryMatch = await waitForResumableVideoElement(2000, {
+      pausedFallbackDelayMs: 900,
+      pollIntervalMs: 25,
+      selectVideo: () => ({ video: retryVid, activelyPlaying: !retryVid.paused }),
+    });
+    expect(retryMatch).toEqual({ video: retryVid, pausedByPolicy: false });
+    expect(calls).toBeGreaterThanOrEqual(2);
+
+    // 3. Static page without any video returns null cleanly on timeout
+    const none = await waitForResumableVideoElement(50, {
+      pausedFallbackDelayMs: 30,
+      pollIntervalMs: 15,
+      selectVideo: () => ({ video: null, activelyPlaying: false }),
+    });
+    expect(none).toBeNull();
   });
 });

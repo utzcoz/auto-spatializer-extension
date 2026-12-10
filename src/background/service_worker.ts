@@ -9,7 +9,8 @@ initPerfTracingFromStorage();
 const OFFSCREEN_URL = 'offscreen.html';
 const MAX_FETCH_IMAGE_BYTES = 15 * 1024 * 1024;
 const CAPTURE_SESSION_TTL_MS = 60_000;
-const PENDING_VIDEO_RESUME_TTL_MS = 45_000;
+const PENDING_VIDEO_RESUME_TTL_MS = 90_000;
+const PENDING_RESUME_STORAGE_KEY = 'as_pending_video_resume';
 
 let offscreenCreating: Promise<void> | null = null;
 let offscreenKnownReady = false;
@@ -46,6 +47,53 @@ let activeViewerTabId: number | null = null;
 let activeViewerSourceTabId: number | null = null;
 const extensionMutedTabs = new Set<number>();
 const pendingVideoResume = new Map<number, { wasInXr: boolean; expiresAt: number }>();
+let pendingResumeHydrated = false;
+
+async function hydratePendingVideoResume(): Promise<void> {
+  if (pendingResumeHydrated) {
+    return;
+  }
+  pendingResumeHydrated = true;
+  try {
+    const res = await chrome.storage?.session?.get?.(PENDING_RESUME_STORAGE_KEY);
+    const saved = res?.[PENDING_RESUME_STORAGE_KEY] as
+      | Record<string, { wasInXr?: boolean; expiresAt?: number }>
+      | undefined;
+    if (saved && typeof saved === 'object') {
+      const now = Date.now();
+      for (const [key, val] of Object.entries(saved)) {
+        const tabId = Number(key);
+        if (
+          Number.isInteger(tabId) &&
+          val &&
+          typeof val.expiresAt === 'number' &&
+          val.expiresAt > now &&
+          !pendingVideoResume.has(tabId)
+        ) {
+          pendingVideoResume.set(tabId, {
+            wasInXr: Boolean(val.wasInXr),
+            expiresAt: val.expiresAt,
+          });
+        }
+      }
+    }
+  } catch {
+    // Session storage unavailable in some test environments; fall back to memory map.
+  }
+}
+
+function persistPendingVideoResume(): void {
+  const now = Date.now();
+  const record: Record<string, { wasInXr: boolean; expiresAt: number }> = {};
+  for (const [tabId, entry] of pendingVideoResume.entries()) {
+    if (entry.expiresAt > now) {
+      record[String(tabId)] = entry;
+    } else {
+      pendingVideoResume.delete(tabId);
+    }
+  }
+  void chrome.storage?.session?.set?.({ [PENDING_RESUME_STORAGE_KEY]: record })?.catch?.(() => {});
+}
 
 async function restoreExtensionMutedTabs(excludeTabId?: number): Promise<void> {
   for (const tabId of [...extensionMutedTabs]) {
@@ -504,6 +552,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         wasInXr: Boolean(req.wasInXr),
         expiresAt: Date.now() + PENDING_VIDEO_RESUME_TTL_MS,
       });
+      persistPendingVideoResume();
     }
     sendResponse({ ok: typeof tabId === 'number' });
     return false;
@@ -513,6 +562,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = sender.tab?.id;
     if (typeof tabId === 'number') {
       pendingVideoResume.delete(tabId);
+      persistPendingVideoResume();
     }
     sendResponse({ ok: true });
     return false;
@@ -520,32 +570,40 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (req.type === 'PEEK_PENDING_VIDEO_RESUME') {
     const tabId = sender.tab?.id;
-    if (typeof tabId === 'number') {
-      const entry = pendingVideoResume.get(tabId);
-      if (entry && entry.expiresAt > Date.now()) {
-        sendResponse({ resume: true, wasInXr: entry.wasInXr });
-        return false;
+    void (async () => {
+      await hydratePendingVideoResume();
+      if (typeof tabId === 'number') {
+        const entry = pendingVideoResume.get(tabId);
+        if (entry && entry.expiresAt > Date.now()) {
+          sendResponse({ resume: true, wasInXr: entry.wasInXr });
+          return;
+        }
+        if (entry) {
+          pendingVideoResume.delete(tabId);
+          persistPendingVideoResume();
+        }
       }
-      if (entry) {
-        pendingVideoResume.delete(tabId);
-      }
-    }
-    sendResponse({ resume: false, wasInXr: false });
-    return false;
+      sendResponse({ resume: false, wasInXr: false });
+    })();
+    return true;
   }
 
   if (req.type === 'CONSUME_PENDING_VIDEO_RESUME') {
     const tabId = sender.tab?.id;
-    if (typeof tabId === 'number') {
-      const entry = pendingVideoResume.get(tabId);
-      pendingVideoResume.delete(tabId);
-      if (entry && entry.expiresAt > Date.now()) {
-        sendResponse({ resume: true, wasInXr: entry.wasInXr });
-        return false;
+    void (async () => {
+      await hydratePendingVideoResume();
+      if (typeof tabId === 'number') {
+        const entry = pendingVideoResume.get(tabId);
+        pendingVideoResume.delete(tabId);
+        persistPendingVideoResume();
+        if (entry && entry.expiresAt > Date.now()) {
+          sendResponse({ resume: true, wasInXr: entry.wasInXr });
+          return;
+        }
       }
-    }
-    sendResponse({ resume: false, wasInXr: false });
-    return false;
+      sendResponse({ resume: false, wasInXr: false });
+    })();
+    return true;
   }
 
   if (req.type === 'FOCUS_TAB_FOR_XR_RESUME') {
@@ -593,8 +651,28 @@ chrome.tabs?.onUpdated?.addListener((updatedTabId, changeInfo) => {
   }
 });
 
+chrome.tabs?.onCreated?.addListener((createdTab) => {
+  const newTabId = createdTab.id;
+  const openerTabId = createdTab.openerTabId;
+  if (typeof newTabId !== 'number' || typeof openerTabId !== 'number') {
+    return;
+  }
+  void hydratePendingVideoResume().then(() => {
+    const openerEntry = pendingVideoResume.get(openerTabId);
+    if (openerEntry && openerEntry.expiresAt > Date.now()) {
+      pendingVideoResume.set(newTabId, {
+        wasInXr: openerEntry.wasInXr,
+        expiresAt: Date.now() + PENDING_VIDEO_RESUME_TTL_MS,
+      });
+      persistPendingVideoResume();
+    }
+  });
+});
+
 chrome.tabs?.onRemoved?.addListener((removedTabId) => {
-  pendingVideoResume.delete(removedTabId);
+  if (pendingVideoResume.delete(removedTabId)) {
+    persistPendingVideoResume();
+  }
   if (removedTabId === activeViewerTabId) {
     activeViewerTabId = null;
     activeViewerSourceTabId = null;
