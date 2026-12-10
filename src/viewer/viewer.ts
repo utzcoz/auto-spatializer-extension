@@ -223,6 +223,15 @@ async function init(): Promise<void> {
       settings = { ...settings, vrEnvironment: mode };
       void saveSettings({ vrEnvironment: mode });
     },
+    onVideoAction: (action) => {
+      void chrome.runtime
+        .sendMessage({
+          type: 'CAPTURE_VIDEO_ACTION',
+          sourceTabId: sessionInfo?.sourceTabId,
+          action,
+        })
+        .catch(() => {});
+    },
     onXrStateChange: (inXr, msg) => {
       if (inXr) {
         enterXrBtn.textContent = 'Exit WebXR';
@@ -511,7 +520,18 @@ async function init(): Promise<void> {
       type?: string;
       cropRect?: NormalizedRect | null;
       title?: string;
+      state?: {
+        hasVideo: boolean;
+        paused: boolean;
+        currentTime: number;
+        duration: number;
+        canSeek: boolean;
+      };
     };
+    if (msg.type === 'CAPTURE_VIDEO_STATE' && msg.state) {
+      renderer?.updateVideoHudState(msg.state);
+      return;
+    }
     if (msg.type !== 'UPDATE_CAPTURE_MEDIA' || !sessionInfo) {
       return;
     }

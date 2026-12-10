@@ -399,6 +399,8 @@ async function openTabCaptureViewer(
     .catch(() => chrome.tabs.create({ url: viewerUrl, active: true }));
   activeViewerTabId = createdTab.id ?? null;
   activeViewerSourceTabId = sourceTabId;
+  // Kick off live video-HUD + crop synchronization on the source tab immediately.
+  void chrome.tabs.sendMessage(sourceTabId, { type: 'SYNC_CAPTURED_TAB_MEDIA' }).catch(() => {});
   return { ok: true };
 }
 
@@ -636,17 +638,45 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (req.type === 'CAPTURE_VIDEO_STATE') {
+    const tabId = sender.tab?.id;
+    if (typeof tabId === 'number' && activeViewerTabId !== null && activeViewerSourceTabId === tabId) {
+      void chrome.tabs
+        .sendMessage(activeViewerTabId, {
+          type: 'CAPTURE_VIDEO_STATE',
+          state: req.state,
+        })
+        .catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (req.type === 'CAPTURE_VIDEO_ACTION') {
+    const targetTabId = req.sourceTabId ?? activeViewerSourceTabId;
+    if (typeof targetTabId === 'number') {
+      void chrome.tabs
+        .sendMessage(targetTabId, {
+          type: 'CAPTURE_VIDEO_ACTION',
+          action: req.action,
+        })
+        .catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
   return false;
 });
 
 chrome.tabs?.onUpdated?.addListener((updatedTabId, changeInfo) => {
   if (
-    changeInfo.status === 'complete' &&
+    (changeInfo.status === 'complete' || Boolean(changeInfo.url)) &&
     activeViewerTabId !== null &&
     activeViewerSourceTabId === updatedTabId
   ) {
-    // Source tab navigated to a new season/episode page while XR Tab viewer is streaming:
-    // ask the new page's content script to locate the playing video and sync its cropRect.
+    // Source tab navigated to a new season/episode page (MPA or SPA) while XR Tab viewer is
+    // streaming: ask the source tab's content script to auto-play and sync cropRect + HUD state.
     void chrome.tabs.sendMessage(updatedTabId, { type: 'SYNC_CAPTURED_TAB_MEDIA' }).catch(() => {});
   }
 });

@@ -558,15 +558,20 @@ export class SpatialOverlay {
           this.scheduleDeferredDepthPipeline(320);
         } else {
           if (this.directXrSession && !this.disposed) {
+            const curVid = this.videoController.getVideo();
+            const nearEndOfVideo = Boolean(
+              curVid &&
+                Number.isFinite(curVid.duration) &&
+                curVid.duration > 10 &&
+                curVid.currentTime >= curVid.duration - 10,
+            );
             const recentlyEndedVideo =
               this.watchedVideoEndedAtMs > 0 && performance.now() - this.watchedVideoEndedAtMs < 20_000;
-            if (this.pageUnloading || recentlyEndedVideo) {
+            if (this.pageUnloading || recentlyEndedVideo || nearEndOfVideo) {
               // Cross-page navigation or post-episode teardown ended XRSession: preserve
-              // cross-page resume state instead of falsely marking userRequestedExit = true!
+              // cross-page resume state instead of closing or clearing pending resume!
               this.directXrSession = false;
-              void chrome.runtime
-                .sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr: true })
-                .catch(() => {});
+              this.heartbeatPendingVideoResume(true);
               this.setHostHiddenForDirectXr(false);
               this.oneClickResumeXr = true;
               this.scheduleDeferredDepthPipeline(0);
@@ -596,8 +601,9 @@ export class SpatialOverlay {
               }, 150);
               return;
             }
+            // Do NOT set userRequestedExit=true on passive XRSession termination: cross-page
+            // navigations (including iframe teardown) can end XRSession before beforeunload fires!
             this.directXrSession = false;
-            this.userRequestedExit = true;
             this.dispose();
             return;
           }
@@ -1297,11 +1303,8 @@ export class SpatialOverlay {
       clearTimeout(this.pendingResumeClearTimer);
       this.pendingResumeClearTimer = null;
     }
-    const wasInXr = this.renderer.isInXr;
-    this.pendingResumeClearTimer = window.setTimeout(() => {
-      this.pendingResumeClearTimer = null;
-      void chrome.runtime.sendMessage({ type: 'CLEAR_PENDING_VIDEO_RESUME' }).catch(() => {});
-    }, 2500);
+    const wasInXr = this.renderer.isInXr || this.wasInXrBeforeUnload || this.resumeFromNavigation;
+    this.lastResumeHeartbeatAtMs = performance.now();
     await chrome.runtime.sendMessage({ type: 'SET_PENDING_VIDEO_RESUME', wasInXr }).catch(() => {});
   }
 
@@ -1446,6 +1449,22 @@ export class SpatialOverlay {
       .catch(() => {});
   };
 
+  private onDocVisibilityChange = (): void => {
+    if (
+      this.disposed ||
+      document.visibilityState !== 'visible' ||
+      this.userPausedVideo ||
+      !this.frameSource.isVideo
+    ) {
+      return;
+    }
+    const v = this.videoController.getVideo();
+    if (v?.paused && !v.ended && (this.resumeFromNavigation || this.wasVideoPlayingBeforeXr)) {
+      this.wasVideoPlayingBeforeXr = true;
+      this.armVideoPlaybackGuard(3000);
+    }
+  };
+
   private onWindowPageHide = (): void => {
     if (this.disposed || this.userRequestedExit || !this.frameSource.isVideo) {
       return;
@@ -1543,6 +1562,7 @@ export class SpatialOverlay {
     }
     window.addEventListener('beforeunload', this.onWindowPageHide);
     window.addEventListener('pagehide', this.onWindowPageHide);
+    document.addEventListener('visibilitychange', this.onDocVisibilityChange);
     if (this.continuousVideoWatchTimer !== null) {
       clearInterval(this.continuousVideoWatchTimer);
     }
@@ -2025,6 +2045,7 @@ export class SpatialOverlay {
     this.detachWatchedVideoListeners();
     window.removeEventListener('beforeunload', this.onWindowPageHide);
     window.removeEventListener('pagehide', this.onWindowPageHide);
+    document.removeEventListener('visibilitychange', this.onDocVisibilityChange);
     if (this.deferredDepthTimer !== null) {
       clearTimeout(this.deferredDepthTimer);
       this.deferredDepthTimer = null;

@@ -164,7 +164,27 @@ export type RuntimeRequest =
   | { type: 'PEEK_PENDING_VIDEO_RESUME' }
   | { type: 'CONSUME_PENDING_VIDEO_RESUME' }
   | { type: 'FOCUS_TAB_FOR_XR_RESUME' }
-  | { type: 'UPDATE_CAPTURE_MEDIA'; cropRect: NormalizedRect | null; title?: string };
+  | { type: 'UPDATE_CAPTURE_MEDIA'; cropRect: NormalizedRect | null; title?: string }
+  | {
+      type: 'CAPTURE_VIDEO_STATE';
+      state: {
+        hasVideo: boolean;
+        paused: boolean;
+        currentTime: number;
+        duration: number;
+        canSeek: boolean;
+      };
+    }
+  | {
+      type: 'CAPTURE_VIDEO_ACTION';
+      sourceTabId?: number;
+      action:
+        | { type: 'play-pause' }
+        | { type: 'prev' }
+        | { type: 'next' }
+        | { type: 'seek-delta'; deltaSeconds: number }
+        | { type: 'seek-fraction'; fraction: number };
+    };
 
 export const VIDEO_RESOLUTION_MAX_DIM: Record<VideoResolutionPreset, number> = {
   fast: 196,

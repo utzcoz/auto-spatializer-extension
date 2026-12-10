@@ -6,13 +6,19 @@ import type { ExtensionSettings } from '../shared/types';
 import { AudioFocusManager } from './audio_focus';
 import { MediaDetector, type MediaTarget } from './media_detector';
 import { computeTopViewportNormalizedRect, SpatialOverlay } from './spatial_overlay';
-import { selectBestResumableVideo, waitForResumableVideoElement } from './video_controller';
+import {
+  selectBestResumableVideo,
+  VideoPlaybackController,
+  waitForResumableVideoElement,
+} from './video_controller';
 
 let currentSettings: ExtensionSettings;
 let activeOverlay: SpatialOverlay | null = null;
 let detector: MediaDetector | null = null;
 let cachedXrMode: XrSessionMode | null = null;
 let pendingGrantedXrSession: PreRequestedXrSession | null = null;
+let capturedMediaSyncTimer: number | null = null;
+let capturedVideoController: VideoPlaybackController | null = null;
 const remoteAudioFocus = new AudioFocusManager();
 
 function closeActiveOverlay(): void {
@@ -59,12 +65,56 @@ function openMediaSpatializer(
   );
 }
 
+function stopCapturedMediaSync(): void {
+  if (capturedMediaSyncTimer !== null) {
+    clearInterval(capturedMediaSyncTimer);
+    capturedMediaSyncTimer = null;
+  }
+  capturedVideoController?.dispose();
+  capturedVideoController = null;
+}
+
 async function syncCapturedTabMedia(): Promise<void> {
   const match = await waitForResumableVideoElement(15_000);
   if (!match) {
     return;
   }
-  const cropRect = computeTopViewportNormalizedRect(match.video);
+  const vid = match.video;
+  if (vid.paused && !vid.ended) {
+    void vid.play()?.catch?.(() => {});
+  }
+  stopCapturedMediaSync();
+  capturedVideoController = new VideoPlaybackController(vid, {
+    onSwitchVideo: (nextVid) => {
+      capturedVideoController?.setVideo(nextVid);
+      void nextVid.play()?.catch?.(() => {});
+    },
+  });
+  const pushState = () => {
+    const activeVid = capturedVideoController?.getVideo() ?? vid;
+    if (!activeVid.isConnected) {
+      const replacement = selectBestResumableVideo().video;
+      if (replacement) {
+        capturedVideoController?.setVideo(replacement);
+        void replacement.play()?.catch?.(() => {});
+      }
+    }
+    const st = capturedVideoController?.getState();
+    if (!st) return;
+    void chrome.runtime
+      .sendMessage({
+        type: 'CAPTURE_VIDEO_STATE',
+        state: {
+          hasVideo: st.hasVideo,
+          paused: st.paused,
+          currentTime: st.currentTime,
+          duration: st.duration,
+          canSeek: st.canSeek,
+        },
+      })
+      .catch(() => {});
+  };
+  const cropRect = computeTopViewportNormalizedRect(vid);
   await chrome.runtime
     .sendMessage({
       type: 'UPDATE_CAPTURE_MEDIA',
@@ -72,6 +122,37 @@ async function syncCapturedTabMedia(): Promise<void> {
       title: document.title || undefined,
     })
     .catch(() => {});
+  pushState();
+  capturedMediaSyncTimer = window.setInterval(pushState, 500);
+}
+
+function handleCapturedVideoAction(action: { type: string; deltaSeconds?: number; fraction?: number }): void {
+  if (!capturedVideoController) {
+    const { video } = selectBestResumableVideo();
+    if (video) {
+      capturedVideoController = new VideoPlaybackController(video);
+    }
+  }
+  if (!capturedVideoController) {
+    return;
+  }
+  switch (action.type) {
+    case 'play-pause':
+      capturedVideoController.togglePlayPause();
+      break;
+    case 'prev':
+      capturedVideoController.previousTrack();
+      break;
+    case 'next':
+      capturedVideoController.nextTrack();
+      break;
+    case 'seek-delta':
+      capturedVideoController.seekBySeconds(action.deltaSeconds ?? 0);
+      break;
+    case 'seek-fraction':
+      capturedVideoController.seekToFraction(action.fraction ?? 0);
+      break;
+  }
 }
 
 async function init(): Promise<void> {
@@ -182,6 +263,7 @@ async function init(): Promise<void> {
       type?: string;
       activeSessionId?: string;
       active?: boolean;
+      action?: { type: string; deltaSeconds?: number; fraction?: number };
     };
     if (msg.type === 'CLOSE_SPATIAL_OVERLAY') {
       closeActiveOverlay();
@@ -189,6 +271,10 @@ async function init(): Promise<void> {
     }
     if (msg.type === 'SYNC_CAPTURED_TAB_MEDIA') {
       void syncCapturedTabMedia();
+      return;
+    }
+    if (msg.type === 'CAPTURE_VIDEO_ACTION' && msg.action) {
+      handleCapturedVideoAction(msg.action);
       return;
     }
     if (msg.type === 'SYNC_FRAME_AUDIO_FOCUS') {
