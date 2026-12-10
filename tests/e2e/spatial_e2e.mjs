@@ -1413,6 +1413,41 @@ async function run() {
       `  [PASS] 5C 1-click resume unlocked playback + depth on /season2.html (${s2DepthOv.statusText})`,
     );
 
+    // 5D: Verify popup Nonstop Cross-Page VR (XR Tab) toggle persists + Launch XR Tab control exists
+    const verifyPopup = await cdp.send('Target.createTarget', {
+      url: `chrome-extension://${extId}/popup.html`,
+    });
+    const { sessionId: verifyPopupSession } = await cdp.send('Target.attachToTarget', {
+      targetId: verifyPopup.targetId,
+      flatten: true,
+    });
+    await sleep(450);
+    const popupCheck = await cdp.send(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
+          const toggle = document.getElementById('nonstop-cross-page-vr');
+          const launchBtn = document.getElementById('launch-xr-tab');
+          if (!toggle || !launchBtn) return { ok: false };
+          toggle.checked = true;
+          toggle.dispatchEvent(new Event('change'));
+          await new Promise((r) => setTimeout(r, 150));
+          const savedOn = await chrome.storage.local.get('nonstopCrossPageVr');
+          toggle.checked = false;
+          toggle.dispatchEvent(new Event('change'));
+          await new Promise((r) => setTimeout(r, 150));
+          return { ok: Boolean(savedOn.nonstopCrossPageVr), hasLaunchBtn: Boolean(launchBtn.textContent) };
+        })()`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      verifyPopupSession,
+    );
+    await cdp.send('Target.closeTarget', { targetId: verifyPopup.targetId });
+    assert.equal(popupCheck.result.value.ok, true, 'Nonstop Cross-Page VR toggle must persist to storage');
+    assert.equal(popupCheck.result.value.hasLaunchBtn, true, 'Launch Nonstop VR (XR Tab) button missing');
+    console.log('  [PASS] 5D Popup Nonstop Cross-Page VR (XR Tab) toggle & launch control verified');
+
     assert.equal(runtimeErrors.length, 0, `Unexpected runtime exceptions: ${JSON.stringify(runtimeErrors)}`);
     console.log('\n[ALL E2E SUITES PASSED] 0 runtime/WebGL errors across all 5 suites.');
   } finally {

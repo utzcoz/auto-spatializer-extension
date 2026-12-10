@@ -42,6 +42,50 @@ function openMediaSpatializer(
   if (!currentSettings.enabled) {
     return;
   }
+  if (fromUserGesture && media.kind === 'video' && currentSettings.nonstopCrossPageVr) {
+    const vid = media.element instanceof HTMLVideoElement ? media.element : null;
+    if (vid?.paused && !vid.ended) {
+      void vid.play()?.catch?.(() => {});
+    }
+    const cropRect = computeTopViewportNormalizedRect(media.element);
+    void chrome.runtime
+      .sendMessage({
+        type: 'OPEN_TAB_CAPTURE_VIEWER',
+        cropRect,
+        mediaType: 'video',
+        title: document.title || 'Spatial Video',
+      })
+      .then((res) => {
+        const reply = res as { ok?: boolean; error?: string } | undefined;
+        if (!reply?.ok) {
+          const fallbackHint =
+            reply?.error && /activeTab|invoked/i.test(reply.error)
+              ? 'Tip: click the extension icon -> Launch Nonstop VR (XR Tab) for nonstop cross-page VR'
+              : initialHint;
+          openDirectMediaSpatializer(media, false, fallbackHint, extra);
+        }
+      })
+      .catch(() => {
+        openDirectMediaSpatializer(media, false, initialHint, extra);
+      });
+    return;
+  }
+  openDirectMediaSpatializer(media, fromUserGesture, initialHint, extra);
+}
+
+function openDirectMediaSpatializer(
+  media: MediaTarget,
+  fromUserGesture = true,
+  initialHint?: string,
+  extra?: {
+    autoEnterXr?: boolean;
+    resumeFromNavigation?: boolean;
+    preRequestedXrSession?: PreRequestedXrSession | null;
+  },
+): void {
+  if (!currentSettings.enabled) {
+    return;
+  }
   closeActiveOverlay();
   detector?.setSuppressed(true);
   // Mount canvas and create the xrCompatible WebGL2 context synchronously first, then call
@@ -90,15 +134,36 @@ async function syncCapturedTabMedia(): Promise<void> {
       void nextVid.play()?.catch?.(() => {});
     },
   });
+  let lastCropKey = '';
+  const sendCropUpdate = (targetVid: HTMLVideoElement, force = false) => {
+    const cropRect = computeTopViewportNormalizedRect(targetVid);
+    const key = cropRect
+      ? [cropRect.x, cropRect.y, cropRect.width, cropRect.height].map((n) => n.toFixed(2)).join(':')
+      : 'null';
+    if (!force && key === lastCropKey) {
+      return;
+    }
+    lastCropKey = key;
+    void chrome.runtime
+      .sendMessage({
+        type: 'UPDATE_CAPTURE_MEDIA',
+        cropRect,
+        title: document.title || undefined,
+      })
+      .catch(() => {});
+  };
   const pushState = () => {
-    const activeVid = capturedVideoController?.getVideo() ?? vid;
-    if (!activeVid.isConnected) {
+    let activeVid = capturedVideoController?.getVideo() ?? vid;
+    if (!activeVid.isConnected || activeVid.ended) {
       const replacement = selectBestResumableVideo().video;
-      if (replacement) {
+      if (replacement && replacement !== activeVid) {
+        activeVid = replacement;
         capturedVideoController?.setVideo(replacement);
         void replacement.play()?.catch?.(() => {});
+        sendCropUpdate(replacement, true);
       }
     }
+    sendCropUpdate(activeVid, false);
     const st = capturedVideoController?.getState();
     if (!st) return;
     void chrome.runtime
@@ -114,14 +179,7 @@ async function syncCapturedTabMedia(): Promise<void> {
       })
       .catch(() => {});
   };
-  const cropRect = computeTopViewportNormalizedRect(vid);
-  await chrome.runtime
-    .sendMessage({
-      type: 'UPDATE_CAPTURE_MEDIA',
-      cropRect,
-      title: document.title || undefined,
-    })
-    .catch(() => {});
+  sendCropUpdate(vid, true);
   pushState();
   capturedMediaSyncTimer = window.setInterval(pushState, 500);
 }
@@ -211,6 +269,16 @@ async function init(): Promise<void> {
   if (currentSettings.enabled) {
     void (async () => {
       try {
+        // Race-free XR Tab capture check: if an active XR Tab viewer is streaming this tab,
+        // sync the new page's video player + cropRect directly into the uninterrupted XR Tab
+        // instead of opening a duplicate in-page overlay.
+        const capRes = (await chrome.runtime.sendMessage({
+          type: 'CHECK_CAPTURED_TAB_MEDIA',
+        })) as { captured?: boolean } | undefined;
+        if (capRes?.captured) {
+          void syncCapturedTabMedia();
+          return;
+        }
         // Non-destructive peek first so both top-frame and iframe video players can race safely;
         // only the frame that actually finds a playing/resumable video consumes the token.
         const peekRes = (await chrome.runtime.sendMessage({

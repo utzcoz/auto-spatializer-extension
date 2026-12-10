@@ -27,6 +27,7 @@ const FULL_RECT: NormalizedRect = { x: 0, y: 0, width: 1, height: 1 };
 const statusEl = document.getElementById('status') as HTMLSpanElement;
 const toggleCropBtn = document.getElementById('toggle-crop') as HTMLButtonElement;
 const enterXrBtn = document.getElementById('enter-xr') as HTMLButtonElement;
+const xrPromptBtn = document.getElementById('xr-prompt') as HTMLButtonElement | null;
 const exitBtn = document.getElementById('exit') as HTMLButtonElement;
 const canvas = document.getElementById('canvas') as HTMLCanvasElement;
 const video = document.getElementById('capture-video') as HTMLVideoElement;
@@ -235,9 +236,11 @@ async function init(): Promise<void> {
     onXrStateChange: (inXr, msg) => {
       if (inXr) {
         enterXrBtn.textContent = 'Exit WebXR';
+        if (xrPromptBtn) xrPromptBtn.hidden = true;
       } else {
         void SpatialRenderer.detectBestXrMode().then((mode) => {
           enterXrBtn.textContent = mode === 'immersive-ar' ? 'Enter WebXR (AR)' : 'Enter WebXR';
+          if (xrPromptBtn && mode) xrPromptBtn.hidden = false;
         });
       }
       if (msg) statusEl.textContent = msg;
@@ -245,9 +248,21 @@ async function init(): Promise<void> {
     onExitRequested: () => void exitViewer(),
   });
 
+  const enterNonstopXr = async () => {
+    if (!renderer || renderer.isInXr) return;
+    try {
+      await renderer.enterXr();
+    } catch (err) {
+      statusEl.textContent = `WebXR error: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  };
+
   void SpatialRenderer.detectBestXrMode().then((mode) => {
     if (mode === 'immersive-ar') {
       enterXrBtn.textContent = 'Enter WebXR (AR)';
+    }
+    if (xrPromptBtn && mode && !renderer?.isInXr) {
+      xrPromptBtn.hidden = false;
     }
   });
 
@@ -262,16 +277,25 @@ async function init(): Promise<void> {
     toggleCropBtn.textContent = useMediaCrop ? 'Crop: Media' : 'Crop: Full Tab';
     renderer?.setParams({ cropRect: activeCropRect() });
   });
+  xrPromptBtn?.addEventListener('click', () => void enterNonstopXr());
+  let canvasDownX = 0;
+  let canvasDownY = 0;
+  canvas.addEventListener('pointerdown', (e) => {
+    canvasDownX = e.clientX;
+    canvasDownY = e.clientY;
+  });
+  canvas.addEventListener('pointerup', (e) => {
+    if (!xrPromptBtn || xrPromptBtn.hidden || renderer?.isInXr) return;
+    if (Math.hypot(e.clientX - canvasDownX, e.clientY - canvasDownY) <= 8) {
+      void enterNonstopXr();
+    }
+  });
   enterXrBtn.addEventListener('click', async () => {
     if (!renderer) return;
     if (renderer.isInXr) {
       await renderer.exitXr();
     } else {
-      try {
-        await renderer.enterXr();
-      } catch (err) {
-        statusEl.textContent = `WebXR error: ${err instanceof Error ? err.message : String(err)}`;
-      }
+      await enterNonstopXr();
     }
   });
 

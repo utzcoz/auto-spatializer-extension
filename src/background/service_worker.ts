@@ -623,6 +623,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (req.type === 'CHECK_CAPTURED_TAB_MEDIA') {
+    const tabId = sender.tab?.id;
+    const captured =
+      typeof tabId === 'number' && activeViewerTabId !== null && activeViewerSourceTabId === tabId;
+    sendResponse({ captured });
+    return false;
+  }
+
   if (req.type === 'UPDATE_CAPTURE_MEDIA') {
     const tabId = sender.tab?.id;
     if (typeof tabId === 'number' && activeViewerTabId !== null && activeViewerSourceTabId === tabId) {

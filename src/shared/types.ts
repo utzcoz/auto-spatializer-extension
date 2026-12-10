@@ -21,6 +21,7 @@ export type VrEnvironmentMode = 'ambient' | 'void' | 'venice';
 export interface ExtensionSettings {
   settingsVersion?: number;
   enabled: boolean;
+  nonstopCrossPageVr: boolean;
   comfortMode: boolean;
   depthPreset: DepthPreset;
   depthModel: DepthModelId;
@@ -164,6 +165,7 @@ export type RuntimeRequest =
   | { type: 'PEEK_PENDING_VIDEO_RESUME' }
   | { type: 'CONSUME_PENDING_VIDEO_RESUME' }
   | { type: 'FOCUS_TAB_FOR_XR_RESUME' }
+  | { type: 'CHECK_CAPTURED_TAB_MEDIA' }
   | { type: 'UPDATE_CAPTURE_MEDIA'; cropRect: NormalizedRect | null; title?: string }
   | {
       type: 'CAPTURE_VIDEO_STATE';
