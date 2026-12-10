@@ -451,6 +451,49 @@ async function run() {
       fs.createReadStream(TEST_PAGE).pipe(res);
       return;
     }
+    if (urlPath === '/season1.html' || urlPath === '/season2.html') {
+      const isSeason2 = urlPath === '/season2.html';
+      const html = [
+        '<!doctype html><html><head><meta charset="utf-8">',
+        `<title>${isSeason2 ? 'Season 2 Episode 1' : 'Season 1 Finale'}</title>`,
+        '<style>body{margin:0;background:#111;display:flex;align-items:center;',
+        'justify-content:center;height:100vh}</style></head><body>',
+        '<video id="season-video" width="640" height="360" playsinline',
+        isSeason2 ? '' : ' muted',
+        ' style="width:640px;height:360px;background:#222"></video>',
+        '<script>',
+        'const c = document.createElement("canvas"); c.width = 640; c.height = 360;',
+        'const ctx = c.getContext("2d"); let f = 0;',
+        'function draw() {',
+        `  ctx.fillStyle = ${isSeason2 ? '"#243a5e"' : '"#2e2244"'};`,
+        '  ctx.fillRect(0, 0, 640, 360);',
+        '  ctx.fillStyle = "#f0c898";',
+        '  ctx.beginPath(); ctx.arc(320 + Math.sin(f * 0.1) * 30, 150, 60, 0, 6.28); ctx.fill();',
+        '  ctx.fillStyle = "#5aa2e8"; ctx.fillRect(240, 210, 160, 150); f++;',
+        '}',
+        'draw(); setInterval(draw, 66);',
+        'const v = document.getElementById("season-video");',
+        'v.srcObject = c.captureStream(15);',
+        ...(isSeason2
+          ? [
+              // Reproduce a newly navigated season page whose player / autoplay policy keeps the
+              // video paused until a real user click activates the document (works across worlds).
+              'window.__PLAY_BLOCKED_COUNT__ = 0;',
+              'v.addEventListener("play", () => {',
+              '  const active = Boolean(navigator.userActivation && navigator.userActivation.isActive);',
+              '  if (!active) {',
+              '    window.__PLAY_BLOCKED_COUNT__++;',
+              '    v.pause();',
+              '  }',
+              '});',
+            ]
+          : ['void v.play();']),
+        '</script></body></html>',
+      ].join('\n');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
     if (urlPath.startsWith('/models/')) {
       const file = path.join(MODELS_DIR, path.basename(urlPath));
       if (fs.existsSync(file)) {
@@ -1274,8 +1317,104 @@ async function run() {
     await closeActiveOverlayViaExit();
     console.log('  [PASS] 4B Android 390x844 touch viewport & Exit button bounds verified');
 
+    // =========================================================================
+    // SUITE 5: Cross-Page Season Navigation Resume (Paused / Autoplay-Blocked)
+    // =========================================================================
+    console.log('\n--- Suite 5: Cross-Page Season Navigation Resume (Paused New Page) ---');
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false }, pageSession);
+    await cdp.send(
+      'Emulation.setUserAgentOverride',
+      { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/145.0.0.0 Safari/537.36' },
+      pageSession,
+    );
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false },
+      pageSession,
+    );
+
+    // 5A: Open Season 1 video page and spatialize its active <video>
+    await cdp.send('Page.navigate', { url: `${baseUrl}/season1.html` }, pageSession);
+    let s1Btn = null;
+    const s1Deadline = Date.now() + 10000;
+    while (!s1Btn && Date.now() < s1Deadline) {
+      await sleep(250);
+      const s1Dom = await inspectDomState();
+      s1Btn = s1Dom.topDetectorButtons.find((b) => b.title.includes('video')) ?? null;
+    }
+    assert(s1Btn, 'Missing detector button on /season1.html');
+    await clickNode(s1Btn.nodeId);
+    const s1Ov = await waitForOverlayDepthReady(25000);
+    console.log(`  [PASS] 5A Season 1 video spatialized (${s1Ov.statusText})`);
+
+    // 5B: Navigate across pages to Season 2 where autoplay is blocked (NotAllowedError -> paused)
+    await cdp.send(
+      'Runtime.evaluate',
+      { expression: `window.location.href = ${JSON.stringify(`${baseUrl}/season2.html`)};` },
+      pageSession,
+    );
+    // Real MV3 service worker (chrome.storage.session) + content script must auto-open the overlay
+    // on /season2.html even though the new page's video starts paused by autoplay policy.
+    let s2Ov = null;
+    const s2Deadline = Date.now() + 15000;
+    while (Date.now() < s2Deadline) {
+      await sleep(250);
+      const s2Dom = await inspectDomState();
+      if (s2Dom.overlays.length > 0) {
+        s2Ov = s2Dom.overlays[0];
+        break;
+      }
+    }
+    assert(s2Ov, 'Cross-page season navigation did not auto-open overlay on paused /season2.html');
+    const beforeClickState = await cdp.send(
+      'Runtime.evaluate',
+      {
+        expression:
+          '({ paused: document.getElementById("season-video").paused, ' +
+          'blocked: window.__PLAY_BLOCKED_COUNT__ })',
+        returnByValue: true,
+      },
+      pageSession,
+    );
+    assert(
+      beforeClickState.result.value.blocked >= 1,
+      `Expected autoplay block on /season2.html, got ${JSON.stringify(beforeClickState.result.value)}`,
+    );
+    assert.equal(
+      beforeClickState.result.value.paused,
+      true,
+      'Season 2 video should start paused before user click unlocks autoplay',
+    );
+    console.log(
+      `  [PASS] 5B Cross-page resume opened overlay on paused /season2.html ` +
+        `(blocked=${beforeClickState.result.value.blocked}, status="${s2Ov.statusText}")`,
+    );
+
+    // 5C: Real user click on the resumed overlay canvas must unlock playback AND render depth
+    assert(s2Ov.canvasNodeId, 'Missing canvas inside resumed Season 2 overlay');
+    await clickNode(s2Ov.canvasNodeId);
+    await sleep(450);
+    const afterClickState = await cdp.send(
+      'Runtime.evaluate',
+      {
+        expression: '({ paused: document.getElementById("season-video").paused })',
+        returnByValue: true,
+      },
+      pageSession,
+    );
+    assert.equal(
+      afterClickState.result.value.paused,
+      false,
+      'Clicking resumed overlay must unlock paused Season 2 video playback',
+    );
+    const s2DepthOv = await waitForOverlayDepthReady(25000);
+    await closeActiveOverlayViaExit();
+    console.log(
+      `  [PASS] 5C 1-click resume unlocked playback + depth on /season2.html (${s2DepthOv.statusText})`,
+    );
+
     assert.equal(runtimeErrors.length, 0, `Unexpected runtime exceptions: ${JSON.stringify(runtimeErrors)}`);
-    console.log('\n[ALL E2E SUITES PASSED] 0 runtime/WebGL errors across all 4 suites.');
+    console.log('\n[ALL E2E SUITES PASSED] 0 runtime/WebGL errors across all 5 suites.');
   } finally {
     cdp.close();
     chrome.kill('SIGKILL');
