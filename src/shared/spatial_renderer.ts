@@ -3004,6 +3004,7 @@ export class SpatialRenderer {
   } | null = null;
   private xrWasBlurred = false;
   private xrBlurReturnUntilMs = 0;
+  private xrBlurReturnFramesLeft = 0;
   private xrPreBlurPos: { x: number; y: number; z: number } | null = null;
   private xrPreBlurYaw: number | null = null;
   private lastXrViewerPos: { x: number; y: number; z: number } | null = null;
@@ -4201,6 +4202,7 @@ export class SpatialRenderer {
     this.lastHoverControl = null;
     this.xrWasBlurred = false;
     this.xrBlurReturnUntilMs = 0;
+    this.xrBlurReturnFramesLeft = 0;
     this.xrPreBlurPos = null;
     this.xrPreBlurYaw = null;
     this.lastXrViewerPos = null;
@@ -4320,6 +4322,7 @@ export class SpatialRenderer {
         if (this.xrWasBlurred) {
           this.xrWasBlurred = false;
           this.xrBlurReturnUntilMs = now + 1500;
+          this.xrBlurReturnFramesLeft = 8;
         }
         this.hudLastInteractionMs = now;
         this.onXrVisibilityChange?.(vis);
@@ -4336,6 +4339,7 @@ export class SpatialRenderer {
       this.lastHoverControl = null;
       this.xrWasBlurred = false;
       this.xrBlurReturnUntilMs = 0;
+      this.xrBlurReturnFramesLeft = 0;
       this.xrPreBlurPos = null;
       this.xrPreBlurYaw = null;
       this.lastXrViewerPos = null;
@@ -4909,6 +4913,7 @@ export class SpatialRenderer {
     }
     if (
       !panelHit &&
+      !pose &&
       this.lastHoverControl &&
       now - this.lastHoverControl.atMs <= 250 &&
       (!event.inputSource ||
@@ -5145,9 +5150,16 @@ export class SpatialRenderer {
     const dtMs = this.lastXrFrameTimeMs >= 0 ? frameTimeMs - this.lastXrFrameTimeMs : -1;
     this.lastXrFrameTimeMs = frameTimeMs;
 
-    if (this.xrBlurReturnUntilMs > 0) {
-      if (wallNowMs > this.xrBlurReturnUntilMs) {
+    if (this.xrBlurReturnUntilMs > 0 || this.xrBlurReturnFramesLeft > 0) {
+      if (this.xrBlurReturnFramesLeft > 0) {
+        this.xrBlurReturnFramesLeft--;
+      }
+      const expired =
+        wallNowMs > this.xrBlurReturnUntilMs &&
+        (this.xrBlurReturnFramesLeft <= 0 || wallNowMs > this.xrBlurReturnUntilMs + 4500);
+      if (expired) {
         this.xrBlurReturnUntilMs = 0;
+        this.xrBlurReturnFramesLeft = 0;
         this.xrPreBlurPos = null;
         this.xrPreBlurYaw = null;
       } else if (this.xrAnchor && !isZeroIdentityPose) {
@@ -5161,6 +5173,7 @@ export class SpatialRenderer {
           // emitting XRReferenceSpace.onreset, catch the shift across the post-blur window.
           if (deltaYaw >= 0.12 || distPos >= 0.1) {
             this.xrBlurReturnUntilMs = 0;
+            this.xrBlurReturnFramesLeft = 0;
             this.xrPreBlurPos = null;
             this.xrPreBlurYaw = null;
             this.recenter();
@@ -5173,10 +5186,11 @@ export class SpatialRenderer {
       this.lastXrViewerYaw !== null &&
       !isZeroIdentityPose &&
       dtMs > 0 &&
-      dtMs <= 120
+      dtMs <= 3000
     ) {
       // Direct non-blurring OpenXR runtime recenter (e.g. holding the controller System/Menu
-      // button): viewer pose teleports instantaneously back onto the local-floor origin.
+      // button): viewer pose teleports back onto the local-floor origin in a single XR frame
+      // (tolerating up to 3s xrWaitFrame hold during a runtime recenter countdown ring).
       const snappedToOrigin = Math.hypot(curPos.x, curPos.z) < 0.25 && Math.abs(curAnchor.yaw) < 0.16;
       if (snappedToOrigin) {
         const rawDiff = curAnchor.yaw - this.lastXrViewerYaw;
@@ -5187,7 +5201,9 @@ export class SpatialRenderer {
           curPos.z - this.lastXrViewerPos.z,
         );
         const dtSec = Math.max(0.008, dtMs / 1000);
-        if ((deltaYaw >= 0.16 && deltaYaw / dtSec >= 10.0) || (distPos >= 0.15 && distPos / dtSec >= 6.0)) {
+        const yawTele = deltaYaw >= 0.45 || (dtMs <= 500 && deltaYaw >= 0.16 && deltaYaw / dtSec >= 4.5);
+        const posTele = distPos >= 0.3 || (dtMs <= 500 && distPos >= 0.15 && distPos / dtSec >= 3.0);
+        if (yawTele || posTele) {
           this.recenter();
         }
       }
