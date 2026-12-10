@@ -6,6 +6,7 @@ import {
 } from '../shared/depth_preprocess';
 import { formatModelStatusLabel, getDepthModelSpec } from '../shared/model_cache';
 import { initPerfTracingFromStorage, setPerfTracingEnabled } from '../shared/perf_trace';
+import type { XrSessionMode } from '../shared/platform_compat';
 import { computeAdaptiveVideoTransitionMs, SpatialRenderer } from '../shared/spatial_renderer';
 import { getSettings, saveSettings } from '../shared/storage';
 import {
@@ -53,6 +54,12 @@ let inFlight = false;
 let hasDepthResult = false;
 let hasTuned = false;
 let disposed = false;
+let enteringXr = false;
+let xrColdRetried = false;
+let xrErrorLocked = false;
+let depthLoopStarted = false;
+let deferredDepthTimer: number | null = null;
+let detectedXrMode: XrSessionMode | null = null;
 let statusPollTimer: number | null = null;
 let lastVideoFrameSeq = -1;
 let lastDecodedFrames = -1;
@@ -92,6 +99,10 @@ async function exitViewer(): Promise<void> {
   if (statusPollTimer !== null) {
     clearInterval(statusPollTimer);
     statusPollTimer = null;
+  }
+  if (deferredDepthTimer !== null) {
+    clearTimeout(deferredDepthTimer);
+    deferredDepthTimer = null;
   }
   if (stream) {
     for (const track of stream.getTracks()) {
@@ -235,34 +246,100 @@ async function init(): Promise<void> {
     },
     onXrStateChange: (inXr, msg) => {
       if (inXr) {
+        enteringXr = false;
+        xrErrorLocked = false;
         enterXrBtn.textContent = 'Exit WebXR';
         if (xrPromptBtn) xrPromptBtn.hidden = true;
+        // Start heavy WebGPU neural depth only AFTER OpenXR Vulkan swapchain setup succeeds
+        // so cold first-click Adreno/Turnip init never contends with 100MB ONNX shaders.
+        scheduleDepthStart(320);
       } else {
+        enteringXr = false;
+        if (renderer && renderer.xrFramesRendered === 0 && !xrColdRetried && !disposed) {
+          xrColdRetried = true;
+          window.setTimeout(() => {
+            if (!disposed && renderer && !renderer.isInXr && !enteringXr) {
+              void enterNonstopXr();
+            }
+          }, 150);
+          return;
+        }
         void SpatialRenderer.detectBestXrMode().then((mode) => {
+          detectedXrMode = mode;
           enterXrBtn.textContent = mode === 'immersive-ar' ? 'Enter WebXR (AR)' : 'Enter WebXR';
-          if (xrPromptBtn && mode) xrPromptBtn.hidden = false;
+          if (xrPromptBtn && mode) {
+            xrPromptBtn.textContent = 'Click anywhere to enter Nonstop WebXR';
+            xrPromptBtn.hidden = false;
+          }
         });
       }
-      if (msg) statusEl.textContent = msg;
+      if (msg && !xrErrorLocked) statusEl.textContent = msg;
     },
     onExitRequested: () => void exitViewer(),
   });
 
+  const scheduleDepthStart = (delayMs: number) => {
+    if (disposed || depthLoopStarted) return;
+    if (deferredDepthTimer !== null) {
+      clearTimeout(deferredDepthTimer);
+      deferredDepthTimer = null;
+    }
+    if (delayMs <= 0) {
+      depthLoopStarted = true;
+      void pumpDepth();
+      return;
+    }
+    deferredDepthTimer = window.setTimeout(() => {
+      deferredDepthTimer = null;
+      if (!disposed && !depthLoopStarted) {
+        depthLoopStarted = true;
+        void pumpDepth();
+      }
+    }, delayMs);
+  };
+
   const enterNonstopXr = async () => {
-    if (!renderer || renderer.isInXr) return;
+    if (!renderer || renderer.isInXr || enteringXr) return;
+    enteringXr = true;
+    xrErrorLocked = false;
+    const mode = detectedXrMode ?? 'immersive-vr';
+    // Synchronously request WebXR inside the click gesture before any async microtask!
+    const preReq = SpatialRenderer.preRequestXrSession(mode);
+    if (xrPromptBtn) {
+      xrPromptBtn.textContent = 'Entering WebXR...';
+    }
+    statusEl.textContent = `Requesting WebXR (${mode})...`;
     try {
-      await renderer.enterXr();
+      await renderer.enterXr(mode, preReq);
     } catch (err) {
-      statusEl.textContent = `WebXR error: ${err instanceof Error ? err.message : String(err)}`;
+      enteringXr = false;
+      xrErrorLocked = true;
+      const errName = err instanceof Error ? err.name : '';
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const label = `WebXR error (${errName || 'Error'}): ${errMsg}`;
+      console.error('[AutoSpatializer XR Tab] enterXr failed:', err);
+      statusEl.textContent = label;
+      if (xrPromptBtn) {
+        xrPromptBtn.textContent = `${label} — Click to retry`;
+        xrPromptBtn.hidden = false;
+      }
+      scheduleDepthStart(0);
     }
   };
 
   void SpatialRenderer.detectBestXrMode().then((mode) => {
+    detectedXrMode = mode;
     if (mode === 'immersive-ar') {
       enterXrBtn.textContent = 'Enter WebXR (AR)';
     }
-    if (xrPromptBtn && mode && !renderer?.isInXr) {
-      xrPromptBtn.hidden = false;
+    if (mode) {
+      statusEl.textContent = 'Nonstop VR ready — click anywhere to enter WebXR';
+      if (xrPromptBtn && !renderer?.isInXr) {
+        xrPromptBtn.hidden = false;
+      }
+    } else {
+      // Non-XR desktop preview: start depth immediately.
+      scheduleDepthStart(0);
     }
   });
 
@@ -277,15 +354,18 @@ async function init(): Promise<void> {
     toggleCropBtn.textContent = useMediaCrop ? 'Crop: Media' : 'Crop: Full Tab';
     renderer?.setParams({ cropRect: activeCropRect() });
   });
-  xrPromptBtn?.addEventListener('click', () => void enterNonstopXr());
+  xrPromptBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    void enterNonstopXr();
+  });
   let canvasDownX = 0;
   let canvasDownY = 0;
   canvas.addEventListener('pointerdown', (e) => {
     canvasDownX = e.clientX;
     canvasDownY = e.clientY;
   });
-  canvas.addEventListener('pointerup', (e) => {
-    if (!xrPromptBtn || xrPromptBtn.hidden || renderer?.isInXr) return;
+  canvas.addEventListener('click', (e) => {
+    if (!xrPromptBtn || xrPromptBtn.hidden || renderer?.isInXr || enteringXr) return;
     if (Math.hypot(e.clientX - canvasDownX, e.clientY - canvasDownY) <= 8) {
       void enterNonstopXr();
     }
@@ -443,7 +523,9 @@ async function init(): Promise<void> {
           const backend = result.backend === 'webgpu' ? 'WebGPU' : 'WASM';
           const mfTag = result.multiFrame ? ' · 2F' : '';
           const modelFamily = getDepthModelSpec(settings.depthModel).familyLabel;
-          statusEl.textContent = `${modelFamily} (${backend}${mfTag} · ${result.inferenceMs}ms)`;
+          if (!xrErrorLocked) {
+            statusEl.textContent = `${modelFamily} (${backend}${mfTag} · ${result.inferenceMs}ms)`;
+          }
 
           if (!hasTuned && settings.gemmaAutoTune && dataUrl) {
             hasTuned = true;
@@ -526,7 +608,7 @@ async function init(): Promise<void> {
       const status = (await chrome.runtime.sendMessage({
         type: 'GET_MODEL_STATUS',
       })) as ModelStatus;
-      if (!disposed && !hasDepthResult && status) {
+      if (!disposed && !hasDepthResult && status && !xrErrorLocked && depthLoopStarted) {
         statusEl.textContent = formatModelStatusLabel(status);
       }
     } catch {
@@ -582,8 +664,6 @@ async function init(): Promise<void> {
   void chrome.runtime
     .sendMessage({ type: 'VIEWER_READY', sourceTabId: sessionInfo.sourceTabId })
     .catch(() => {});
-
-  void pumpDepth();
 }
 
 void init();
