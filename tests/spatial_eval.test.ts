@@ -112,6 +112,10 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(people.metrics.personCheekToNoseMeters).toBeLessThanOrEqual(0.16);
     expect(people.metrics.personIntraBodyStereoArcmin).toBeGreaterThanOrEqual(11.0);
     expect(people.metrics.personUpperSlopeRetention).toBeGreaterThanOrEqual(0.7);
+    expect(people.metrics.faceDisparityJnd).toBeGreaterThanOrEqual(4.5);
+    expect(people.metrics.personCardboardRoundnessRatio).toBeGreaterThanOrEqual(0.68);
+    expect(people.metrics.figureGroundSeparationArcmin).toBeGreaterThanOrEqual(18.0);
+    expect(people.metrics.perceptualBoostPlanarLeak).toBeLessThanOrEqual(0.001);
     expect(people.metrics.autoTunerPreservesPopFocus).toBe(true);
 
     // 11. Geometric distortion & stereo projective linearity

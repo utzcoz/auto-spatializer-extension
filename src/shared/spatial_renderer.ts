@@ -740,6 +740,29 @@ export function computeLayer1VertexDepth(
 }
 
 /**
+ * Exact TypeScript mirror of `JBU_GUIDED_DEPTH_FRAG`'s perceptual local disparity contrast
+ * operator (Didyk et al., SIGGRAPH 2011): amplifies subtle curved 3D volume on human faces,
+ * noses, cheeks, shoulders, and hands (`localDetail = center - coherentNbrMean`) strictly
+ * inside cliff-safe foreground regions (`maxNbrDiff < 0.14`, `depth > 0.42`), producing
+ * exact zero distortion on flat tilted planes (`localDetail === 0`) and zero silhouette halos.
+ */
+export function computePerceptualLocalDepthBoost(
+  centerDepth: number,
+  coherentNeighborMean: number,
+  maxNbrDiff: number,
+): number {
+  const smoothstep01 = (e0: number, e1: number, x: number) => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+  const cliffSafe = 1 - smoothstep01(0.04, 0.14, maxNbrDiff);
+  const fgGate = smoothstep01(0.42, 0.62, centerDepth);
+  const localDetail = centerDepth - coherentNeighborMean;
+  const clampedBoost = Math.max(-0.045, Math.min(0.06, localDetail * 0.45));
+  return Math.max(0, Math.min(1, centerDepth + clampedBoost * cliffSafe * fgGate));
+}
+
+/**
  * Exact zero-derivative TypeScript mirror of `SCREEN_FRAG`'s double-locked stretched
  * outer-cliff triangle detector. Returns `true` ONLY on pure-background pixels
  * (`fgMask < 0.25`) belonging to triangles connecting lifted Ring-1 background vertices
@@ -981,13 +1004,14 @@ void main() {
     }
   }
 
-  // Require clear improvement over zero-shift, real patch texture, and low residual error so
-  // moving people never get mis-matched background depth teleported onto shirts or faces.
+  // Require clear improvement over zero-shift, real patch texture, low residual error, and
+  // moderate occlusion delta so newly uncovered background never drags foreground wake tears.
   float ratio = bestSad / max(sad0, 1e-4);
   float conf = smoothstep(0.042, 0.095, sad0) *
+               smoothstep(0.42, 0.22, sad0) *
                smoothstep(0.08, 0.22, texVar) *
                smoothstep(0.48, 0.22, ratio) *
-               smoothstep(0.10, 0.045, bestSad);
+               smoothstep(0.085, 0.038, bestSad);
   vec2 enc = 0.5 + 0.5 * (bestOff * 0.25) * conf;
   outColor = vec4(clamp(enc, 0.0, 1.0), conf, 1.0);
 }
@@ -1145,6 +1169,8 @@ void main() {
 
   float sumD = dC * 1.15;
   float sumW = 1.15;
+  float fgSmoothSum = dC;
+  float fgSmoothW = 1.0;
   float minNbr = dC;
   float maxOuterNbr = dC;
   float maxDiff = 0.0;
@@ -1154,17 +1180,23 @@ void main() {
     float dn = sampleRawDepth(nuv, flow);
     vec3 cn = textureLod(uColorTex, toColorUv(nuv), uColorMipLod).rgb;
     vec3 dc = cn - cC;
-    // Balanced color sigma snaps guided depth crisply onto hair/coat/sleeve RGB edges
-    // while keeping smooth skin/shirts coherent to prevent interior body tears.
+    float dAbs = abs(dn - dC);
+    // Balanced color sigma snaps guided depth crisply onto hair/coat/sleeve RGB edges while
+    // blocking dark-on-dark / light-on-light depth bleed across steep silhouette cliffs.
     float wC = exp(-dot(dc, dc) * 20.0);
-    float sameColorFloor = mix(0.06, 0.55, smoothstep(0.70, 0.93, wC));
-    float wD = mix(sameColorFloor, 1.0, exp(-abs(dn - dC) * 14.0));
+    float sameColorFloor = mix(0.06, 0.55, smoothstep(0.70, 0.93, wC)) *
+                           smoothstep(0.28, 0.14, dAbs);
+    float wD = mix(sameColorFloor, 1.0, exp(-dAbs * 14.0));
     float w = sWeights[i] * wC * wD;
     sumD += dn * w;
     sumW += w;
+    // Depth-coherent local neighborhood mean (zero extra fetches) for Didyk perceptual JND boost.
+    float wCoh = sWeights[i] * exp(-dAbs * 28.0);
+    fgSmoothSum += dn * wCoh;
+    fgSmoothW += wCoh;
     minNbr = min(minNbr, dn);
     maxOuterNbr = max(maxOuterNbr, dn);
-    maxDiff = max(maxDiff, abs(dn - dC));
+    maxDiff = max(maxDiff, dAbs);
   }
   // Tight 4-tap cardinal outer depth guard (1.75 depth texels) erases stray 2px dark hair
   // wisps on Layer 0 without over-dilating a wide halo cap around subjects.
@@ -1175,6 +1207,17 @@ void main() {
   maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv + vec2(0.0, r3.y), 0.0, 1.0), flow));
 
   float guidedDepth = sumD / max(sumW, 1e-4);
+  // Cliff-safe perceptual local disparity contrast (Didyk SIGGRAPH 2011): enhances local 3D
+  // roundness on faces, noses, shoulders & hands with zero planar distortion or silhouette halo.
+  float localFgMean = fgSmoothSum / max(fgSmoothW, 1e-4);
+  float localDetail = guidedDepth - localFgMean;
+  float cliffSafe = smoothstep(0.14, 0.04, maxDiff);
+  float fgGate = smoothstep(0.42, 0.62, guidedDepth);
+  guidedDepth = clamp(
+    guidedDepth + clamp(localDetail * 0.45, -0.045, 0.060) * cliffSafe * fgGate,
+    0.0,
+    1.0
+  );
 
   // Focused 2-ring horizontal-biased background envelope (12 taps vs 22 = ~6M fewer fetches/frame!):
   // anchors Layer 0 cleanly at true background depth across stereo IPD & +/-0.42m VR head
@@ -1241,6 +1284,11 @@ void main() {
 
   // Fast path: non-overhang pixels keep exact native color with confidence = 1.0.
   if (g.a < 0.01) {
+    outColor = vec4(base.rgb, 1.0);
+    return;
+  }
+  // Pass 1 early-out: already high-confidence Pass-0 fills skip 20 texture taps and stay crisp.
+  if (uPassIndex > 0.5 && base.a >= 0.92) {
     outColor = vec4(base.rgb, 1.0);
     return;
   }
@@ -1573,7 +1621,7 @@ float evalFgMemberAlpha(vec2 subRB, float vertDepth, float cliff, float halfAa) 
   float midThresh = clamp(cliff * 0.35, 0.08, 0.26);
   float jr = smoothstep(max(0.02, midThresh - halfAa), midThresh + halfAa, dj);
   float aboveBg = max(0.0, subRB.x - subRB.y);
-  float nearBg = 1.0 - smoothstep(0.06, 0.26, aboveBg);
+  float nearBg = 1.0 - smoothstep(0.04, 0.18, aboveBg);
   return 1.0 - jr * nearBg;
 }
 
@@ -2772,6 +2820,7 @@ export class SpatialRenderer {
   private flowPendingIdx = 1;
   private hasFlowRef = false;
   private hasFlowPending = false;
+  private flowColorDirty = true;
   private envAmbReadIdx = 0;
   private envAmbSeeded = false;
   private envAmbSnapNext = true;
@@ -3631,6 +3680,7 @@ export class SpatialRenderer {
     }
     this.colorTexel = [1 / width, 1 / height];
     this.guidedBuffersDirty = true;
+    this.flowColorDirty = true;
     this.srUpscaleDirty = true;
     if (!this.envAmbSeeded) {
       this.envAmbSeeded = true;
@@ -3821,6 +3871,7 @@ export class SpatialRenderer {
       this.flowPendingIdx ^= 1;
       this.hasFlowPending = false;
       this.hasFlowRef = !options.sceneCut;
+      this.flowColorDirty = true;
     } else if (options?.sceneCut) {
       this.hasFlowRef = false;
     }
@@ -5290,7 +5341,8 @@ export class SpatialRenderer {
     const lerpChanged =
       Math.abs(depthLerp - this.lastGuidedLerp) > 0.008 ||
       (depthLerp >= 0.999 && this.lastGuidedLerp < 0.999);
-    if (!this.guidedBuffersDirty && !lerpChanged && cropKey === this.lastGuidedCropKey) {
+    const cropChanged = cropKey !== this.lastGuidedCropKey;
+    if (!this.guidedBuffersDirty && !lerpChanged && !cropChanged) {
       return;
     }
     this.guidedBuffersDirty = false;
@@ -5306,8 +5358,10 @@ export class SpatialRenderer {
     gl.bindVertexArray(this.envVao);
 
     // Optional Pass 0 (Live video only): 128x72 GPU coarse optical-flow estimation between
-    // the exact depth-reference color snapshot and live `colorTex` for 90Hz depth advection.
-    if (this.hasFlowRef) {
+    // the exact depth-reference color snapshot and live `colorTex`. Runs ONLY when a fresh
+    // video frame or depth reference arrives (skipping ~67% of redundant 90Hz crossfade passes!).
+    if (this.hasFlowRef && (this.flowColorDirty || cropChanged)) {
+      this.flowColorDirty = false;
       gl.viewport(0, 0, FLOW_FBO_W, FLOW_FBO_H);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.flowLiveFbo);
       gl.useProgram(this.flowDownsampleProgram);

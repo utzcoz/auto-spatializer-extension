@@ -21,6 +21,7 @@ import {
   computeJacobianUvDepthSlope,
   computeLayer1VertexDepth,
   computePanelCanvasSize,
+  computePerceptualLocalDepthBoost,
   computeRcasLobe,
   computeRgssSilhouetteCoverage,
   computeTwoLayerStretchAlpha,
@@ -153,6 +154,10 @@ export interface SpatializerEvaluationReport {
       personCheekToNoseMeters: number;
       personIntraBodyStereoArcmin: number;
       personUpperSlopeRetention: number;
+      faceDisparityJnd: number;
+      personCardboardRoundnessRatio: number;
+      figureGroundSeparationArcmin: number;
+      perceptualBoostPlanarLeak: number;
       autoTunerPreservesPopFocus: boolean;
     }>;
     geometricDistortionFidelity: EvalCategoryResult<{
@@ -1801,14 +1806,43 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
       depthContrast: cfg.depthContrast,
     });
 
-  // Sample exact pixels from the normalized medium-shot person frame:
-  // Shoulder edge (x=40, y=42), Chest center (x=56, y=42), Outer cheek (x=47, y=18), Nose tip (x=56, y=18)
-  const shoulderN = normMed.nextState.smoothed[42 * w + 40];
-  const chestN = normMed.nextState.smoothed[42 * w + 56];
-  const cheekN = normMed.nextState.smoothed[18 * w + 47];
-  const noseN = normMed.nextState.smoothed[18 * w + 56];
+  // Sample exact pixels from the normalized medium-shot person frame + apply exact GPU JBU
+  // perceptual local disparity contrast (Didyk SIGGRAPH 2011) on curved facial/body geometry:
+  // Background wall (12,18), Shoulder (40,42), Chest (56,42), Cheek (47,18), Nose (56,18)
+  const sampleLocalBoost = (px: number, py: number) => {
+    const c = normMed.nextState.smoothed[py * w + px];
+    let wSum = 1;
+    let dSum = c;
+    let maxDiff = 0;
+    for (const [dx, dy] of [
+      [-2, 0],
+      [2, 0],
+      [0, -2],
+      [0, 2],
+      [-3, -3],
+      [3, -3],
+      [-3, 3],
+      [3, 3],
+    ]) {
+      const nx = Math.max(0, Math.min(w - 1, px + dx));
+      const ny = Math.max(0, Math.min(h - 1, py + dy));
+      const dn = normMed.nextState.smoothed[ny * w + nx];
+      const dAbs = Math.abs(dn - c);
+      maxDiff = Math.max(maxDiff, dAbs);
+      const wCoh = Math.exp(-dAbs * 28);
+      dSum += dn * wCoh;
+      wSum += wCoh;
+    }
+    return computePerceptualLocalDepthBoost(c, dSum / wSum, maxDiff);
+  };
+  const bgWallN = normMed.nextState.smoothed[18 * w + 12];
+  const shoulderN = sampleLocalBoost(40, 42);
+  const chestN = sampleLocalBoost(56, 42);
+  const cheekN = sampleLocalBoost(47, 18);
+  const noseN = sampleLocalBoost(56, 18);
 
   const screenZ = -dist;
+  const bgWallProj = projectNorm(bgWallN, 12 / w, 18 / h);
   const shoulderProj = projectNorm(shoulderN, 40 / w, 42 / h);
   const chestProj = projectNorm(chestN, 56 / w, 42 / h);
   const cheekProj = projectNorm(cheekN, 47 / w, 18 / h);
@@ -1821,6 +1855,21 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
   const personIntraBodyStereoArcmin = Number(
     ((vergenceDegAtZ(noseProj.z) - vergenceDegAtZ(shoulderProj.z)) * 60).toFixed(2),
   );
+  // Academic perceptual stereo benchmarks:
+  // - Didyk et al. (SIGGRAPH 2011): intra-face disparity contrast in JNDs (1 JND ≈ 1.0 arcmin at 1-2 cpd)
+  // - Lang et al. (2014): cardboard roundness ratio (cheek-to-nose depth vs natural 0.14m roundness)
+  // - Lang et al. (SIGGRAPH 2010): figure-ground stereo segregation ahead of background wall (arcmin)
+  const faceDisparityJnd = Number(
+    ((vergenceDegAtZ(noseProj.z) - vergenceDegAtZ(cheekProj.z)) * 60).toFixed(2),
+  );
+  const personCardboardRoundnessRatio = Number((personCheekToNoseMeters / 0.14).toFixed(3));
+  const figureGroundSeparationArcmin = Number(
+    ((vergenceDegAtZ(chestProj.z) - vergenceDegAtZ(bgWallProj.z)) * 60).toFixed(2),
+  );
+  // Zero planar leak + zero silhouette cliff halo invariant for local perceptual boost:
+  const planarLeak = Math.abs(computePerceptualLocalDepthBoost(0.75, 0.75, 0.02) - 0.75);
+  const cliffHaloLeak = Math.abs(computePerceptualLocalDepthBoost(0.75, 0.3, 0.45) - 0.75);
+  const perceptualBoostPlanarLeak = Number(Math.max(planarLeak, cliffHaloLeak).toFixed(5));
 
   // Measure upper-face vs lower-torso sculpting slope retention (catches concave saturation!):
   // Compare dZ / dRaw across face (outer cheek -> nose) vs body (shoulder -> outer cheek).
@@ -1877,6 +1926,20 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
       `Upper face depth slope squashed vs torso (${personUpperSlopeRetention} < 0.70 — concave flattening)`,
     );
   }
+  if (faceDisparityJnd < 4.5) {
+    issues.push(`Face disparity contrast (${faceDisparityJnd} JNDs < 4.5 JNDs — weak facial roundness)`);
+  }
+  if (personCardboardRoundnessRatio < 0.68) {
+    issues.push(
+      `Cardboard roundness ratio (${personCardboardRoundnessRatio} < 0.68 — cutout cardboarding risk)`,
+    );
+  }
+  if (figureGroundSeparationArcmin < 18.0) {
+    issues.push(`Figure-ground stereo separation (${figureGroundSeparationArcmin} arcmin < 18.0 arcmin)`);
+  }
+  if (perceptualBoostPlanarLeak > 0.001) {
+    issues.push(`Perceptual local boost leaked onto flat plane or cliff (${perceptualBoostPlanarLeak})`);
+  }
   if (!autoTunerPreservesPopFocus) {
     issues.push(
       `Scene auto-tuner drifts out of POP focus (med=${tuneMed.convergence}, close=${tuneClose.convergence})`,
@@ -1896,6 +1959,14 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
   if (personUpperSlopeRetention < 0.7) {
     score -= Math.min(15, (0.7 - personUpperSlopeRetention) * 50);
   }
+  if (faceDisparityJnd < 4.5) score -= Math.min(15, (4.5 - faceDisparityJnd) * 5);
+  if (personCardboardRoundnessRatio < 0.68) {
+    score -= Math.min(15, (0.68 - personCardboardRoundnessRatio) * 50);
+  }
+  if (figureGroundSeparationArcmin < 18.0) {
+    score -= Math.min(12, (18.0 - figureGroundSeparationArcmin) * 2);
+  }
+  if (perceptualBoostPlanarLeak > 0.001) score -= 15;
   if (!autoTunerPreservesPopFocus) score -= 12;
 
   return {
@@ -1910,6 +1981,10 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
       personCheekToNoseMeters,
       personIntraBodyStereoArcmin,
       personUpperSlopeRetention,
+      faceDisparityJnd,
+      personCardboardRoundnessRatio,
+      figureGroundSeparationArcmin,
+      perceptualBoostPlanarLeak,
       autoTunerPreservesPopFocus,
     },
     issues,

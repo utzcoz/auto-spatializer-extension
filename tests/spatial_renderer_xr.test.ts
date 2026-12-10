@@ -4,6 +4,7 @@ import {
   computeContinuousTransitionStart16,
   computeGpuSrTargetDimensions,
   computePanelCanvasSize,
+  computePerceptualLocalDepthBoost,
   computeTwoLayerStretchAlpha,
   fitButtonLayout,
   SpatialRenderer,
@@ -1812,5 +1813,17 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(poses.at(-1)!.screenWorldPos.x).toBeGreaterThan(2.0);
 
     renderer.dispose();
+  });
+
+  it('amplifies curved foreground depth via perceptual local contrast without planar/cliff leak', () => {
+    // Convex foreground nose peak gets sculptural JND boost
+    const boosted = computePerceptualLocalDepthBoost(0.88, 0.8, 0.04);
+    expect(boosted).toBeGreaterThan(0.91);
+    // Flat tilted plane (center == coherent neighbor mean) -> exact zero distortion
+    expect(computePerceptualLocalDepthBoost(0.75, 0.75, 0.02)).toBe(0.75);
+    // Steep silhouette cliff (maxNbrDiff >= 0.14) -> exact zero halo/tearing
+    expect(computePerceptualLocalDepthBoost(0.85, 0.35, 0.5)).toBe(0.85);
+    // Background region (depth <= 0.42) -> untouched
+    expect(computePerceptualLocalDepthBoost(0.25, 0.2, 0.03)).toBe(0.25);
   });
 });
