@@ -1610,9 +1610,17 @@ export function evaluateLowEndDevicePerformance(): EvalCategories['lowEndDeviceP
   };
 
   // Warm up V8 TurboFan cleanly for both kernels before timing interleaved pairs.
-  for (let i = 0; i < 16; i++) {
+  // Because `normalizeDepthMap` has significantly larger bytecode than the compact naive reference,
+  // run at least 48 warmup calls (or 80ms) so V8's background TurboFan compiler finishes tiering
+  // up both functions deterministically even on busy 2-vCPU CI runners.
+  const warmupStart = performance.now();
+  for (let i = 0; i < 64; i++) {
     runOnce();
+    runNormalizeOnly();
     runNaiveRef();
+    if (i >= 32 && performance.now() - warmupStart >= 80) {
+      break;
+    }
   }
   const pipeSamples: number[] = [];
   const speedupSamples: number[] = [];
