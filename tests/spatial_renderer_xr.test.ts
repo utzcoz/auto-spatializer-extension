@@ -365,6 +365,10 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
         }),
       }),
     });
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/145.0.0.0',
+      hardwareConcurrency: 8,
+    });
     setGlobal('requestAnimationFrame', () => 1);
     setGlobal('cancelAnimationFrame', () => {});
   });
@@ -1629,6 +1633,31 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(gl.drawCalls.filter((c) => c.program === 'screen')[0].uniformSamplers.uColorTex).toBe(0);
 
     renderer.dispose();
+
+    // Low-end 4-core devices use single-pass SGSR (0 intermediate EASU FBO draws, TEXTURE0 direct).
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/145.0.0.0',
+      hardwareConcurrency: 4,
+    });
+    const lowGl = new MockWebGL2();
+    const lowCanvas = {
+      ...fakeCanvas,
+      getContext: (kind: string) => (kind === 'webgl2' ? lowGl : null),
+    } as unknown as HTMLCanvasElement;
+    const lowEndRenderer = new SpatialRenderer({
+      canvas: lowCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.28,
+      curvature: 0.1,
+      convergence: 0.54,
+      superResolution: 'gpu',
+    });
+    lowEndRenderer.updateColorTexture({ width: 854, height: 480 } as unknown as HTMLCanvasElement, 854, 480);
+    lowGl.drawCalls = [];
+    rafCb!();
+    expect(lowGl.drawCalls.filter((c) => c.program === 'easu')).toHaveLength(0);
+    expect(lowGl.drawCalls.filter((c) => c.program === 'screen')[0].uniformSamplers.uColorTex).toBe(0);
+    lowEndRenderer.dispose();
   });
 
   it('recenters in video mode via CENTER, null-pose select, thumbstick over dock, and blur', async () => {
