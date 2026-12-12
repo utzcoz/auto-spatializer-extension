@@ -1,0 +1,350 @@
+{
+  "name": "vertical_night_noise",
+  "file": "vertical_night_noise.mp4",
+  "width": 540,
+  "height": 960,
+  "fps": 2,
+  "durationSec": 5,
+  "patterns": [
+    "vertical-9x16",
+    "low-light",
+    "sensor-noise",
+    "approaching-subject"
+  ],
+  "checks": {
+    "staticFlicker": true,
+    "subjectStability": false
+  },
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.387,
+            0.4802,
+            0.613,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.3796,
+            0.4604,
+            0.6222,
+            0.9104
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 2,
+      "timeSec": 1,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.3722,
+            0.4396,
+            0.6296,
+            0.9198
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.363,
+            0.4208,
+            0.637,
+            0.9292
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 4,
+      "timeSec": 2,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.3556,
+            0.401,
+            0.6463,
+            0.9385
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.3481,
+            0.3812,
+            0.6537,
+            0.949
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 6,
+      "timeSec": 3,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.3389,
+            0.3615,
+            0.6611,
+            0.9594
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.3315,
+            0.3406,
+            0.6704,
+            0.9688
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 8,
+      "timeSec": 4,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.3222,
+            0.3208,
+            0.6778,
+            0.9792
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "transition": null,
+      "scene": "night_vertical",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.3148,
+            0.301,
+            0.6852,
+            0.9885
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.04,
+          0.04,
+          0.3,
+          0.3
+        ],
+        [
+          0.7,
+          0.04,
+          0.96,
+          0.3
+        ]
+      ],
+      "sceneCut": false
+    }
+  ]
+}

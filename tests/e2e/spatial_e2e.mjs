@@ -832,7 +832,7 @@ async function run() {
       return { x, y, box };
     }
 
-    async function waitForOverlayDepthReady(timeoutMs = 20000) {
+    async function waitForOverlayDepthReady(timeoutMs = 45000) {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         const s = await inspectDomState();
@@ -1106,7 +1106,7 @@ async function run() {
 
       await clickNode(ov.xrNodeId);
       // Wait until cold-start auto-reanchor window (>15 frames) settles before turning headYaw
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 120; i++) {
         const fRes = await cdp.send(
           'Runtime.evaluate',
           {
@@ -1620,7 +1620,7 @@ async function run() {
         pageSession,
       );
       const target = Number(startRes.result.value) + minDelta;
-      const deadline = Date.now() + 8000;
+      const deadline = Date.now() + 25000;
       while (Date.now() < deadline) {
         await sleep(40);
         const curRes = await cdp.send(

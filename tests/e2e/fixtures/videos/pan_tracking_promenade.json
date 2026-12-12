@@ -1,0 +1,208 @@
+{
+  "name": "pan_tracking_promenade",
+  "file": "pan_tracking_promenade.mp4",
+  "width": 960,
+  "height": 540,
+  "fps": 2,
+  "durationSec": 5,
+  "patterns": [
+    "camera-pan",
+    "tracking-subject",
+    "global-motion"
+  ],
+  "checks": {
+    "subjectStability": true
+  },
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 2,
+      "timeSec": 1,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 4,
+      "timeSec": 2,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 6,
+      "timeSec": 3,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 8,
+      "timeSec": 4,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "transition": null,
+      "scene": "promenade_pan",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1407,
+            0.5385,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    }
+  ]
+}

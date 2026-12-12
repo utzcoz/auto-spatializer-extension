@@ -1,0 +1,309 @@
+{
+  "name": "two_people_crossing",
+  "file": "two_people_crossing.mp4",
+  "width": 960,
+  "height": 540,
+  "fps": 2,
+  "durationSec": 5,
+  "patterns": [
+    "multi-subject",
+    "depth-ordering",
+    "mutual-occlusion"
+  ],
+  "checks": {
+    "depthOrdering": true,
+    "wakeGhost": true
+  },
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.7125,
+            0.0611,
+            1,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.1542,
+            0.4093,
+            0.2052,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.6344,
+            0.0611,
+            0.9302,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.2104,
+            0.4093,
+            0.2615,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 2,
+      "timeSec": 1,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.5563,
+            0.0611,
+            0.8521,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.2656,
+            0.4093,
+            0.3167,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.4792,
+            0.0611,
+            0.775,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.3208,
+            0.4093,
+            0.3719,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 4,
+      "timeSec": 2,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.401,
+            0.0611,
+            0.6969,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.3771,
+            0.4093,
+            0.4281,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.3229,
+            0.0611,
+            0.6188,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.4323,
+            0.4093,
+            0.4833,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 6,
+      "timeSec": 3,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.2458,
+            0.0611,
+            0.5417,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.4875,
+            0.4093,
+            0.5385,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.1677,
+            0.0611,
+            0.4635,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.5437,
+            0.4093,
+            0.5948,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 8,
+      "timeSec": 4,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.0896,
+            0.0611,
+            0.3854,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.599,
+            0.4093,
+            0.65,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "transition": null,
+      "scene": "forest_crossing",
+      "subjects": [
+        {
+          "id": "runner_near",
+          "bboxNorm": [
+            0.0125,
+            0.0611,
+            0.3083,
+            1
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "child_far",
+          "bboxNorm": [
+            0.6542,
+            0.4093,
+            0.7052,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    }
+  ]
+}

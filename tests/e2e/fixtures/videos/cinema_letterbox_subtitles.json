@@ -1,0 +1,429 @@
+{
+  "name": "cinema_letterbox_subtitles",
+  "file": "cinema_letterbox_subtitles.mp4",
+  "width": 960,
+  "height": 540,
+  "fps": 2,
+  "durationSec": 5,
+  "patterns": [
+    "letterbox-2.39",
+    "burnt-in-subtitles",
+    "cinema"
+  ],
+  "checks": {
+    "letterbox": true,
+    "subtitles": true
+  },
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.1812,
+            0.1852,
+            0.3792,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1302,
+          0.7722,
+          0.8656,
+          0.837
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.2115,
+            0.1852,
+            0.4094,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1302,
+          0.7722,
+          0.8656,
+          0.837
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 2,
+      "timeSec": 1,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.2406,
+            0.1852,
+            0.4385,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1302,
+          0.7722,
+          0.8656,
+          0.837
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.2708,
+            0.1852,
+            0.4688,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1302,
+          0.7722,
+          0.8656,
+          0.837
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 4,
+      "timeSec": 2,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.301,
+            0.1852,
+            0.499,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1302,
+          0.7722,
+          0.8656,
+          0.837
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.3312,
+            0.1852,
+            0.5292,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1417,
+          0.7778,
+          0.8562,
+          0.8315
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 6,
+      "timeSec": 3,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.3615,
+            0.1852,
+            0.5594,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1417,
+          0.7778,
+          0.8562,
+          0.8315
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.3906,
+            0.1852,
+            0.5885,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1417,
+          0.7778,
+          0.8562,
+          0.8315
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 8,
+      "timeSec": 4,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4208,
+            0.1852,
+            0.6188,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1417,
+          0.7778,
+          0.8562,
+          0.8315
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "transition": null,
+      "scene": "cinema_forest",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.451,
+            0.1852,
+            0.649,
+            0.9
+          ],
+          "depthRank": 0
+        }
+      ],
+      "flatRegions": [
+        [
+          0,
+          0,
+          1,
+          0.1241
+        ],
+        [
+          0,
+          0.8759,
+          1,
+          1
+        ]
+      ],
+      "textRegions": [
+        [
+          0.1417,
+          0.7778,
+          0.8562,
+          0.8315
+        ]
+      ],
+      "sceneCut": false
+    }
+  ]
+}

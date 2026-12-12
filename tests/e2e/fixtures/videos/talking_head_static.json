@@ -1,0 +1,349 @@
+{
+  "name": "talking_head_static",
+  "file": "talking_head_static.mp4",
+  "width": 960,
+  "height": 540,
+  "fps": 2,
+  "durationSec": 5,
+  "patterns": [
+    "static-camera",
+    "talking-head",
+    "fine-hair"
+  ],
+  "checks": {
+    "staticFlicker": true,
+    "subjectStability": true
+  },
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2906,
+            0.3056,
+            0.7094,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2906,
+            0.2963,
+            0.7135,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 2,
+      "timeSec": 1,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2927,
+            0.2963,
+            0.7135,
+            0.9963
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2938,
+            0.3037,
+            0.7094,
+            0.9944
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 4,
+      "timeSec": 2,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2917,
+            0.3074,
+            0.7063,
+            0.9963
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2875,
+            0.3019,
+            0.7073,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 6,
+      "timeSec": 3,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2854,
+            0.2963,
+            0.7094,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2906,
+            0.3,
+            0.7104,
+            0.9981
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 8,
+      "timeSec": 4,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2948,
+            0.3056,
+            0.7094,
+            0.9944
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "transition": null,
+      "scene": "talking_head",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2948,
+            0.3037,
+            0.7104,
+            0.9944
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.06,
+          0.16,
+          0.5
+        ],
+        [
+          0.84,
+          0.06,
+          0.98,
+          0.5
+        ]
+      ],
+      "sceneCut": false
+    }
+  ]
+}

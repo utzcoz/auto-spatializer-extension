@@ -41,7 +41,7 @@ function ensureBenchmarkFrames() {
   const veniceSrc = path.join(ASSET_DIR, 'venice_sunrise_ibl.jpg');
   const portSrc = path.join(FIXTURE_DIR, 'portrait_person.jpg');
   const archSrc = path.join(FIXTURE_DIR, 'architecture_detail.jpg');
-  const vidSrc = path.join(FIXTURE_DIR, 'moving_person.mp4');
+  const vidSrc = path.join(FIXTURE_DIR, 'videos', 'moving_person.mp4');
 
   const files = {
     veniceFull480: path.join(FRAME_DIR, 'venice_full_854x480_crf26_v2.rgb'),

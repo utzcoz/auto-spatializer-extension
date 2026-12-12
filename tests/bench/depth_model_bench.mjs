@@ -45,7 +45,7 @@ function ensureFramesExtracted() {
       h: PANO_H,
     },
     {
-      src: path.join(FIXTURE_DIR, 'moving_person.mp4'),
+      src: path.join(FIXTURE_DIR, 'videos', 'moving_person.mp4'),
       dst: path.join(FRAME_DIR, 'video_12f_336x196.rgb'),
       w: W,
       h: H,
@@ -490,7 +490,9 @@ async function runModel(spec, sess, rgb, w, h) {
 
 async function main() {
   ensureFramesExtracted();
-  const meta = JSON.parse(fs.readFileSync(path.join(FIXTURE_DIR, 'moving_person_meta.json'), 'utf8'));
+  const meta = JSON.parse(
+    fs.readFileSync(path.join(FIXTURE_DIR, 'videos', 'moving_person_meta.json'), 'utf8'),
+  );
   const portraitRgb = fs.readFileSync(path.join(FRAME_DIR, 'portrait_336x196.rgb'));
   const archRgb = fs.readFileSync(path.join(FRAME_DIR, 'arch_336x196.rgb'));
   const panoRgb = fs.readFileSync(path.join(FRAME_DIR, 'pano360_336x168.rgb'));

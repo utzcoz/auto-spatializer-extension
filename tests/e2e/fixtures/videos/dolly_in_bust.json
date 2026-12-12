@@ -1,0 +1,207 @@
+{
+  "name": "dolly_in_bust",
+  "file": "dolly_in_bust.mp4",
+  "width": 960,
+  "height": 540,
+  "fps": 2,
+  "durationSec": 5,
+  "patterns": [
+    "dolly-zoom",
+    "approaching-subject"
+  ],
+  "checks": {
+    "subjectStability": true
+  },
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.3146,
+            0.3815,
+            0.6854,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.3012,
+            0.3368,
+            0.6988,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 2,
+      "timeSec": 1,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2878,
+            0.2922,
+            0.7122,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2744,
+            0.2742,
+            0.7256,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 4,
+      "timeSec": 2,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.261,
+            0.2608,
+            0.739,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2476,
+            0.2474,
+            0.7524,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 6,
+      "timeSec": 3,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2343,
+            0.234,
+            0.7657,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2209,
+            0.2206,
+            0.7791,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 8,
+      "timeSec": 4,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.2075,
+            0.2072,
+            0.7925,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "transition": null,
+      "scene": "living_room_dolly",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.1941,
+            0.1938,
+            0.8059,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-Asset: tests/e2e/fixtures/moving_person.mp4
+Asset: tests/e2e/fixtures/videos/moving_person.mp4
 Origin: Synthetically generated E2E moving-subject test video fixture composited for
 Auto Spatializer from synthetic subject and background imagery.
 License: MIT License (same as repository root LICENSE; commercial use permitted)

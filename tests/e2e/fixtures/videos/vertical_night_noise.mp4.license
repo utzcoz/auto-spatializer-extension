@@ -1,0 +1,6 @@
+Asset: tests/e2e/fixtures/videos/vertical_night_noise.mp4
+Origin: Synthetically generated E2E multi-pattern test video fixture composited
+for Auto Spatializer from synthetic source imagery in tests/e2e/fixtures/sources/.
+License: Dual-licensed under GNU AGPL-3.0-or-later OR Commercial
+(same as repository root LICENSE and LICENSE-COMMERCIAL.md).
+Copyright (c) 2026 Auto Spatializer Contributors

@@ -1,0 +1,369 @@
+{
+  "name": "foreground_occluder_wipe",
+  "file": "foreground_occluder_wipe.mp4",
+  "width": 960,
+  "height": 540,
+  "fps": 2,
+  "durationSec": 5,
+  "patterns": [
+    "foreground-occluder",
+    "wipe",
+    "depth-ordering"
+  ],
+  "checks": {
+    "depthOrdering": true,
+    "wakeGhost": true
+  },
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.0396,
+            0,
+            0.226,
+            1
+          ],
+          "probeBoxNorm": [
+            0.0396,
+            0.0981,
+            0.2073,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.1208,
+            0,
+            0.3073,
+            1
+          ],
+          "probeBoxNorm": [
+            0.1208,
+            0.0981,
+            0.2885,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 2,
+      "timeSec": 1,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.201,
+            0,
+            0.3875,
+            1
+          ],
+          "probeBoxNorm": [
+            0.201,
+            0.0981,
+            0.3688,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.2813,
+            0,
+            0.4677,
+            1
+          ],
+          "probeBoxNorm": [
+            0.2813,
+            0.0981,
+            0.449,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 4,
+      "timeSec": 2,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.3625,
+            0,
+            0.549,
+            1
+          ],
+          "probeBoxNorm": [
+            0.3625,
+            0.0981,
+            0.5302,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.4427,
+            0,
+            0.6292,
+            1
+          ],
+          "probeBoxNorm": [
+            0.4427,
+            0.0981,
+            0.6104,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 6,
+      "timeSec": 3,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.524,
+            0,
+            0.7104,
+            1
+          ],
+          "probeBoxNorm": [
+            0.524,
+            0.0981,
+            0.6917,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.6042,
+            0,
+            0.7906,
+            1
+          ],
+          "probeBoxNorm": [
+            0.6042,
+            0.0981,
+            0.7719,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 8,
+      "timeSec": 4,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.6844,
+            0,
+            0.8708,
+            1
+          ],
+          "probeBoxNorm": [
+            0.6844,
+            0.0981,
+            0.8521,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "transition": null,
+      "scene": "occluder_wipe",
+      "subjects": [
+        {
+          "id": "occluder",
+          "bboxNorm": [
+            0.7656,
+            0,
+            0.9521,
+            1
+          ],
+          "probeBoxNorm": [
+            0.7656,
+            0.0981,
+            0.9333,
+            0.6167
+          ],
+          "depthRank": 0
+        },
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.4479,
+            0.3296,
+            0.5531,
+            0.7093
+          ],
+          "depthRank": 1
+        }
+      ],
+      "sceneCut": false
+    }
+  ]
+}

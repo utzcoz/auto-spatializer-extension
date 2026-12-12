@@ -1,0 +1,235 @@
+{
+  "name": "dissolve_and_fade",
+  "file": "dissolve_and_fade.mp4",
+  "width": 960,
+  "height": 540,
+  "fps": 2,
+  "durationSec": 6,
+  "patterns": [
+    "cross-dissolve",
+    "fade-to-black",
+    "fade-in"
+  ],
+  "checks": {
+    "transitions": true
+  },
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0,
+      "transition": null,
+      "scene": "forest_child",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.2865,
+            0.2296,
+            0.4146,
+            0.9796
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "transition": null,
+      "scene": "forest_child",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.2865,
+            0.2296,
+            0.4146,
+            0.9796
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 2,
+      "timeSec": 1,
+      "transition": null,
+      "scene": "forest_child",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.2865,
+            0.2296,
+            0.4146,
+            0.9796
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "transition": "dissolve",
+      "scene": "forest_child",
+      "subjects": [
+        {
+          "id": "child",
+          "bboxNorm": [
+            0.2865,
+            0.2296,
+            0.4146,
+            0.9796
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 4,
+      "timeSec": 2,
+      "transition": "dissolve",
+      "scene": "living_room_bust",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.4635,
+            0.3426,
+            0.8573,
+            0.9981
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "transition": null,
+      "scene": "living_room_bust",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.4635,
+            0.3426,
+            0.8573,
+            0.9981
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 6,
+      "timeSec": 3,
+      "transition": null,
+      "scene": "living_room_bust",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.4635,
+            0.3426,
+            0.8573,
+            0.9981
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "transition": "fade-out",
+      "scene": "living_room_bust",
+      "subjects": [
+        {
+          "id": "bust",
+          "bboxNorm": [
+            0.4635,
+            0.3426,
+            0.8573,
+            0.9981
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 8,
+      "timeSec": 4,
+      "transition": "black",
+      "scene": "black",
+      "subjects": [],
+      "sceneCut": false
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "transition": "fade-in",
+      "scene": "night_man",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.3823,
+            0.15,
+            0.6167,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 10,
+      "timeSec": 5,
+      "transition": null,
+      "scene": "night_man",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.3823,
+            0.15,
+            0.6167,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 11,
+      "timeSec": 5.5,
+      "transition": null,
+      "scene": "night_man",
+      "subjects": [
+        {
+          "id": "man",
+          "bboxNorm": [
+            0.3823,
+            0.15,
+            0.6167,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "sceneCut": false
+    }
+  ]
+}

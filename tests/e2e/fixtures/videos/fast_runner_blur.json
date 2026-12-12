@@ -1,0 +1,289 @@
+{
+  "name": "fast_runner_blur",
+  "file": "fast_runner_blur.mp4",
+  "width": 960,
+  "height": 540,
+  "fps": 2,
+  "durationSec": 5,
+  "patterns": [
+    "fast-motion",
+    "motion-blur",
+    "large-disocclusion"
+  ],
+  "checks": {
+    "wakeGhost": true,
+    "staticFlicker": true
+  },
+  "frames": [
+    {
+      "index": 0,
+      "timeSec": 0,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0,
+            0.0796,
+            0.199,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 1,
+      "timeSec": 0.5,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0.0135,
+            0.0796,
+            0.2979,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 2,
+      "timeSec": 1,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0.1125,
+            0.0796,
+            0.3969,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 3,
+      "timeSec": 1.5,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0.2115,
+            0.0796,
+            0.4958,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 4,
+      "timeSec": 2,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0.3104,
+            0.0796,
+            0.5948,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 5,
+      "timeSec": 2.5,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0.4094,
+            0.0796,
+            0.6937,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 6,
+      "timeSec": 3,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0.5083,
+            0.0796,
+            0.7927,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 7,
+      "timeSec": 3.5,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0.6073,
+            0.0796,
+            0.8917,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 8,
+      "timeSec": 4,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0.7063,
+            0.0796,
+            0.9906,
+            1
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    },
+    {
+      "index": 9,
+      "timeSec": 4.5,
+      "transition": null,
+      "scene": "living_room_runner",
+      "subjects": [
+        {
+          "id": "runner",
+          "bboxNorm": [
+            0.8052,
+            0.0796,
+            1,
+            0.9944
+          ],
+          "depthRank": 0
+        }
+      ],
+      "staticBgRegions": [
+        [
+          0.02,
+          0.04,
+          0.98,
+          0.16
+        ]
+      ],
+      "sceneCut": false
+    }
+  ]
+}
