@@ -28,6 +28,7 @@ import {
   evaluateDepthTransitionEase,
   fitButtonLayout,
   isStretchedOuterCliffTriangle,
+  SPATIAL_SCREEN_VERT_SOURCE,
   shouldAcceptCliffNeighbor,
 } from './spatial_renderer';
 import { DEFAULT_SETTINGS } from './storage';
@@ -37,14 +38,17 @@ import {
   classifyFocusCategory,
   computeComfortableScreenSize,
   computeXrEffectiveDepthScale,
+  DEPTH_PRESET_ORDER,
   extractXrBinocularFovTangents,
   getDepthPresetConfig,
   projectSpatialVertex,
+  SPATIAL_PROJECTION_CONSTANTS,
 } from './vr_comfort';
 
 export interface EvalCategoryResult<TMetrics extends Record<string, number | boolean | string>> {
   name: string;
   score: number;
+  headroomScore: number;
   passed: boolean;
   metrics: TMetrics;
   issues: string[];
@@ -52,6 +56,7 @@ export interface EvalCategoryResult<TMetrics extends Record<string, number | boo
 
 export interface SpatializerEvaluationReport {
   overallScore: number;
+  overallHeadroomScore: number;
   grade: 'A+' | 'A' | 'B' | 'C' | 'F';
   passed: boolean;
   categories: {
@@ -86,6 +91,7 @@ export interface SpatializerEvaluationReport {
       maxHeadMorphErrorMeters: number;
       rigidHeadParallaxDeg: number;
       staticBackgroundJitterU8: number;
+      bgQuantilePumpDriftU8: number;
       temporalGradientError: number;
       temporalAlignmentError: number;
       silhouetteEdgeRetention: number;
@@ -172,6 +178,12 @@ export interface SpatializerEvaluationReport {
       maxDepthJitterSwimArcmin: number;
       minBinocularJacobianStationary: number;
       minBinocularJacobianHeadSway: number;
+      meshInvertedTriangleCount: number;
+      meshP99ConformalDistortion: number;
+      presetMatrixMinJStat: number;
+      presetMatrixMinJSway: number;
+      presetMatrixMaxVergenceDeg: number;
+      shaderConstantParity: boolean;
       maxBorderFoldSlope: number;
       interiorSlopeFalseLiftError: number;
       ring1BgSupportLift: number;
@@ -190,6 +202,13 @@ function vergenceDegAtZ(zMeters: number): number {
 
 function clampScore(v: number): number {
   return Math.round(Math.max(0, Math.min(100, v)) * 10) / 10;
+}
+
+/** Smooth continuous [0..100] optical headroom score from worst -> physical optimum. */
+function headroomRamp(value: number, worst: number, optimal: number): number {
+  if (Math.abs(optimal - worst) < 1e-9) return 100;
+  const t = Math.max(0, Math.min(1, (value - worst) / (optimal - worst)));
+  return t * 100;
 }
 
 export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['categories']['stereoPopAndDepth'] {
@@ -401,9 +420,18 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   if (comfortDisparityRatio >= 0.6) score -= 15;
   if (twoLayerSmoothFaceAlpha < 0.99 || twoLayerCliffStretchAlpha > 0.01) score -= 20;
 
+  const headroomScore = clampScore(
+    headroomRamp(focalDiopterOffset, 0.12, 0.0) * 0.25 +
+      headroomRamp(popAheadOfScreenMeters, 0.55, 0.95) * 0.25 +
+      headroomRamp(backgroundBehindScreenMeters, 0.4, 0.95) * 0.2 +
+      headroomRamp(stereoBorderOverhangDeg, 0.35, 0.9) * 0.15 +
+      headroomRamp(comfortDisparityRatio, 0.65, 0.28) * 0.15,
+  );
+
   return {
     name: 'Stereo Pop, VAC Comfort & Cinema FOV',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       defaultDistanceMeters: dist,
@@ -612,6 +640,43 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   // Pixel (2, 2) flipped from deep background (~15) to foreground (~100)
   const sceneCutFirstFrameConvergence = Number((cutRes.depthU8[2 * w + 2] / 255).toFixed(3));
 
+  // 4. Walking-closer quantile-pumping stability: person area grows 10% -> 40% while
+  //    stationary textured mid-background wall (raw=25, above deep-far corner raw=12) stays fixed.
+  const pw = 48;
+  const ph = 28;
+  let pumpState: TemporalDepthState | null = null;
+  let bgBaseU8 = -1;
+  let bgQuantilePumpDriftU8 = 0;
+  for (let f = 0; f < 10; f++) {
+    const raw = new Float32Array(pw * ph);
+    const radiusX = 6 + f * 1.1;
+    const radiusY = 6 + f * 0.95;
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        let d = x >= pw - 4 ? 12 : 25;
+        const dx = (x - pw * 0.5) / radiusX;
+        const dy = (y - ph * 0.56) / radiusY;
+        if (dx * dx + dy * dy <= 1.0) {
+          d = 92;
+        }
+        raw[y * pw + x] = d;
+      }
+    }
+    const res = normalizeDepthMap(raw, pw, ph, pumpState, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+    });
+    const wallU8 = res.depthU8[4 * pw + 4];
+    if (f === 0) {
+      bgBaseU8 = wallU8;
+    } else {
+      bgQuantilePumpDriftU8 = Math.max(bgQuantilePumpDriftU8, Math.abs(wallU8 - bgBaseU8));
+    }
+    pumpState = res.nextState;
+  }
+  bgQuantilePumpDriftU8 = Number(bgQuantilePumpDriftU8.toFixed(2));
+
   const issues: string[] = [];
   if (maxHeadMorphErrorMeters > 0.0001) {
     issues.push(`Mesh morphed under head translation (${maxHeadMorphErrorMeters.toFixed(5)} m > 0.0001 m)`);
@@ -621,6 +686,11 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   }
   if (staticBackgroundJitterU8 > 3.5) {
     issues.push(`Background temporal RMS jitter (${staticBackgroundJitterU8} u8) > 3.5`);
+  }
+  if (bgQuantilePumpDriftU8 > 8.0) {
+    issues.push(
+      `Background quantile-pumping drift (${bgQuantilePumpDriftU8} u8) > 8.0 during subject approach`,
+    );
   }
   if (temporalGradientError > 0.015) {
     issues.push(`Temporal Gradient Matching (TGM) error (${temporalGradientError}) > 0.015`);
@@ -636,18 +706,29 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   if (maxHeadMorphErrorMeters > 0.0001) score -= 25;
   if (rigidHeadParallaxDeg < 1.5) score -= 15;
   score -= Math.min(25, Math.max(0, staticBackgroundJitterU8 - 1.0) * 6);
+  score -= Math.min(20, Math.max(0, bgQuantilePumpDriftU8 - 8.0) * 3);
   score -= Math.min(15, Math.max(0, temporalGradientError - 0.006) * 1500);
   if (silhouetteEdgeRetention < 0.72) score -= 20;
   if (sceneCutFirstFrameConvergence < 0.8) score -= 20;
 
+  const headroomScore = clampScore(
+    headroomRamp(rigidHeadParallaxDeg, 1.2, 2.5) * 0.25 +
+      headroomRamp(staticBackgroundJitterU8, 3.0, 0.0) * 0.2 +
+      headroomRamp(bgQuantilePumpDriftU8, 12.0, 0.0) * 0.25 +
+      headroomRamp(temporalGradientError, 0.01, 0.0) * 0.15 +
+      headroomRamp(silhouetteEdgeRetention, 0.7, 1.0) * 0.15,
+  );
+
   return {
     name: 'Anti-Waving & Temporal Stability',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       maxHeadMorphErrorMeters: Number(maxHeadMorphErrorMeters.toFixed(6)),
       rigidHeadParallaxDeg,
       staticBackgroundJitterU8,
+      bgQuantilePumpDriftU8,
       temporalGradientError,
       temporalAlignmentError,
       silhouetteEdgeRetention,
@@ -762,9 +843,16 @@ export function evaluateAntiFlickerSmoothness(): EvalCategories['antiFlickerSmoo
   if (!rcasHighlightBounded) score -= 20;
   score -= smoothPanFalseResets * 15;
 
+  const headroomScore = clampScore(
+    headroomRamp(maxStep, 0.14, 0.025) * 0.4 +
+      headroomRamp(maxOverlapSnap, 0.01, 0.0) * 0.25 +
+      (monotonic && rcasWhiteSafe && rcasHighlightBounded && smoothPanFalseResets === 0 ? 35 : 0),
+  );
+
   return {
     name: 'Anti-Flicker, RCAS Safety & Temporal Continuity',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       maxTransitionDip: Number(maxDip.toFixed(5)),
@@ -886,9 +974,16 @@ export function evaluateHudLegibilityAndLayout(): EvalCategories['hudLegibilityA
   if (minFontPx < 14) score -= 15;
   if (maxAspectDistortion > 0.03) score -= 15;
 
+  const headroomScore = clampScore(
+    (clippedButtons === 0 && overlappingPanelPairs === 0 ? 50 : 0) +
+      headroomRamp(Number.isFinite(minFontPx) ? minFontPx : 0, 14, 48) * 0.25 +
+      headroomRamp(maxAspectDistortion, 0.03, 0.0) * 0.25,
+  );
+
   return {
     name: 'HUD Button Legibility & Layout',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       evaluatedVariants,
@@ -1009,9 +1104,16 @@ export function evaluateSpatialAudioFidelity(): EvalCategories['spatialAudioFide
   if (rightEarLateralizationDot < 0.98) score -= 35;
   score -= (1 - corsGateAccuracy) * 40;
 
+  const headroomScore = clampScore(
+    headroomRamp(maxOrthonormalityError, 1e-3, 0) * 0.3 +
+      headroomRamp(rightEarLateralizationDot, 0.97, 1.0) * 0.4 +
+      corsGateAccuracy * 30,
+  );
+
   return {
     name: 'Spatial Audio HMD Tracking',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       maxOrthonormalityError: Number(maxOrthonormalityError.toFixed(6)),
@@ -1045,9 +1147,12 @@ export function evaluateXrMaxResolutionUtilization(): EvalCategories['xrMaxResol
   score -= (1 - androidUtil) * 30;
   if (!gpuCapRespected) score -= 25;
 
+  const headroomScore = clampScore(desktopUtil * 45 + androidUtil * 35 + (gpuCapRespected ? 20 : 0));
+
   return {
     name: 'WebXR Max Resolution Utilization',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       desktopNativeUtilRatio: Number(desktopUtil.toFixed(3)),
@@ -1178,9 +1283,16 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   score -= Math.min(25, Math.max(0, maxSinglePixelAlphaStep - 0.55) * 90);
   if (intermediateAaSamples < 2) score -= 25;
 
+  const headroomScore = clampScore(
+    headroomRamp(maxSinglePixelAlphaStep, 0.65, 0.35) * 0.4 +
+      headroomRamp(intermediateAaSamples, 1, 4) * 0.25 +
+      (smoothFaceAlpha >= 0.99 && cliffStretchAlpha <= 0.01 && outerCliffTriangleAlpha <= 0.01 ? 35 : 0),
+  );
+
   return {
     name: 'Silhouette Sub-Pixel Anti-Aliasing',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       smoothFaceAlpha,
@@ -1520,9 +1632,18 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
   if (lowEndSinglePassAcuityGain < 1.04) score -= 10;
   score -= Math.min(15, lowEndSinglePassRingingFrac * 5000);
 
+  const headroomScore = clampScore(
+    headroomRamp(psnr1080DeltaDb, 0.0, 2.5) * 0.2 +
+      headroomRamp(effectivePpdRatio, 0.65, 0.98) * 0.25 +
+      headroomRamp(temporalShimmerRatio, 1.45, 1.0) * 0.25 +
+      headroomRamp(ringingOvershootFrac, 0.005, 0.0) * 0.15 +
+      headroomRamp(lowEndSinglePassPsnrDeltaDb, 0.1, 1.5) * 0.15,
+  );
+
   return {
     name: '480p -> 720p/1080p Upscaling Quality',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       psnr720DeltaDb,
@@ -1755,9 +1876,17 @@ export function evaluateLowEndDevicePerformance(): EvalCategories['lowEndDeviceP
   if (lowEndLayer1Passes > 1) score -= 10;
   if (!thermalDowngradeWorks) score -= 10;
 
+  const headroomScore = clampScore(
+    headroomRamp(cpuSpeedupVsNaiveRef, 1.8, 5.0) * 0.35 +
+      headroomRamp(lowEndVramMb, 5.0, 1.0) * 0.25 +
+      headroomRamp(lowEndTexFetchSavingsRatio, 1.8, 3.5) * 0.25 +
+      (zeroAllocSteadyState && lowEndSinglePassSr && thermalDowngradeWorks ? 15 : 0),
+  );
+
   return {
     name: 'Low-End Device & Real-Time Performance Budget',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       cpuPipelineMs252,
@@ -2044,9 +2173,17 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
   if (perceptualBoostPlanarLeak > 0.001) score -= 15;
   if (!autoTunerPreservesPopFocus) score -= 12;
 
+  const headroomScore = clampScore(
+    headroomRamp(personCardboardRoundnessRatio, 0.6, 1.0) * 0.25 +
+      headroomRamp(personUpperSlopeRetention, 0.65, 1.0) * 0.25 +
+      headroomRamp(faceDisparityJnd, 4.0, 9.0) * 0.25 +
+      headroomRamp(figureGroundSeparationArcmin, 16.0, 42.0) * 0.25,
+  );
+
   return {
     name: 'People-in-Video 3D Volume & Focus Quality',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       defaultFocusCategory,
@@ -2310,6 +2447,166 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   }
   const normalizePlanarRmsError = Number(Math.sqrt(rampErrSq / Math.max(1, rampCnt)).toFixed(4));
 
+  // 8. Full-mesh 2D triangle distortion audit (96x54 grid = 10,368 triangles over noisy person + floor)
+  const meshCols = 96;
+  const meshRows = 54;
+  const meshDepth = new Float32Array((meshCols + 1) * (meshRows + 1));
+  for (let iy = 0; iy <= meshRows; iy++) {
+    const v = iy / meshRows;
+    for (let ix = 0; ix <= meshCols; ix++) {
+      const u = ix / meshCols;
+      let d = 0.14 + v * 0.22;
+      const px = (u - 0.5) / 0.19;
+      const py = (v - 0.58) / 0.34;
+      const r = Math.hypot(px, py);
+      const mask = Math.max(0, Math.min(1, (1.12 - r) / 0.18));
+      const smoothMask = mask * mask * (3 - 2 * mask);
+      const bodyProfile = 0.72 + Math.max(0, 1 - r * r) * 0.2;
+      const noise = Math.sin(ix * 1.9 + iy * 2.7) * Math.cos(ix * 0.7 - iy * 1.3) * 0.008;
+      d = d * (1 - smoothMask) + bodyProfile * smoothMask + noise;
+      meshDepth[iy * (meshCols + 1) + ix] = Math.max(0.02, Math.min(0.98, d));
+    }
+  }
+  const meshVerts: Array<{ x: number; y: number; z: number }> = new Array((meshCols + 1) * (meshRows + 1));
+  const refVerts: Array<{ ax: number; ay: number }> = new Array((meshCols + 1) * (meshRows + 1));
+  for (let iy = 0; iy <= meshRows; iy++) {
+    const v = iy / meshRows;
+    for (let ix = 0; ix <= meshCols; ix++) {
+      const u = ix / meshCols;
+      const idx = iy * (meshCols + 1) + ix;
+      meshVerts[idx] = projectAt(u, v, meshDepth[idx]);
+      const rV = projectAt(u, v, bounds.convergence);
+      refVerts[idx] = { ax: rV.x / Math.max(0.25, -rV.z), ay: rV.y / Math.max(0.25, -rV.z) };
+    }
+  }
+  let meshInvertedTriangleCount = 0;
+  const conformalRatios: number[] = [];
+  const auditEyes = [-halfIpd, halfIpd, -0.08, 0.08];
+  const evalTri = (i0: number, i1: number, i2: number) => {
+    const r0 = refVerts[i0];
+    const r1 = refVerts[i1];
+    const r2 = refVerts[i2];
+    const ru1 = r1.ax - r0.ax;
+    const rv1 = r1.ay - r0.ay;
+    const ru2 = r2.ax - r0.ax;
+    const rv2 = r2.ay - r0.ay;
+    const refDet = ru1 * rv2 - ru2 * rv1;
+    if (Math.abs(refDet) < 1e-12) return;
+    const invDet = 1 / refDet;
+    const v0 = meshVerts[i0];
+    const v1 = meshVerts[i1];
+    const v2 = meshVerts[i2];
+    for (let eIdx = 0; eIdx < auditEyes.length; eIdx++) {
+      const ex = auditEyes[eIdx];
+      const p0x = (v0.x - ex) / Math.max(0.25, -v0.z);
+      const p0y = v0.y / Math.max(0.25, -v0.z);
+      const p1x = (v1.x - ex) / Math.max(0.25, -v1.z);
+      const p1y = v1.y / Math.max(0.25, -v1.z);
+      const p2x = (v2.x - ex) / Math.max(0.25, -v2.z);
+      const p2y = v2.y / Math.max(0.25, -v2.z);
+      const du1 = p1x - p0x;
+      const dv1 = p1y - p0y;
+      const du2 = p2x - p0x;
+      const dv2 = p2y - p0y;
+      const area = du1 * dv2 - du2 * dv1;
+      if (area * refDet <= 0) {
+        meshInvertedTriangleCount++;
+      } else if (eIdx < 2) {
+        const m00 = (du1 * rv2 - du2 * rv1) * invDet;
+        const m01 = (-du1 * ru2 + du2 * ru1) * invDet;
+        const m10 = (dv1 * rv2 - dv2 * rv1) * invDet;
+        const m11 = (-dv1 * ru2 + dv2 * ru1) * invDet;
+        const frobSq = m00 * m00 + m01 * m01 + m10 * m10 + m11 * m11;
+        const detM = Math.abs(m00 * m11 - m01 * m10);
+        const disc = Math.sqrt(Math.max(0, frobSq * frobSq - 4 * detM * detM));
+        const ratio = (frobSq + disc) / Math.max(1e-8, 2 * detM);
+        conformalRatios.push(ratio);
+      }
+    }
+  };
+  for (let iy = 0; iy < meshRows; iy++) {
+    for (let ix = 0; ix < meshCols; ix++) {
+      const i00 = iy * (meshCols + 1) + ix;
+      const i10 = i00 + 1;
+      const i01 = i00 + (meshCols + 1);
+      const i11 = i01 + 1;
+      const dMin = Math.min(meshDepth[i00], meshDepth[i10], meshDepth[i01], meshDepth[i11]);
+      const dMax = Math.max(meshDepth[i00], meshDepth[i10], meshDepth[i01], meshDepth[i11]);
+      if (dMax - dMin > 0.1) continue;
+      evalTri(i00, i10, i11);
+      evalTri(i00, i11, i01);
+    }
+  }
+  conformalRatios.sort((a, b) => a - b);
+  const p99Idx = Math.min(conformalRatios.length - 1, Math.floor(conformalRatios.length * 0.99));
+  const meshP99ConformalDistortion = Number((conformalRatios[p99Idx] ?? 1).toFixed(3));
+
+  // 9. Preset x Distance Safety Matrix (all 5 presets x 1.8m/2.7m/4.0m distances)
+  let presetMatrixMinJStat = Infinity;
+  let presetMatrixMinJSway = Infinity;
+  let presetMatrixMaxVergenceDeg = 0;
+  for (const presetId of DEPTH_PRESET_ORDER) {
+    const pCfg = getDepthPresetConfig(presetId);
+    const pBounds = applyVrComfortBounds({
+      depthScale: pCfg.depthScale,
+      convergence: pCfg.convergence,
+      curvature: pCfg.curvature,
+      comfortMode: pCfg.comfortMode,
+    });
+    for (const dMeters of [1.8, 2.7, 4.0]) {
+      const pSize = computeComfortableScreenSize(16 / 9, dMeters);
+      const pEff = computeXrEffectiveDepthScale(pBounds.depthScale, dMeters, presetId, pCfg.comfortMode);
+      const pProj = (u: number, v: number, rawD: number) =>
+        projectSpatialVertex({
+          u,
+          v,
+          rawDepth: rawD,
+          screenWidth: pSize.width,
+          screenHeight: pSize.height,
+          screenDistance: dMeters,
+          depthScale: pEff,
+          convergence: pBounds.convergence,
+          curvature: pBounds.curvature,
+          popOutScale: pBounds.popOutScale,
+          edgeFeather: pBounds.edgeFeather,
+          depthContrast: pCfg.comfortMode ? Math.min(pCfg.depthContrast, 1.1) : pCfg.depthContrast,
+        });
+      if (dMeters === 2.7) {
+        presetMatrixMaxVergenceDeg = Math.max(
+          presetMatrixMaxVergenceDeg,
+          vergenceDegAtZ(pProj(0.5, 0.5, 0.95).z),
+        );
+      }
+      for (const u0 of [0.2, 0.5, 0.8]) {
+        const q0 = pProj(u0, 0.5, 0.15);
+        const q1 = pProj(u0 + rampDu, 0.5, 0.95);
+        const r0 = pProj(u0, 0.5, pBounds.convergence);
+        const r1 = pProj(u0 + rampDu, 0.5, pBounds.convergence);
+        const dRef = r1.x / Math.max(0.25, -r1.z) - r0.x / Math.max(0.25, -r0.z);
+        for (const eyeX of [-halfIpd, halfIpd]) {
+          const dEye = (q1.x - eyeX) / Math.max(0.25, -q1.z) - (q0.x - eyeX) / Math.max(0.25, -q0.z);
+          presetMatrixMinJStat = Math.min(presetMatrixMinJStat, dEye / Math.max(1e-6, dRef));
+        }
+        for (const eyeX of [-0.08, 0.08]) {
+          const dEye = (q1.x - eyeX) / Math.max(0.25, -q1.z) - (q0.x - eyeX) / Math.max(0.25, -q0.z);
+          presetMatrixMinJSway = Math.min(presetMatrixMinJSway, dEye / Math.max(1e-6, dRef));
+        }
+      }
+    }
+  }
+  presetMatrixMinJStat = Number(presetMatrixMinJStat.toFixed(3));
+  presetMatrixMinJSway = Number(presetMatrixMinJSway.toFixed(3));
+  presetMatrixMaxVergenceDeg = Number(presetMatrixMaxVergenceDeg.toFixed(3));
+
+  // 10. Single-source-of-truth TS -> GLSL constant parity verification against real SCREEN_VERT
+  const P = SPATIAL_PROJECTION_CONSTANTS;
+  const shaderConstantParity =
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.linearGain.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.comfortBgGain.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.maxRecessDiopters.toFixed(3)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.comfortMaxRecessDiopters.toFixed(3)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.edgeFeatherGuard.toFixed(3));
+
   const issues: string[] = [];
   if (disparityNonlinearityRatio > 1.18) {
     issues.push(
@@ -2350,6 +2647,24 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
       `Head-sway binocular Jacobian (${minBinocularJacobianHeadSway} < 0.45 — rubber-sheet fold-over risk)`,
     );
   }
+  if (meshInvertedTriangleCount > 0) {
+    issues.push(`${meshInvertedTriangleCount} inverted/back-facing 2D mesh triangles detected`);
+  }
+  if (meshP99ConformalDistortion > 1.45) {
+    issues.push(`Full-mesh p99 conformal aspect distortion (${meshP99ConformalDistortion} > 1.45)`);
+  }
+  if (presetMatrixMinJStat < 0.65) {
+    issues.push(`Preset x distance stationary Jacobian (${presetMatrixMinJStat} < 0.65)`);
+  }
+  if (presetMatrixMinJSway < 0.2) {
+    issues.push(`Preset x distance head-sway Jacobian (${presetMatrixMinJSway} < 0.20 — extreme fold-over)`);
+  }
+  if (presetMatrixMaxVergenceDeg > 2.35) {
+    issues.push(`Extreme preset near vergence (${presetMatrixMaxVergenceDeg} deg > 2.35 deg at 2.7m)`);
+  }
+  if (!shaderConstantParity) {
+    issues.push('SCREEN_VERT GLSL projection constants drifted from SPATIAL_PROJECTION_CONSTANTS');
+  }
   if (maxBorderFoldSlope > 4.2) {
     issues.push(
       `Visible border edge-feather crease slope (${maxBorderFoldSlope} m/m > 4.2 — frame-edge funnel bend)`,
@@ -2379,6 +2694,12 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   score -= Math.min(20, Math.max(0, maxDepthJitterSwimArcmin - 0.5) * 2);
   score -= Math.min(18, Math.max(0, 0.78 - minBinocularJacobianStationary) * 110);
   score -= Math.min(18, Math.max(0, 0.45 - minBinocularJacobianHeadSway) * 55);
+  if (meshInvertedTriangleCount > 0) score -= Math.min(35, meshInvertedTriangleCount * 5);
+  score -= Math.min(20, Math.max(0, meshP99ConformalDistortion - 1.45) * 45);
+  score -= Math.min(18, Math.max(0, 0.65 - presetMatrixMinJStat) * 80);
+  score -= Math.min(20, Math.max(0, 0.2 - presetMatrixMinJSway) * 90);
+  score -= Math.min(15, Math.max(0, presetMatrixMaxVergenceDeg - 2.35) * 35);
+  if (!shaderConstantParity) score -= 25;
   score -= Math.min(18, Math.max(0, maxBorderFoldSlope - 4.2) * 3.5);
   if (interiorSlopeFalseLiftError > 0.002) {
     score -= Math.min(18, interiorSlopeFalseLiftError * 300);
@@ -2386,9 +2707,24 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   if (ring1BgSupportLift < 0.95) score -= 12;
   score -= Math.min(15, Math.max(0, normalizePlanarRmsError - 0.025) * 400);
 
+  const headroomScore = clampScore(
+    headroomRamp(minBinocularJacobianHeadSway, 0.35, 0.85) * 0.2 +
+      headroomRamp(presetMatrixMinJSway, 0.1, 0.6) * 0.2 +
+      headroomRamp(meshP99ConformalDistortion, 1.5, 1.0) * 0.2 +
+      headroomRamp(maxPlanarLineBendDeg, 0.08, 0.0) * 0.15 +
+      headroomRamp(normalizePlanarRmsError, 0.025, 0.0) * 0.1 +
+      (meshInvertedTriangleCount === 0 &&
+      shaderConstantParity &&
+      maxMonoRadialShiftDeg <= 0.001 &&
+      convergenceSlopeKinkRatio <= 1.005
+        ? 15
+        : 0),
+  );
+
   return {
     name: 'Geometric Distortion & Stereo Linearity',
     score: clampScore(score),
+    headroomScore,
     passed: issues.length === 0,
     metrics: {
       disparityNonlinearityRatio,
@@ -2400,6 +2736,12 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
       maxDepthJitterSwimArcmin,
       minBinocularJacobianStationary,
       minBinocularJacobianHeadSway,
+      meshInvertedTriangleCount,
+      meshP99ConformalDistortion,
+      presetMatrixMinJStat,
+      presetMatrixMinJSway,
+      presetMatrixMaxVergenceDeg,
+      shaderConstantParity,
       maxBorderFoldSlope,
       interiorSlopeFalseLiftError,
       ring1BgSupportLift,
@@ -2435,6 +2777,19 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
     videoUpscalingQuality.score * 0.08 +
     lowEndDevicePerformance.score * 0.1;
   const overallScore = clampScore(weighted);
+  const weightedHeadroom =
+    stereoPopAndDepth.headroomScore * 0.12 +
+    peopleInVideo3dFidelity.headroomScore * 0.12 +
+    geometricDistortionFidelity.headroomScore * 0.14 +
+    silhouetteAntiAliasing.headroomScore * 0.1 +
+    antiWavingAndTemporalStability.headroomScore * 0.11 +
+    antiFlickerSmoothness.headroomScore * 0.07 +
+    hudLegibilityAndLayout.headroomScore * 0.06 +
+    spatialAudioFidelity.headroomScore * 0.05 +
+    xrMaxResolutionUtilization.headroomScore * 0.05 +
+    videoUpscalingQuality.headroomScore * 0.08 +
+    lowEndDevicePerformance.headroomScore * 0.1;
+  const overallHeadroomScore = clampScore(weightedHeadroom);
   const allPassed =
     stereoPopAndDepth.passed &&
     peopleInVideo3dFidelity.passed &&
@@ -2461,6 +2816,7 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
 
   return {
     overallScore,
+    overallHeadroomScore,
     grade,
     passed: allPassed,
     categories: {
@@ -2481,12 +2837,14 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
 
 export function formatEvaluationSummary(report: SpatializerEvaluationReport): string {
   const lines = [
-    `=== Objective Spatializer Evaluation: ${report.overallScore}/100 ` +
-      `(Grade ${report.grade}, ${report.passed ? 'PASS' : 'FAIL'}) ===`,
+    `=== Objective Spatializer Evaluation: Gate ${report.overallScore}/100 ` +
+      `(Grade ${report.grade}, ${report.passed ? 'PASS' : 'FAIL'}) | ` +
+      `Optical Headroom: ${report.overallHeadroomScore}/100 ===`,
   ];
   for (const cat of Object.values(report.categories)) {
     lines.push(
-      `  [${cat.passed ? 'PASS' : 'FAIL'}] ${cat.name}: ${cat.score}/100 | ${JSON.stringify(cat.metrics)}`,
+      `  [${cat.passed ? 'PASS' : 'FAIL'}] ${cat.name}: ` +
+        `Gate ${cat.score}/100 | Headroom ${cat.headroomScore}/100 | ${JSON.stringify(cat.metrics)}`,
     );
     for (const issue of cat.issues) {
       lines.push(`         ! ${issue}`);

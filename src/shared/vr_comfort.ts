@@ -48,6 +48,24 @@ export interface DepthPresetConfig {
   depthContrast: number;
 }
 
+export const SPATIAL_PROJECTION_CONSTANTS = {
+  curveMaxBendMeters: 0.95,
+  eyeDropMeters: 0.04,
+  edgeFeatherGuard: 0.001,
+  bgFeatherScale: 0.25,
+  bgFeatherMin: 0.005,
+  linearGain: 1.28,
+  comfortBgGain: 0.65,
+  maxPopDiopters: 0.5,
+  comfortMaxPopDiopters: 0.08,
+  maxRecessDiopters: 0.082,
+  comfortMaxRecessDiopters: 0.075,
+  maxRecessInvZFrac: 0.34,
+  minInvZFrac: 0.52,
+  minDepthMeters: 0.9,
+  maxDepthContrast: 1.4,
+} as const;
+
 export const DEPTH_PRESET_ORDER: readonly DepthPreset[] = [
   'subtle',
   'cinema',
@@ -94,23 +112,23 @@ export const DEPTH_PRESETS: Record<DepthPreset, DepthPresetConfig> = {
     id: 'popout',
     label: 'Pop-Out',
     shortLabel: 'POP-OUT',
-    depthScale: 0.36,
-    convergence: 0.46,
+    depthScale: 0.33,
+    convergence: 0.44,
     curvature: 0.0,
     comfortMode: false,
-    xrDepthBoost: 2.05,
-    depthContrast: 1.18,
+    xrDepthBoost: 1.8,
+    depthContrast: 1.05,
   },
   extreme: {
     id: 'extreme',
     label: 'Extreme 3D',
     shortLabel: 'EXTREME',
-    depthScale: 0.44,
-    convergence: 0.4,
+    depthScale: 0.37,
+    convergence: 0.41,
     curvature: 0.0,
     comfortMode: false,
-    xrDepthBoost: 2.3,
-    depthContrast: 1.22,
+    xrDepthBoost: 1.92,
+    depthContrast: 1.08,
   },
 };
 
@@ -626,33 +644,33 @@ export function projectSpatialVertex(params: {
   depthBlend?: number;
   headLocalPos?: Vec3Like;
 }): SpatialVertexProjection {
+  const P = SPATIAL_PROJECTION_CONSTANTS;
   // 1. Strictly monotonic cubic S-curve contrast around midpoint 0.5:
   //    g(t) = c*t - 4*(c-1)*t^3 preserves exact endpoints (0->0, 1->1) and strictly positive
   //    slope g'(t) >= 3 - 2*c > 0 for c <= 1.45 so faces/noses NEVER hard-clip flat.
-  const contrast = clamp(params.depthContrast, 1.0, 1.4);
+  const contrast = clamp(params.depthContrast, 1.0, P.maxDepthContrast);
   const dCent = params.rawDepth - 0.5;
   const shapedDepth = clamp(0.5 + dCent * (contrast - (contrast - 1.0) * 4.0 * dCent * dCent), 0, 1);
 
-  // 2. Reference screen geometry with parabolic horizontal cinema wrap (0.95m max bend)
-  //    and -0.04m ergonomic eye-level drop.
+  // 2. Reference screen geometry with parabolic horizontal cinema wrap and eye-level drop.
   const centeredX = params.u - 0.5;
   const centeredY = 0.5 - params.v;
-  const curveZ = params.curvature * (centeredX * centeredX) * 0.95;
+  const curveZ = params.curvature * (centeredX * centeredX) * P.curveMaxBendMeters;
   const screenX = centeredX * params.screenWidth;
-  const screenY = centeredY * params.screenHeight - 0.04;
+  const screenY = centeredY * params.screenHeight - P.eyeDropMeters;
   const screenZ = -params.screenDistance + curveZ;
 
   // 3. Stereo-window perimeter cushion (enabled in VR Comfort mode only):
-  //    Guarded on edgeFeather > 0.001 to match GLSL ES 3.00 smoothstep safety.
+  //    Guarded on edgeFeather > edgeFeatherGuard to match GLSL ES 3.00 smoothstep safety.
   let edgePop = 1;
   let edgeBg = 1;
-  if (params.edgeFeather > 0.001) {
+  if (params.edgeFeather > P.edgeFeatherGuard) {
     const fxPop =
       smoothstep(0, params.edgeFeather, params.u) * smoothstep(0, params.edgeFeather, 1 - params.u);
     const fyPop =
       smoothstep(0, params.edgeFeather, params.v) * smoothstep(0, params.edgeFeather, 1 - params.v);
     edgePop = fxPop * fyPop;
-    const bgFeather = Math.max(0.005, params.edgeFeather * 0.25);
+    const bgFeather = Math.max(P.bgFeatherMin, params.edgeFeather * P.bgFeatherScale);
     edgeBg =
       smoothstep(0, bgFeather, params.u) *
       smoothstep(0, bgFeather, 1 - params.u) *
@@ -660,14 +678,7 @@ export function projectSpatialVertex(params: {
       smoothstep(0, bgFeather, 1 - params.v);
   }
 
-  // 4. Diopter-bounded smooth soft-knee (tanh) inverse-depth displacement:
-  //    Clinical zero-dizziness stereo comfort zone (total vergence span <= 1.0°,
-  //    foreground sitting right at the ~2.0m / 0.50 D VR lens focal plane for ~0.03 D VAC)
-  //    while preserving vivid, unmistakable +0.80m foreground 3D presence:
-  //    - Foreground (shapedDepth > convergence): fgNorm^0.88 lift + 0.36 D soft-knee
-  //      ceiling (0.08 D comfort) + 0.72 gain pops people to ~1.89m from eyes (0.03 D VAC!).
-  //    - Background (shapedDepth <= convergence): capped gently at min(0.34*baseInvZ, 0.16 D)
-  //      with 0.38 gain (~3.32m behind screen) for a restful ~0.84° total vergence span.
+  // 4. Diopter-bounded C1-continuous projective-linear inverse-depth displacement.
   const absScreenZ = Math.max(0.5, -screenZ);
   const baseInvZ = 1.0 / absScreenZ;
   const depthRatio = Math.max(0, params.depthScale / absScreenZ);
@@ -677,21 +688,22 @@ export function projectSpatialVertex(params: {
 
   let deltaInvZ = 0;
   if (dSigned >= 0) {
-    // C1-continuous projective-linear inverse-depth mapping across convergence: keeps tilted
-    // floors/walls planar, faces naturally rounded, and background-to-foreground crease-free.
-    const maxPopD = isComfort ? 0.08 : 0.5;
-    const rawPopD = dSigned * depthRatio * 1.28 * params.popOutScale;
+    const maxPopD = isComfort ? P.comfortMaxPopDiopters : P.maxPopDiopters;
+    const rawPopD = dSigned * depthRatio * P.linearGain * params.popOutScale;
     deltaInvZ = maxPopD * Math.tanh(rawPopD / maxPopD) * edgePop * depthBlend;
   } else {
-    const maxRecessD = Math.min(baseInvZ * 0.34, isComfort ? 0.075 : 0.082);
-    const rawRecessD = -dSigned * depthRatio * (isComfort ? 0.65 : 1.28);
+    const maxRecessD = Math.min(
+      baseInvZ * P.maxRecessInvZFrac,
+      isComfort ? P.comfortMaxRecessDiopters : P.maxRecessDiopters,
+    );
+    const rawRecessD = -dSigned * depthRatio * (isComfort ? P.comfortBgGain : P.linearGain);
     deltaInvZ = -maxRecessD * Math.tanh(rawRecessD / maxRecessD) * edgeBg * depthBlend;
   }
 
   // 5. Rigid world-anchored pure perspective ray unprojection:
   //    Locks displaced 3D geometry strictly onto anchor-space perspective rays so monocular
   //    shapes have zero surface shear/anisotropy distortion while keeping full 6DoF parallax.
-  const targetInvZ = clamp(baseInvZ + deltaInvZ, baseInvZ * 0.52, 1.0 / 0.9);
+  const targetInvZ = clamp(baseInvZ + deltaInvZ, baseInvZ * P.minInvZFrac, 1.0 / P.minDepthMeters);
   const zNew = -1.0 / targetInvZ;
   const rayScale = zNew / screenZ;
   return {

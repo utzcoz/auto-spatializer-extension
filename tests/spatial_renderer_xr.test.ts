@@ -115,6 +115,7 @@ class MockWebGL2 {
   public drawCalls: DrawCallRecord[] = [];
   public textureUploads: Array<{ unit: number; texId: number | null; kind: string }> = [];
   public textureInternalFormats = new Map<number, number>();
+  public generateMipmapCalls = 0;
 
   createShader(): object {
     return {};
@@ -195,7 +196,9 @@ class MockWebGL2 {
     return 1;
   }
   texParameterf(): void {}
-  generateMipmap(): void {}
+  generateMipmap(): void {
+    this.generateMipmapCalls++;
+  }
   texImage2D(_target?: number, _level?: number, internalFormat?: number): void {
     this.textureUploads.push({
       unit: this.activeUnit,
@@ -1889,5 +1892,130 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(computePerceptualLocalDepthBoost(0.85, 0.35, 0.5)).toBe(0.85);
     // Background region (depth <= 0.42) -> untouched
     expect(computePerceptualLocalDepthBoost(0.25, 0.2, 0.03)).toBe(0.25);
+  });
+
+  it('enforces WebXR GPU pass counts and zero generateMipmap flushes on high & low tiers', async () => {
+    const runXrTelemetryCase = async (cores: number, srcW: number, srcH: number) => {
+      setGlobal('navigator', {
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/145.0.0.0',
+        hardwareConcurrency: cores,
+        xr: {
+          isSessionSupported: async (mode: string) => mode === 'immersive-vr',
+          requestSession: async () => session,
+        },
+      });
+      const gl = new MockWebGL2();
+      const canvas = {
+        clientWidth: 1280,
+        clientHeight: 720,
+        width: 1280,
+        height: 720,
+        getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+      } as unknown as HTMLCanvasElement;
+      let xrRaf: ((t: number, f: unknown) => void) | null = null;
+      const baseLayer = {
+        framebuffer: {},
+        framebufferWidth: 2048,
+        framebufferHeight: 1024,
+        getViewport: (v: { eye: string }) =>
+          v.eye === 'left'
+            ? { x: 0, y: 0, width: 1024, height: 1024 }
+            : { x: 1024, y: 0, width: 1024, height: 1024 },
+      };
+      const session = {
+        visibilityState: 'visible',
+        renderState: { baseLayer: null as unknown },
+        inputSources: [],
+        updateRenderState: (s: { baseLayer?: unknown }) => {
+          if (s.baseLayer) session.renderState.baseLayer = s.baseLayer;
+        },
+        requestReferenceSpace: async () => ({}),
+        requestAnimationFrame: (cb: (t: number, f: unknown) => void) => {
+          xrRaf = cb;
+          return 1;
+        },
+        cancelAnimationFrame: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        end: async () => {},
+      };
+      setGlobal(
+        'XRWebGLLayer',
+        class {
+          constructor() {
+            Object.assign(this, baseLayer);
+          }
+          static getNativeFramebufferScaleFactor(): number {
+            return 1.0;
+          }
+        },
+      );
+      const renderer = new SpatialRenderer({
+        canvas,
+        previewMode: 'parallax',
+        depthScale: 0.29,
+        curvature: 0.0,
+        convergence: 0.445,
+        superResolution: 'gpu',
+      });
+      renderer.updateColorTexture({ width: srcW, height: srcH } as unknown as HTMLCanvasElement, srcW, srcH);
+      renderer.updateDepthMap(new Uint8Array(64 * 36).fill(160), 64, 36);
+      await renderer.enterXr('immersive-vr');
+      const eyeProj = new Float32Array([1.2, 0, 0, 0, 0, 1.2, 0, 0, 0, 0, -1, -1, 0, 0, -0.1, 0]);
+      const eyeMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const frame = {
+        session,
+        getViewerPose: () => ({
+          transform: { position: { x: 0, y: 1.6, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+          views: [
+            {
+              eye: 'left',
+              projectionMatrix: eyeProj,
+              transform: { position: { x: -0.032, y: 1.6, z: 0 }, inverse: { matrix: eyeMat } },
+            },
+            {
+              eye: 'right',
+              projectionMatrix: eyeProj,
+              transform: { position: { x: 0.032, y: 1.6, z: 0 }, inverse: { matrix: eyeMat } },
+            },
+          ],
+        }),
+      };
+      // Frame 1 initializes static HUD panel textures once; Frame 2 simulates a live 90Hz video
+      // frame upload (`updateColorTexture`) and must emit ZERO steady-state `generateMipmap` flushes.
+      xrRaf!(16, frame);
+      renderer.updateColorTexture({ width: srcW, height: srcH } as unknown as HTMLCanvasElement, srcW, srcH);
+      gl.drawCalls = [];
+      gl.generateMipmapCalls = 0;
+      xrRaf!(27, frame);
+      const metrics = {
+        mipmaps: gl.generateMipmapCalls,
+        easu: gl.drawCalls.filter((c) => c.program === 'easu').length,
+        screen: gl.drawCalls.filter((c) => c.program === 'screen').length,
+      };
+      renderer.dispose();
+      return metrics;
+    };
+
+    // High-tier 1080p WebXR frame: 0 mipmap flushes, 0 EASU passes, 6 screen draws (3 per eye).
+    const hi1080 = await runXrTelemetryCase(8, 1920, 1080);
+    expect(hi1080.mipmaps).toBe(0);
+    expect(hi1080.easu).toBe(0);
+    expect(hi1080.screen).toBe(6);
+
+    // High-tier 480p WebXR frame: 0 mipmap flushes, 1 EASU pass, 6 screen draws.
+    const hi480 = await runXrTelemetryCase(8, 854, 480);
+    expect(hi480.mipmaps).toBe(0);
+    expect(hi480.easu).toBe(1);
+    expect(hi480.screen).toBe(6);
+
+    // Low-end 4-core 480p WebXR frame: 0 mipmap flushes, 0 EASU (SGSR), 4 screen draws (2 per eye).
+    const lo480 = await runXrTelemetryCase(4, 854, 480);
+    expect(lo480.mipmaps).toBe(0);
+    expect(lo480.easu).toBe(0);
+    expect(lo480.screen).toBe(4);
   });
 });

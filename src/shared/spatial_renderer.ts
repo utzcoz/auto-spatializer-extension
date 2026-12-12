@@ -33,6 +33,7 @@ import {
   nextDepthPreset,
   nextSuperResolutionMode,
   nextVrEnvironmentMode,
+  SPATIAL_PROJECTION_CONSTANTS,
   type VrAnchor,
   type XrControlId,
   type XrControlPanel,
@@ -80,13 +81,15 @@ function computeOrbitCameraBasisInto(
 ): OrbitCameraBasis {
   const tz = DESKTOP_SCREEN_Z;
   const radius = Math.abs(DESKTOP_SCREEN_Z);
-  const cx = radius * Math.sin(yaw) + eyeX;
-  const cy = radius * Math.sin(pitch) + eyeY;
-  const cz = tz + radius * Math.cos(yaw) * Math.cos(pitch);
+  // Compute parallel cyclopean orientation first (zero stereo toe-in keystone vertical disparity),
+  // then offset the eye origin purely along the camera's right/up axes.
+  const baseCx = radius * Math.sin(yaw);
+  const baseCy = radius * Math.sin(pitch);
+  const baseCz = tz + radius * Math.cos(yaw) * Math.cos(pitch);
 
-  let zx = cx;
-  let zy = cy;
-  let zz = cz - tz;
+  let zx = baseCx;
+  let zy = baseCy;
+  let zz = baseCz - tz;
   const zLen = Math.hypot(zx, zy, zz) || 1;
   zx /= zLen;
   zy /= zLen;
@@ -99,15 +102,19 @@ function computeOrbitCameraBasisInto(
   xx /= xLen;
   xz /= xLen;
 
-  out.cx = cx;
-  out.cy = cy;
-  out.cz = cz;
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+
+  out.cx = baseCx + xx * eyeX + yx * eyeY;
+  out.cy = baseCy + xy * eyeX + yy * eyeY;
+  out.cz = baseCz + xz * eyeX + yz * eyeY;
   out.xx = xx;
   out.xy = xy;
   out.xz = xz;
-  out.yx = zy * xz - zz * xy;
-  out.yy = zz * xx - zx * xz;
-  out.yz = zx * xy - zy * xx;
+  out.yx = yx;
+  out.yy = yy;
+  out.yz = yz;
   out.zx = zx;
   out.zy = zy;
   out.zz = zz;
@@ -732,7 +739,7 @@ export function computeLayer1VertexDepth(
   const isBgSide = fgDepthDelta < 0.08;
   const cliffDrop = Math.max(0, maxAcceptedNbrDepth - selfDepth);
   const cliffLift = smoothstep01(0.08, 0.18, cliffDrop);
-  const isRealFg = !isBgSide && fgDepthDelta >= cliffDrop;
+  const isRealFg = !isBgSide && fgDepthDelta >= cliffDrop && cliffDrop < 0.16;
   const effectiveLift = isRealFg ? 0 : cliffLift;
   const rawDepth = selfDepth + (maxAcceptedNbrDepth - selfDepth) * effectiveLift;
   return { rawDepth, isRealFg, cliffLift: effectiveLift };
@@ -1343,6 +1350,7 @@ void main() {
 }
 `;
 
+const P_GL = SPATIAL_PROJECTION_CONSTANTS;
 const SCREEN_VERT = `#version 300 es
 precision highp float;
 
@@ -1417,7 +1425,10 @@ void main() {
     }
     float cliffDrop = max(0.0, maxNbrR - gInfo.r);
     float cliffLift = smoothstep(0.08, 0.18, cliffDrop);
-    bool isRealFg = (!isBgSide) && (fgDepthDelta >= cliffDrop);
+    // Reject mid-depth background vertices right beside a steep foreground cliff (cliffDrop >= 0.16)
+    // so foreground-over-midground silhouettes lift cleanly onto a flat support plateau instead of
+    // stretching diagonal coat/hair triangles across the disocclusion gap.
+    bool isRealFg = (!isBgSide) && (fgDepthDelta >= cliffDrop) && (cliffDrop < 0.16);
     // Lift ONLY Ring-1 background/rim support vertices so continuous real foreground slopes
     // (faces, shoulders, angled walls) render at exact undistorted depth with zero terracing.
     float effectiveLift = isRealFg ? 0.0 : cliffLift;
@@ -1429,7 +1440,7 @@ void main() {
   // 1. Strictly monotonic cubic S-curve contrast around midpoint 0.5:
   //    g(t) = c*t - 4*(c-1)*t^3 maps [0,1]->[0,1] with strictly positive slope
   //    g'(t) >= 3 - 2*c > 0 for c <= 1.40 so foreground faces/noses NEVER clip flat.
-  float contrast = clamp(uDepthContrast, 1.0, 1.4);
+  float contrast = clamp(uDepthContrast, 1.0, ${P_GL.maxDepthContrast.toFixed(2)});
   float dCent = rawDepth - 0.5;
   float shapedDepth = clamp(
     0.5 + dCent * (contrast - (contrast - 1.0) * 4.0 * dCent * dCent),
@@ -1437,40 +1448,32 @@ void main() {
     1.0
   );
 
-  // 2. Reference screen geometry with parabolic horizontal cinema wrap (0.95m max bend)
-  //    and -0.04m ergonomic eye-level drop.
+  // 2. Reference screen geometry with parabolic horizontal cinema wrap and eye-level drop.
   float centeredX = aUv.x - 0.5;
   float centeredY = 0.5 - aUv.y;
-  float curveZ = uCurvature * (centeredX * centeredX) * 0.95;
+  float curveZ = uCurvature * (centeredX * centeredX) * ${P_GL.curveMaxBendMeters.toFixed(2)};
   float screenX = centeredX * uScreenSize.x;
-  float screenY = centeredY * uScreenSize.y - 0.04;
+  float screenY = centeredY * uScreenSize.y - ${P_GL.eyeDropMeters.toFixed(2)};
   float screenZ = uScreenZ + curveZ;
 
   // 3. Stereo-window perimeter cushion (enabled in VR Comfort mode only):
-  //    Guarded on uEdgeFeather > 0.001 so GLSL ES 3.00 never hits smoothstep(0.0, 0.0, x) UB.
+  //    Guarded on uEdgeFeather > edgeFeatherGuard so GLSL ES 3.00 avoids smoothstep(0,0,x) UB.
   float edgePop = 1.0;
   float edgeBg = 1.0;
-  if (uEdgeFeather > 0.001) {
+  if (uEdgeFeather > ${P_GL.edgeFeatherGuard.toFixed(3)}) {
     float fxPop = smoothstep(0.0, uEdgeFeather, aUv.x) *
                   smoothstep(0.0, uEdgeFeather, 1.0 - aUv.x);
     float fyPop = smoothstep(0.0, uEdgeFeather, aUv.y) *
                   smoothstep(0.0, uEdgeFeather, 1.0 - aUv.y);
     edgePop = fxPop * fyPop;
-    float bgFeather = max(0.005, uEdgeFeather * 0.25);
+    float bgFeather = max(${P_GL.bgFeatherMin.toFixed(3)}, uEdgeFeather * ${P_GL.bgFeatherScale.toFixed(2)});
     edgeBg = smoothstep(0.0, bgFeather, aUv.x) *
              smoothstep(0.0, bgFeather, 1.0 - aUv.x) *
              smoothstep(0.0, bgFeather, aUv.y) *
              smoothstep(0.0, bgFeather, 1.0 - aUv.y);
   }
 
-  // 4. Diopter-bounded smooth soft-knee (tanh) inverse-depth displacement:
-  //    Clinical zero-dizziness stereo comfort zone (total vergence span <= 1.0°,
-  //    foreground centered right at the ~2.0m / 0.50 D VR lens focal plane for ~0.03 D VAC)
-  //    while delivering crisp, natural +0.80m foreground 3D presence:
-  //    - Foreground (shapedDepth > uConvergence): fgNorm^0.88 lift + 0.36 D soft-knee
-  //      ceiling (0.08 D comfort) + 0.72 gain brings people to ~1.89m from eyes (0.03 D VAC!).
-  //    - Background (shapedDepth <= uConvergence): capped gently at min(0.34*baseInvZ, 0.16 D)
-  //      with 0.38 gain (~3.32m behind screen) for a restful ~0.84° total vergence span.
+  // 4. Diopter-bounded C1-continuous projective-linear inverse-depth displacement.
   float absScreenZ = max(0.5, -screenZ);
   float baseInvZ = 1.0 / absScreenZ;
   float depthRatio = max(0.0, uDepthScale / absScreenZ);
@@ -1479,21 +1482,31 @@ void main() {
 
   float deltaInvZ = 0.0;
   if (dSigned >= 0.0) {
-    // C1-continuous projective-linear inverse-depth mapping preserves planar floors/walls
-    // across convergence while keeping natural facial roundness without quadratic ballooning.
-    float maxPopD = mix(0.50, 0.08, isComfort);
-    float rawPopD = dSigned * depthRatio * 1.28 * uPopOutScale;
+    float maxPopD = mix(
+      ${P_GL.maxPopDiopters.toFixed(2)},
+      ${P_GL.comfortMaxPopDiopters.toFixed(2)},
+      isComfort
+    );
+    float rawPopD = dSigned * depthRatio * ${P_GL.linearGain.toFixed(2)} * uPopOutScale;
     deltaInvZ = maxPopD * tanh(rawPopD / maxPopD) * edgePop * uDepthBlend;
   } else {
-    float maxRecessD = min(baseInvZ * 0.34, mix(0.082, 0.075, isComfort));
-    float rawRecessD = -dSigned * depthRatio * mix(1.28, 0.65, isComfort);
+    float maxRecessD = min(
+      baseInvZ * ${P_GL.maxRecessInvZFrac.toFixed(2)},
+      mix(${P_GL.maxRecessDiopters.toFixed(3)}, ${P_GL.comfortMaxRecessDiopters.toFixed(3)}, isComfort)
+    );
+    float bgGain = mix(${P_GL.linearGain.toFixed(2)}, ${P_GL.comfortBgGain.toFixed(2)}, isComfort);
+    float rawRecessD = -dSigned * depthRatio * bgGain;
     deltaInvZ = -maxRecessD * tanh(rawRecessD / maxRecessD) * edgeBg * uDepthBlend;
   }
 
   // 5. Rigid world-anchored pure perspective ray unprojection:
   //    Locks displaced 3D geometry onto anchor-space perspective rays so monocular shapes
   //    have zero shear/radial distortion while preserving genuine 6DoF head parallax.
-  float targetInvZ = clamp(baseInvZ + deltaInvZ, baseInvZ * 0.52, 1.0 / 0.90);
+  float targetInvZ = clamp(
+    baseInvZ + deltaInvZ,
+    baseInvZ * ${P_GL.minInvZFrac.toFixed(2)},
+    1.0 / ${P_GL.minDepthMeters.toFixed(2)}
+  );
   float zNew = -1.0 / targetInvZ;
   float rayScale = zNew / screenZ;
   vec3 localPos = vec3(screenX, screenY, screenZ) * rayScale;
@@ -1508,6 +1521,7 @@ void main() {
   gl_Position = uProj * uView * uModel * vec4(localPos, 1.0);
 }
 `;
+export const SPATIAL_SCREEN_VERT_SOURCE = SCREEN_VERT;
 
 const SCREEN_FRAG = `#version 300 es
 precision highp float;
@@ -1605,15 +1619,20 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale, vec2 screenFootprint) {
 }
 
 float evalFgMemberAlpha(vec2 subRB, float vertDepth, float cliff, float halfAa) {
-  // One-sided background drop gated by proximity to Layer 0's background envelope (subRB.y):
-  // rejects pure background pixels behind lifted silhouette quads while making interior
-  // foreground holes on noses, sloped shoulders, and sleeves mathematically impossible.
+  // Background drop gated by Layer 0's background envelope (subRB.y) rejects pure background
+  // pixels behind lifted silhouette quads; deepDrop also cleanly cuts foreground-over-midground
+  // cliffs (where subRB.x sits above a deeper far-wall envelope), and plungeReject stops
+  // stretched cliff triangles from dragging foreground spikes back toward background.
   float dj = max(0.0, vertDepth - subRB.x);
   float midThresh = clamp(cliff * 0.35, 0.08, 0.26);
   float jr = smoothstep(max(0.02, midThresh - halfAa), midThresh + halfAa, dj);
   float aboveBg = max(0.0, subRB.x - subRB.y);
   float nearBg = 1.0 - smoothstep(0.04, 0.18, aboveBg);
-  return 1.0 - jr * nearBg;
+  float deepDrop = smoothstep(0.12, 0.24, dj);
+  float plunge = max(0.0, subRB.x - vertDepth);
+  float cliffFg = smoothstep(0.10, 0.24, aboveBg);
+  float plungeReject = smoothstep(0.14, 0.28, plunge) * cliffFg;
+  return 1.0 - max(max(jr * nearBg, deepDrop), plungeReject);
 }
 
 void main() {
@@ -1670,15 +1689,16 @@ void main() {
   vec2 uvDx = dFdx(vClampedUv);
   vec2 uvDy = dFdy(vClampedUv);
   // Anti-aliased double-locked outer-cliff triangle rejection: discards 100% of pure-background
-  // outer cliff triangles (aboveBg < 0.015) and feathers the Class-S boundary (0.015..0.095)
-  // smoothly so grazing silhouettes never suffer binary alpha-test stair-step notches.
+  // and Ring-1->Ring-2 stretched outer cliff triangles (vCliffLift < 0.98) while preserving
+  // flat Class-S support triangles cleanly so oblique 6DoF views never sprout sawtooth spikes.
   float outerCliffAlpha = 1.0;
   if (vIsRealFg < 0.001 && vCliffLift > 0.001) {
     float aboveBgOuter = gPix.r - gPix.b;
-    if (aboveBgOuter < 0.015) {
+    float flatSupport = smoothstep(0.92, 0.995, vCliffLift);
+    outerCliffAlpha = smoothstep(0.015, 0.095, aboveBgOuter) * flatSupport;
+    if (outerCliffAlpha < 0.02) {
       discard;
     }
-    outerCliffAlpha = smoothstep(0.015, 0.095, aboveBgOuter);
   }
   float depthJump = abs(vVertexDepth - gPix.r);
   bool isSinglePassFg = uLayerMode > 2.5;
@@ -2059,12 +2079,17 @@ function writePerspectiveMatrix(
   aspect: number,
   near: number,
   far: number,
+  offAxisEyeX = 0,
+  convergenceDist = Math.abs(DESKTOP_SCREEN_Z),
 ): Float32Array {
   const f = 1 / Math.tan(fovYRad / 2);
   const nf = 1 / (near - far);
   out.fill(0);
   out[0] = f / Math.max(0.01, aspect);
   out[5] = f;
+  // Asymmetric parallel-axis stereo frustum shift: zero disparity on the screen plane with
+  // strictly zero vertical keystone disparity across the entire viewport.
+  out[8] = offAxisEyeX !== 0 ? -(out[0] * offAxisEyeX) / Math.max(0.25, convergenceDist) : 0;
   out[10] = (far + near) * nf;
   out[11] = -1;
   out[14] = 2 * far * near * nf;
@@ -5362,57 +5387,47 @@ export class SpatialRenderer {
     if (this.previewMode === 'sbs') {
       const halfW = Math.floor(w / 2);
       const sbsAspect = halfW / Math.max(1, h);
-      const proj = writePerspectiveMatrix(
-        this.projMat,
-        responsiveDesktopFovY(sbsAspect),
-        sbsAspect,
-        0.05,
-        50,
-      );
+      const sbsFovY = responsiveDesktopFovY(sbsAspect);
       gl.enable(gl.SCISSOR_TEST);
       gl.viewport(0, 0, halfW, h);
       gl.scissor(0, 0, halfW, h);
-      // Use parallel cyclopean orientation for the infinitely distant sky dome so left/right
-      // SBS eyes never introduce unnatural crossed toe-in disparity on the background horizon.
+      const skyProj = writePerspectiveMatrix(this.projMat, sbsFovY, sbsAspect, 0.05, 50);
       const skyView = writeOrbitViewMatrix(this.viewMat, 0, 0, this.yaw, this.pitch);
-      this.drawIblEnvironment(proj, skyView);
+      this.drawIblEnvironment(skyProj, skyView);
+      const leftProj = writePerspectiveMatrix(this.projMat, sbsFovY, sbsAspect, 0.05, 50, -ipdHalf);
       const leftView = writeOrbitViewMatrix(this.viewMat, -ipdHalf, 0, this.yaw, this.pitch);
       this.rebindScreenPass();
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      this.drawScreenEye(proj, leftView, IDENTITY_MAT4);
+      this.drawScreenEye(leftProj, leftView, IDENTITY_MAT4);
       gl.disable(gl.BLEND);
       gl.viewport(halfW, 0, w - halfW, h);
       gl.scissor(halfW, 0, w - halfW, h);
+      const skyProjR = writePerspectiveMatrix(this.projMat, sbsFovY, sbsAspect, 0.05, 50);
       const skyViewR = writeOrbitViewMatrix(this.viewMat, 0, 0, this.yaw, this.pitch);
-      this.drawIblEnvironment(proj, skyViewR);
+      this.drawIblEnvironment(skyProjR, skyViewR);
+      const rightProj = writePerspectiveMatrix(this.projMat, sbsFovY, sbsAspect, 0.05, 50, ipdHalf);
       const rightView = writeOrbitViewMatrix(this.viewMat, ipdHalf, 0, this.yaw, this.pitch);
       this.rebindScreenPass();
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      this.drawScreenEye(proj, rightView, IDENTITY_MAT4);
+      this.drawScreenEye(rightProj, rightView, IDENTITY_MAT4);
       gl.disable(gl.BLEND);
       gl.disable(gl.SCISSOR_TEST);
     } else if (this.previewMode === 'anaglyph') {
       const anaAspect = w / Math.max(1, h);
-      const proj = writePerspectiveMatrix(
-        this.projMat,
-        responsiveDesktopFovY(anaAspect),
-        anaAspect,
-        0.05,
-        50,
-      );
+      const anaFovY = responsiveDesktopFovY(anaAspect);
       gl.viewport(0, 0, w, h);
       gl.colorMask(true, false, false, true);
       this.drawScreenEye(
-        proj,
+        writePerspectiveMatrix(this.projMat, anaFovY, anaAspect, 0.05, 50, -ipdHalf),
         writeOrbitViewMatrix(this.viewMat, -ipdHalf, 0, this.yaw, this.pitch),
         IDENTITY_MAT4,
       );
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.colorMask(false, true, true, true);
       this.drawScreenEye(
-        proj,
+        writePerspectiveMatrix(this.projMat, anaFovY, anaAspect, 0.05, 50, ipdHalf),
         writeOrbitViewMatrix(this.viewMat, ipdHalf, 0, this.yaw, this.pitch),
         IDENTITY_MAT4,
       );

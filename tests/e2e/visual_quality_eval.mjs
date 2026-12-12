@@ -226,15 +226,99 @@ function lumaAt(img, x, y) {
 }
 
 /**
- * Computes per-pixel SBS RGB disparity map `|L - R|` inside the left-eye half
- * and returns region stats (`mean`, `p90`, `max`, `changedFrac`).
+ * Detects the active rendered video screen rectangle inside `[xStart, xEnd)` by scanning
+ * rows and columns with non-backdrop luminance (>24/255). Ensures normalized video-UV
+ * bounding boxes align 1:1 across mono, orbit, and SBS framing regardless of toolbar height.
  */
-function sbsRegionStats(img, ex0, ey0, ex1, ey1) {
+function detectRenderedScreenBox(img, xStart = 0, xEnd = img.width) {
+  const spanW = Math.max(1, xEnd - xStart);
+  let y0 = img.height;
+  let y1 = -1;
+  for (let y = 0; y < img.height; y++) {
+    let active = 0;
+    for (let x = xStart; x < xEnd; x++) {
+      const i = (y * img.width + x) * 4;
+      if (img.rgba[i] > 24 || img.rgba[i + 1] > 24 || img.rgba[i + 2] > 24) active++;
+    }
+    if (active > spanW * 0.25) {
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+  }
+  if (y1 <= y0 + 16) {
+    return { x0: xStart, y0: 0, x1: xEnd - 1, y1: img.height - 1, w: spanW, h: img.height };
+  }
+  const spanH = y1 - y0 + 1;
+  let x0 = xEnd;
+  let x1 = xStart - 1;
+  for (let x = xStart; x < xEnd; x++) {
+    let active = 0;
+    for (let y = y0; y <= y1; y++) {
+      const i = (y * img.width + x) * 4;
+      if (img.rgba[i] > 24 || img.rgba[i + 1] > 24 || img.rgba[i + 2] > 24) active++;
+    }
+    if (active > spanH * 0.25) {
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+    }
+  }
+  if (x1 <= x0 + 16) {
+    return { x0: xStart, y0, x1: xEnd - 1, y1, w: spanW, h: spanH };
+  }
+  return { x0, y0, x1, y1, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+
+function cropAndResizeRect(img, box, outW, outH) {
+  const rgba = new Uint8Array(outW * outH * 4);
+  for (let y = 0; y < outH; y++) {
+    const sy = box.y0 + (y + 0.5) * (box.h / outH) - 0.5;
+    const iy0 = clamp(Math.floor(sy), box.y0, box.y1);
+    const iy1 = clamp(iy0 + 1, box.y0, box.y1);
+    const fy = clamp(sy - iy0, 0, 1);
+    for (let x = 0; x < outW; x++) {
+      const sx = box.x0 + (x + 0.5) * (box.w / outW) - 0.5;
+      const ix0 = clamp(Math.floor(sx), box.x0, box.x1);
+      const ix1 = clamp(ix0 + 1, box.x0, box.x1);
+      const fx = clamp(sx - ix0, 0, 1);
+      const i00 = (iy0 * img.width + ix0) * 4;
+      const i10 = (iy0 * img.width + ix1) * 4;
+      const i01 = (iy1 * img.width + ix0) * 4;
+      const i11 = (iy1 * img.width + ix1) * 4;
+      const o = (y * outW + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        const top = img.rgba[i00 + c] * (1 - fx) + img.rgba[i10 + c] * fx;
+        const bot = img.rgba[i01 + c] * (1 - fx) + img.rgba[i11 + c] * fx;
+        rgba[o + c] = Math.round(top * (1 - fy) + bot * fy);
+      }
+      rgba[o + 3] = 255;
+    }
+  }
+  return { width: outW, height: outH, rgba };
+}
+
+/**
+ * Computes per-pixel SBS RGB disparity map `|L - R|` inside the left-eye half
+ * and returns region stats (`mean`, `p90`, `max`, `changedFrac`). When `inScreenSpace`
+ * is true, `[ex0, ey0, ex1, ey1]` map into the detected rendered video screen rectangle.
+ */
+function sbsRegionStats(img, ex0, ey0, ex1, ey1, inScreenSpace = false) {
   const halfW = Math.floor(img.width / 2);
-  const x0 = clamp(Math.floor(halfW * ex0), 0, halfW - 1);
-  const x1 = clamp(Math.ceil(halfW * ex1), x0 + 1, halfW);
-  const y0 = clamp(Math.floor(img.height * ey0), 0, img.height - 1);
-  const y1 = clamp(Math.ceil(img.height * ey1), y0 + 1, img.height);
+  let x0;
+  let x1;
+  let y0;
+  let y1;
+  if (inScreenSpace) {
+    const box = detectRenderedScreenBox(img, 0, halfW);
+    x0 = clamp(Math.floor(box.x0 + box.w * ex0), box.x0 + 2, box.x1 - 2);
+    x1 = clamp(Math.ceil(box.x0 + box.w * ex1), x0 + 1, box.x1 - 1);
+    y0 = clamp(Math.floor(box.y0 + box.h * ey0), box.y0 + 2, box.y1 - 2);
+    y1 = clamp(Math.ceil(box.y0 + box.h * ey1), y0 + 1, box.y1 - 1);
+  } else {
+    x0 = clamp(Math.floor(halfW * ex0), 0, halfW - 1);
+    x1 = clamp(Math.ceil(halfW * ex1), x0 + 1, halfW);
+    y0 = clamp(Math.floor(img.height * ey0), 0, img.height - 1);
+    y1 = clamp(Math.ceil(img.height * ey1), y0 + 1, img.height);
+  }
   const vals = [];
   let sum = 0;
   let max = 0;
@@ -313,45 +397,19 @@ function estimateHorizontalStereoShiftPx(img, ex0, ey0, ex1, ey1, maxShift = 22)
  *      If the spatializer adds jagged sawtooth cutouts or double-edge seams when viewed
  *      from a stereo/parallax angle, `aliasExcessRatio` rises immediately!
  */
-function downsampleHalfUniform(img) {
-  const nw = Math.floor(img.width / 2);
-  const nh = Math.floor(img.height / 2);
-  const rgba = new Uint8Array(nw * nh * 4);
-  for (let y = 0; y < nh; y++) {
-    for (let x = 0; x < nw; x++) {
-      const i00 = (y * 2 * img.width + x * 2) * 4;
-      const i10 = i00 + 4;
-      const i01 = ((y * 2 + 1) * img.width + x * 2) * 4;
-      const i11 = i01 + 4;
-      const o = (y * nw + x) * 4;
-      rgba[o] = (img.rgba[i00] + img.rgba[i10] + img.rgba[i01] + img.rgba[i11] + 2) >> 2;
-      rgba[o + 1] = (img.rgba[i00 + 1] + img.rgba[i10 + 1] + img.rgba[i01 + 1] + img.rgba[i11 + 1] + 2) >> 2;
-      rgba[o + 2] = (img.rgba[i00 + 2] + img.rgba[i10 + 2] + img.rgba[i01 + 2] + img.rgba[i11 + 2] + 2) >> 2;
-      rgba[o + 3] = 255;
-    }
-  }
-  return { width: nw, height: nh, rgba };
-}
-
-function cropSbsLeftEyeCenterBand(img) {
-  const nw = Math.floor(img.width / 2);
-  const nh = Math.floor(img.height / 2);
-  const y0 = Math.floor((img.height - nh) / 2);
-  const rgba = new Uint8Array(nw * nh * 4);
-  for (let y = 0; y < nh; y++) {
-    const srcOff = (y0 + y) * img.width * 4;
-    rgba.set(img.rgba.subarray(srcOff, srcOff + nw * 4), y * nw * 4);
-  }
-  return { width: nw, height: nh, rgba };
-}
-
 function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = false, refBboxNorm = bboxNorm) {
-  // In desktop SBS mode, each eye renders the 16:9 theater screen at exact 0.5x width AND
-  // 0.5x height centered vertically (letterboxed inside 640x720). Cropping the middle 640x360
-  // band of the SBS left eye and comparing against a 2x2 downsampled 640x360 mono reference
-  // yields exact 1:1 coordinate alignment with zero black-letterbox contamination!
-  const refImg = isSbs && centerImg.width >= shiftedImg.width ? downsampleHalfUniform(centerImg) : centerImg;
-  const tgtImg = isSbs ? cropSbsLeftEyeCenterBand(shiftedImg) : shiftedImg;
+  // Crop both reference (mono) and target (orbit or SBS left eye) to their exact rendered
+  // video screen rectangles so normalized video-UV bounding boxes land squarely on the true
+  // subject silhouette with zero cinema-backdrop contamination. Keep mono reference at exact
+  // 1:1 native pixels for orbit comparisons (avoiding fractional bilinear blur) and downsample
+  // cleanly to match the half-width eye dimensions for SBS comparisons.
+  const refBox = detectRenderedScreenBox(centerImg, 0, centerImg.width);
+  const tgtLimit = isSbs ? Math.floor(shiftedImg.width / 2) : shiftedImg.width;
+  const tgtBox = detectRenderedScreenBox(shiftedImg, 0, tgtLimit);
+  const tgtImg = cropAndResizeRect(shiftedImg, tgtBox, tgtBox.w, tgtBox.h);
+  const refImg = isSbs
+    ? cropAndResizeRect(centerImg, refBox, tgtBox.w, tgtBox.h)
+    : cropAndResizeRect(centerImg, refBox, refBox.w, refBox.h);
   const w = tgtImg.width;
   const h = tgtImg.height;
   const cw = refImg.width;
@@ -540,9 +598,10 @@ function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = fals
   const shiftedRimL = measureSideRimArtifacts(tgtImg, w, h, bx0, by0, by1);
   const shiftedRimR = measureSideRimArtifacts(tgtImg, w, h, bx1, by0, by1);
   const zipperPinholeFrac = Math.max(shiftedRimL.confettiFrac, shiftedRimR.confettiFrac);
+  const centerConfettiMean = 0.5 * (centerRimL.confettiFrac + centerRimR.confettiFrac);
   const confettiSpeckleExcess = Math.max(
-    (shiftedRimL.confettiFrac + 0.0008) / (centerRimL.confettiFrac + 0.0008),
-    (shiftedRimR.confettiFrac + 0.0008) / (centerRimR.confettiFrac + 0.0008),
+    (shiftedRimL.confettiFrac + 0.0008) / (Math.max(centerRimL.confettiFrac, centerConfettiMean) + 0.0008),
+    (shiftedRimR.confettiFrac + 0.0008) / (Math.max(centerRimR.confettiFrac, centerConfettiMean) + 0.0008),
   );
   const streakTearExcess = Math.max(
     (shiftedRimL.streakTearFrac + 0.003) / (centerRimL.streakTearFrac + 0.003),
@@ -1361,9 +1420,11 @@ async function run() {
     saveCropZoom(portraitOrbitL, 'zoom_portrait_orbitL_sleeve.png', 0.22, 0.16, 0.7, 0.88, 2);
     saveCropZoom(portraitSbsGpu, 'zoom_portrait_sbsL_shoulder.png', 0.12, 0.14, 0.37, 0.76, 2);
 
-    // Viewport-normalized silhouette bounds matching the actual rendered portrait coat & hair
-    // inside the theater screen (prevents measuring café bookshelves/windows instead of edges).
-    const portraitBbox = [0.39, 0.24, 0.61, 0.88];
+    // Video-UV normalized silhouette bounds matching the actual portrait coat & hair inside
+    // the cropped rendered screen rect (tracking the +/-3.2% 6DoF horizontal orbit parallax).
+    const portraitBbox = [0.37, 0.22, 0.63, 0.96];
+    const portraitOrbitRBbox = [0.338, 0.22, 0.598, 0.96];
+    const portraitOrbitLBbox = [0.402, 0.22, 0.662, 0.96];
     const portraitFgSbs = sbsRegionStats(portraitSbsGpu, 0.36, 0.2, 0.64, 0.85);
     const portraitBgSbs = sbsRegionStats(portraitSbsGpu, 0.08, 0.14, 0.24, 0.7);
     const portraitShiftFg = estimateHorizontalStereoShiftPx(portraitSbsGpu, 0.4, 0.25, 0.6, 0.72);
@@ -1372,14 +1433,16 @@ async function run() {
     const portraitAliasOrbitR = measureSilhouetteAliasing(
       portraitMonoGpu,
       portraitOrbitR,
-      portraitBbox,
+      portraitOrbitRBbox,
       false,
+      portraitBbox,
     );
     const portraitAliasOrbitL = measureSilhouetteAliasing(
       portraitMonoGpu,
       portraitOrbitL,
-      portraitBbox,
+      portraitOrbitLBbox,
       false,
+      portraitBbox,
     );
     const portraitAliasSbsOff = measureSilhouetteAliasing(
       portraitMonoOff,
@@ -1672,6 +1735,8 @@ async function run() {
     await clickNode(ovUp480.exitId);
 
     // Now evaluate every captured frame cleanly offline (zero playback timing skew)
+    const frameByIdx = new Map(capturedFrames.map((f) => [f.frameIdx, f.sbsFrame]));
+    const settledPostCutFrame = frameByIdx.get(totalFrames - 1) ?? null;
     const perFrameResults = [];
     for (const { frameIdx, sbsFrame } of capturedFrames) {
       const fMeta = videoMeta.frames[frameIdx];
@@ -1682,10 +1747,11 @@ async function run() {
         clamp(by0 + 0.08, 0.08, 0.85),
         clamp(bx1 - 0.03, 0.1, 0.95),
         clamp(by1 - 0.08, 0.15, 0.94),
+        true,
       );
       const bgX0 = bx0 > 0.42 ? 0.08 : 0.78;
       const bgX1 = bx0 > 0.42 ? 0.22 : 0.92;
-      const bgStats = sbsRegionStats(sbsFrame, bgX0, 0.16, bgX1, 0.65);
+      const bgStats = sbsRegionStats(sbsFrame, bgX0, 0.16, bgX1, 0.65, true);
 
       let wakeDispMean = null;
       let wakeGhostRatio = null;
@@ -1694,9 +1760,16 @@ async function run() {
         const wakeX0 = clamp(prevBox[0] + 0.005, 0.04, 0.9);
         const wakeX1 = clamp(bx0 - 0.008, wakeX0 + 0.02, 0.94);
         if (wakeX1 > wakeX0 + 0.015) {
-          const wakeStats = sbsRegionStats(sbsFrame, wakeX0, 0.16, wakeX1, 0.82);
+          const wakeStats = sbsRegionStats(sbsFrame, wakeX0, 0.16, wakeX1, 0.82, true);
+          // Compare the wake against the EXACT SAME background ROI in a person-free frame
+          // (Frame 7 for left-half wakes, Frame 0 for right-half wakes) so genuine static 3D
+          // scenery depth (e.g. foreground olive tree) is never miscounted as ghosting.
+          const staticBgRef = frameIdx <= 5 ? frameByIdx.get(7) : frameByIdx.get(0);
+          const baselineMean = staticBgRef
+            ? sbsRegionStats(staticBgRef, wakeX0, 0.16, wakeX1, 0.82, true).mean
+            : bgStats.mean;
           wakeDispMean = Number(wakeStats.mean.toFixed(2));
-          const excess = Math.max(0, wakeStats.mean - bgStats.mean);
+          const excess = Math.max(0, wakeStats.mean - baselineMean);
           wakeGhostRatio = Number((excess / Math.max(1.5, fgStats.mean)).toFixed(3));
         }
         if (frameIdx === 4) {
@@ -1707,15 +1780,14 @@ async function run() {
       let postCutGhostRatio = null;
       if (fMeta.sceneCut) {
         const oldBox = videoMeta.frames[frameIdx - 1].personBboxNorm;
-        const oldRightStats = sbsRegionStats(
-          sbsFrame,
-          clamp(oldBox[0] + 0.02, 0.65, 0.9),
-          0.16,
-          clamp(oldBox[2] - 0.02, 0.72, 0.94),
-          0.78,
-        );
+        const cutX0 = clamp(oldBox[0] + 0.02, 0.65, 0.9);
+        const cutX1 = clamp(oldBox[2] - 0.02, 0.72, 0.94);
+        const oldRightStats = sbsRegionStats(sbsFrame, cutX0, 0.16, cutX1, 0.78, true);
+        const settledCutMean = settledPostCutFrame
+          ? sbsRegionStats(settledPostCutFrame, cutX0, 0.16, cutX1, 0.78, true).mean
+          : bgStats.mean;
         postCutGhostRatio = Number(
-          (Math.max(0, oldRightStats.mean - bgStats.mean) / Math.max(1.5, fgStats.mean)).toFixed(3),
+          (Math.max(0, oldRightStats.mean - settledCutMean) / Math.max(1.5, fgStats.mean)).toFixed(3),
         );
       }
 

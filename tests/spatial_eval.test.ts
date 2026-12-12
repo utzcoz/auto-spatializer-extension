@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/shared/spatial_eval';
+import { computeLayer1VertexDepth } from '../src/shared/spatial_renderer';
 
 describe('Objective Spatializer Evaluation System', () => {
   it('passes all 11 quantitative quality & performance gates with overall score >= 95', () => {
@@ -8,6 +9,8 @@ describe('Objective Spatializer Evaluation System', () => {
 
     expect(report.passed).toBe(true);
     expect(report.overallScore).toBeGreaterThanOrEqual(95);
+    expect(report.overallHeadroomScore).toBeGreaterThanOrEqual(60);
+    expect(report.overallHeadroomScore).toBeLessThan(95);
 
     // 1. Clinical zero-dizziness two-layer pop-out, <=1.1° fusion span, near-zero VAC & 68°x48° FOV
     const stereo = report.categories.stereoPopAndDepth;
@@ -39,6 +42,7 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(antiWave.metrics.maxHeadMorphErrorMeters).toBeLessThanOrEqual(0.0001);
     expect(antiWave.metrics.rigidHeadParallaxDeg).toBeGreaterThanOrEqual(1.5);
     expect(antiWave.metrics.staticBackgroundJitterU8).toBeLessThan(1.5);
+    expect(antiWave.metrics.bgQuantilePumpDriftU8).toBeLessThanOrEqual(8.0);
     expect(antiWave.metrics.temporalGradientError).toBeLessThan(0.003);
     expect(antiWave.metrics.temporalAlignmentError).toBeLessThan(0.006);
     expect(antiWave.metrics.sceneCutFirstFrameConvergence).toBeGreaterThanOrEqual(0.8);
@@ -132,9 +136,28 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(geom.metrics.maxDepthJitterSwimArcmin).toBeLessThanOrEqual(0.5);
     expect(geom.metrics.minBinocularJacobianStationary).toBeGreaterThanOrEqual(0.78);
     expect(geom.metrics.minBinocularJacobianHeadSway).toBeGreaterThanOrEqual(0.45);
+    expect(geom.metrics.meshInvertedTriangleCount).toBe(0);
+    expect(geom.metrics.meshP99ConformalDistortion).toBeLessThanOrEqual(1.45);
+    expect(geom.metrics.presetMatrixMinJStat).toBeGreaterThanOrEqual(0.65);
+    expect(geom.metrics.presetMatrixMinJSway).toBeGreaterThanOrEqual(0.2);
+    expect(geom.metrics.presetMatrixMaxVergenceDeg).toBeLessThanOrEqual(2.35);
+    expect(geom.metrics.shaderConstantParity).toBe(true);
     expect(geom.metrics.maxBorderFoldSlope).toBeLessThanOrEqual(4.2);
     expect(geom.metrics.interiorSlopeFalseLiftError).toBeLessThanOrEqual(0.002);
     expect(geom.metrics.ring1BgSupportLift).toBeGreaterThanOrEqual(0.95);
     expect(geom.metrics.normalizePlanarRmsError).toBeLessThanOrEqual(0.025);
+  });
+
+  it('lifts foreground-over-midground cliff vertices without lifting smooth interior slopes', () => {
+    const smoothSlope = computeLayer1VertexDepth(0.7, 0.45, 0.8);
+    expect(smoothSlope.isRealFg).toBe(true);
+    expect(smoothSlope.cliffLift).toBe(0);
+    expect(smoothSlope.rawDepth).toBeCloseTo(0.7, 4);
+
+    // Mid-depth background vertex (0.42 over 0.05 far-wall envelope) beside a 0.80 foreground coat
+    const midgroundCliff = computeLayer1VertexDepth(0.42, 0.05, 0.8);
+    expect(midgroundCliff.isRealFg).toBe(false);
+    expect(midgroundCliff.cliffLift).toBe(1);
+    expect(midgroundCliff.rawDepth).toBeCloseTo(0.8, 4);
   });
 });

@@ -157,6 +157,149 @@ function measureVerticalLineLinearity(img, xMinFrac, xMaxFrac, y0Frac, y1Frac) {
   return { samples: peaks.length, stdDevPx: Math.sqrt(variance) };
 }
 
+function measureHorizontalLineLinearity(img, x0Frac, x1Frac, yMinFrac, yMaxFrac) {
+  const x0 = Math.floor(img.width * x0Frac);
+  const x1 = Math.ceil(img.width * x1Frac);
+  const y0 = Math.floor(img.height * yMinFrac);
+  const y1 = Math.ceil(img.height * yMaxFrac);
+  const peaks = [];
+  for (let x = x0; x < x1; x += 2) {
+    let bestY = -1;
+    let bestLum = -1;
+    for (let y = y0; y < y1; y++) {
+      const i = (y * img.width + x) * 4;
+      const lum = img.rgba[i] * 0.299 + img.rgba[i + 1] * 0.587 + img.rgba[i + 2] * 0.114;
+      if (lum > bestLum) {
+        bestLum = lum;
+        bestY = y;
+      }
+    }
+    if (bestLum > 170) peaks.push(bestY);
+  }
+  if (peaks.length < 10) return { samples: peaks.length, stdDevPx: 99 };
+  const mean = peaks.reduce((a, b) => a + b, 0) / peaks.length;
+  const variance = peaks.reduce((s, v) => s + (v - mean) * (v - mean), 0) / peaks.length;
+  return { samples: peaks.length, stdDevPx: Math.sqrt(variance) };
+}
+
+/**
+ * Real 2D stereo patch-matching correspondence (RGB SAD over 11x11 patches) between
+ * Left and Right halves of an SBS frame, gated by Shi-Tomasi 2D cornerness (rejecting
+ * 1D aperture ambiguity including 45-degree diagonal edges) and Left-Right cycle
+ * consistency (rejecting occlusion boundaries). Returns crossed horizontal disparity
+ * `xL - xR` (positive = closer than screen plane) and vertical epipolar error `|dy|`.
+ */
+function measureStereoCorrespondence(img, probes) {
+  const halfW = Math.floor(img.width / 2);
+  const w = img.width;
+  const rgba = img.rgba;
+  const luma = new Float32Array(w * img.height);
+  for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+    luma[i] = rgba[p] * 0.299 + rgba[p + 1] * 0.587 + rgba[p + 2] * 0.114;
+  }
+  const rad = 5;
+  const maxDx = 24;
+  const maxDy = 4;
+  const cnt = (rad * 2 + 1) * (rad * 2 + 1);
+  const searchPatch = (srcX, srcY, dstOriginX, dstCx, dstCy) => {
+    let bestSad = Infinity;
+    let bestDx = 0;
+    let bestDy = 0;
+    for (let dy = -maxDy; dy <= maxDy; dy++) {
+      for (let dx = -maxDx; dx <= maxDx; dx++) {
+        const tx = dstCx + dx;
+        const ty = dstCy + dy;
+        if (tx - rad < 0 || tx + rad >= halfW || ty - rad < 0 || ty + rad >= img.height) {
+          continue;
+        }
+        let sad = 0;
+        for (let py = -rad; py <= rad; py++) {
+          const rowS = ((srcY + py) * w + srcX) * 4;
+          const rowT = ((ty + py) * w + dstOriginX + tx) * 4;
+          for (let px = -rad; px <= rad; px++) {
+            const o = px * 4;
+            sad +=
+              (Math.abs(rgba[rowS + o] - rgba[rowT + o]) +
+                Math.abs(rgba[rowS + o + 1] - rgba[rowT + o + 1]) +
+                Math.abs(rgba[rowS + o + 2] - rgba[rowT + o + 2])) /
+              3;
+          }
+        }
+        if (sad < bestSad - 1e-3 || (Math.abs(sad - bestSad) <= 1e-3 && Math.abs(dy) < Math.abs(bestDy))) {
+          bestSad = sad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+    return { bestSad, bestDx, bestDy };
+  };
+
+  const matches = [];
+  for (const [fx, fy] of probes) {
+    const cx = Math.round(halfW * fx);
+    const cy = Math.round(img.height * fy);
+    if (cx - rad - maxDx < 0 || cx + rad + maxDx >= halfW) continue;
+    if (cy - rad - maxDy < 0 || cy + rad + maxDy >= img.height) continue;
+    // Shi-Tomasi minimum structure-tensor eigenvalue rejects flat patches AND 1D edges
+    // at any angle (including 45-degree curved silhouettes where gx ~ gy).
+    let ixx = 0;
+    let iyy = 0;
+    let ixy = 0;
+    let gCnt = 0;
+    for (let py = -rad + 1; py <= rad - 1; py++) {
+      for (let px = -rad + 1; px <= rad - 1; px++) {
+        const idx = (cy + py) * w + (cx + px);
+        const gx = 0.5 * (luma[idx + 1] - luma[idx - 1]);
+        const gy = 0.5 * (luma[idx + w] - luma[idx - w]);
+        ixx += gx * gx;
+        iyy += gy * gy;
+        ixy += gx * gy;
+        gCnt++;
+      }
+    }
+    ixx /= gCnt;
+    iyy /= gCnt;
+    ixy /= gCnt;
+    const disc = Math.sqrt(Math.max(0, (ixx - iyy) * (ixx - iyy) + 4 * ixy * ixy));
+    const lambdaMin = 0.5 * (ixx + iyy - disc);
+    if (lambdaMin < 24) continue;
+
+    const fwd = searchPatch(cx, cy, halfW, cx, cy);
+    if (fwd.bestSad / cnt >= 18) continue;
+    // Left-Right consistency check rejects occluded/silhouette-straddling false matches.
+    const rx = cx + fwd.bestDx;
+    const ry = cy + fwd.bestDy;
+    const rev = searchPatch(halfW + rx, ry, 0, rx, ry);
+    if (Math.abs(fwd.bestDx + rev.bestDx) > 1 || Math.abs(fwd.bestDy + rev.bestDy) > 1) {
+      continue;
+    }
+    matches.push({ crossedDispPx: -fwd.bestDx, absDyPx: Math.abs(fwd.bestDy) });
+  }
+  return matches;
+}
+
+function measureRegionDiff(imgA, imgB, x0Frac, y0Frac, x1Frac, y1Frac) {
+  const x0 = Math.floor(imgA.width * x0Frac);
+  const x1 = Math.ceil(imgA.width * x1Frac);
+  const y0 = Math.floor(imgA.height * y0Frac);
+  const y1 = Math.ceil(imgA.height * y1Frac);
+  let sum = 0;
+  let count = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * imgA.width + x) * 4;
+      sum +=
+        (Math.abs(imgA.rgba[i] - imgB.rgba[i]) +
+          Math.abs(imgA.rgba[i + 1] - imgB.rgba[i + 1]) +
+          Math.abs(imgA.rgba[i + 2] - imgB.rgba[i + 2])) /
+        3;
+      count++;
+    }
+  }
+  return sum / Math.max(1, count);
+}
+
 class CdpClient {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
@@ -223,9 +366,33 @@ const EVAL_HTML = `<!DOCTYPE html>
       ctx.stroke();
     }
     // Crisp bright vertical reference pillars on left (x=180) and right (x=780)
+    // plus a top horizontal reference beam (y=66) and 2D wall corner markers for stereo matching.
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(173, 40, 14, 460);
     ctx.fillRect(773, 40, 14, 460);
+    ctx.fillRect(210, 62, 540, 10);
+    // Non-repeating 2D wall fiducials (distinct color + L-glyph orientation per tile)
+    // so stereo patch matching cannot alias onto adjacent identical markers.
+    const wallPalette = ['#94a3b8', '#64748b', '#7dd3fc', '#a78bfa', '#6ee7b7', '#cbd5e1'];
+    const wallXs = [92, 134, 232, 278, 682, 728, 826, 868];
+    const wallYs = [125, 185, 245, 305, 365, 425];
+    for (let wi = 0; wi < wallXs.length; wi++) {
+      for (let wj = 0; wj < wallYs.length; wj++) {
+        const bx = wallXs[wi];
+        const by = wallYs[wj];
+        const code = wi * 7 + wj * 13;
+        ctx.fillStyle = wallPalette[code % wallPalette.length];
+        ctx.fillRect(bx - 7, by - 7, 14, 14);
+        ctx.fillStyle = '#0f172a';
+        const qx = (code & 1) ? -5 : 1;
+        const qy = (code & 2) ? -5 : 1;
+        ctx.fillRect(bx + qx, by + qy, 5, 5);
+        if (code % 3 === 0) {
+          ctx.fillStyle = '#e2e8f0';
+          ctx.fillRect(bx - qx - 3, by - qy - 3, 4, 4);
+        }
+      }
+    }
     // Foreground portrait silhouette (head + shoulders + high-contrast clothing)
     ctx.fillStyle = '#020617';
     ctx.beginPath();
@@ -238,6 +405,20 @@ const EVAL_HTML = `<!DOCTYPE html>
     ctx.beginPath();
     ctx.ellipse(480, 490, 155, 175, 0, 0, Math.PI * 2);
     ctx.fill();
+    // Non-repeating 2D jacket weave pattern for unambiguous foreground stereo correspondence
+    const fgPalette = ['#f8fafc', '#fde047', '#f9a8d4', '#86efac', '#fed7aa', '#e0f2fe'];
+    let fgTileIdx = 0;
+    for (let fx = 392; fx <= 568; fx += 34) {
+      for (let fy = 356; fy <= 496; fy += 34) {
+        const code = fgTileIdx++ * 5 + 3;
+        ctx.fillStyle = fgPalette[code % fgPalette.length];
+        ctx.fillRect(fx - 7, fy - 7, 14, 14);
+        ctx.fillStyle = '#0f172a';
+        const qx = (code & 1) ? -5 : 1;
+        const qy = (code & 2) ? -5 : 1;
+        ctx.fillRect(fx + qx, fy + qy, 5, 5);
+      }
+    }
     // Face & hair
     ctx.fillStyle = '#fde68a';
     ctx.beginPath();
@@ -491,17 +672,46 @@ async function run() {
     assert(ov, 'Timed out waiting for Depth Anything V2 inference');
     await sleep(600); // allow 420ms depth relief fade-in to reach 100%
 
-    // 1. Center-eye straight-line non-waving check (left & right vertical reference pillars)
+    // 1. Center-eye straight-line non-waving check (vertical pillars + top horizontal beam)
     const centerImg = await captureCanvasPng(ov.canvasId);
     const leftLine = measureVerticalLineLinearity(centerImg, 0.1, 0.38, 0.25, 0.72);
     const rightLine = measureVerticalLineLinearity(centerImg, 0.62, 0.9, 0.25, 0.72);
+    const topLine = measureHorizontalLineLinearity(centerImg, 0.3, 0.7, 0.08, 0.28);
 
-    // 2. SBS stereo separation (default portrait + FOCUS: POP)
+    // 2. SBS stereo separation + real 2D stereo patch-matching correspondence (dx, dy)
     await setVal(ov.previewId, 'sbs', 'change');
     await sleep(350);
     const sbsPop = await captureCanvasPng(ov.canvasId);
     const fgDisp = sbsDisparity(sbsPop, 0.36, 0.24, 0.64, 0.78);
     const overallPop = sbsDisparity(sbsPop, 0.14, 0.18, 0.86, 0.82);
+
+    // Sample cleanly inside the textured foreground jacket interior (avoiding the curved
+    // neck-to-shoulder depth-discontinuity occlusion cliff at gy~0.51) and textured background walls.
+    const fgProbes = [];
+    for (let gx = 0.42; gx <= 0.58; gx += 0.025) {
+      for (let gy = 0.57; gy <= 0.72; gy += 0.025) {
+        fgProbes.push([gx, gy]);
+      }
+    }
+    const bgProbes = [];
+    for (const gx of [0.12, 0.16, 0.25, 0.29, 0.71, 0.75, 0.84, 0.88]) {
+      for (let gy = 0.34; gy <= 0.66; gy += 0.04) {
+        bgProbes.push([gx, gy]);
+      }
+    }
+    const fgMatches = measureStereoCorrespondence(sbsPop, fgProbes);
+    const bgMatches = measureStereoCorrespondence(sbsPop, bgProbes);
+    const allAbsDy = [...fgMatches, ...bgMatches].map((m) => m.absDyPx).sort((a, b) => a - b);
+    const verticalDisparityP95Px =
+      allAbsDy.length > 0 ? allAbsDy[Math.min(allAbsDy.length - 1, Math.floor(allAbsDy.length * 0.95))] : 99;
+    const fgCrossedDispMeanPx =
+      fgMatches.length > 0 ? fgMatches.reduce((s, m) => s + m.crossedDispPx, 0) / fgMatches.length : -99;
+    const bgSorted = bgMatches.map((m) => m.crossedDispPx).sort((a, b) => a - b);
+    const bgMedianDispPx = bgSorted.length > 0 ? bgSorted[Math.floor(bgSorted.length / 2)] : 99;
+    const stereoOrderingAccuracy =
+      fgMatches.length > 0
+        ? fgMatches.filter((m) => m.crossedDispPx > bgMedianDispPx).length / fgMatches.length
+        : 0;
 
     // 3. Comfort mode disparity reduction + stereo-window border feathering
     await setVal(ov.comfortId, true, 'change');
@@ -510,7 +720,49 @@ async function run() {
     const comfortEdgeDisp = sbsDisparity(sbsComfort, 0.01, 0.24, 0.05, 0.78);
     const overallComfort = sbsDisparity(sbsComfort, 0.14, 0.18, 0.86, 0.82);
 
+    // 4. Real WebGL2 disocclusion orbit probe (expose background behind portrait silhouette)
+    await setVal(ov.comfortId, false, 'change');
+    await setVal(ov.previewId, 'parallax', 'change');
+    await sleep(300);
+    const beforeOrbit = await captureCanvasPng(ov.canvasId);
+    const cBox = await cdp.send('DOM.getBoxModel', { nodeId: ov.canvasId }, sessionId);
+    const cq = cBox.model.content;
+    const cx = (cq[0] + cq[4]) / 2;
+    const cy = (cq[1] + cq[5]) / 2;
+    await cdp.send(
+      'Input.dispatchMouseEvent',
+      { type: 'mousePressed', x: cx - 70, y: cy, button: 'left', clickCount: 1 },
+      sessionId,
+    );
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx + 80, y: cy }, sessionId);
+    await cdp.send(
+      'Input.dispatchMouseEvent',
+      { type: 'mouseReleased', x: cx + 80, y: cy, button: 'left', clickCount: 1 },
+      sessionId,
+    );
+    await sleep(450);
+    const afterOrbit = await captureCanvasPng(ov.canvasId);
+    const orbitParallaxShift = measureRegionDiff(beforeOrbit, afterOrbit, 0.22, 0.2, 0.78, 0.82);
+    // Check disoccluded background band beside portrait has no pure-black void hole
+    let blackVoidPx = 0;
+    let stripPx = 0;
+    const sx0 = Math.floor(afterOrbit.width * 0.62);
+    const sx1 = Math.ceil(afterOrbit.width * 0.74);
+    const sy0 = Math.floor(afterOrbit.height * 0.34);
+    const sy1 = Math.ceil(afterOrbit.height * 0.74);
+    for (let y = sy0; y < sy1; y++) {
+      for (let x = sx0; x < sx1; x++) {
+        const i = (y * afterOrbit.width + x) * 4;
+        if (afterOrbit.rgba[i] < 4 && afterOrbit.rgba[i + 1] < 4 && afterOrbit.rgba[i + 2] < 4) {
+          blackVoidPx++;
+        }
+        stripPx++;
+      }
+    }
+    const disocclusionBlackVoidFrac = blackVoidPx / Math.max(1, stripPx);
+
     const linearityStdPx = Math.max(leftLine.stdDevPx, rightLine.stdDevPx);
+    const horizLinearityStdPx = topLine.stdDevPx;
     const edgeFeatherRatio = comfortEdgeDisp.mean / Math.max(0.01, overallPop.mean);
     const comfortRatio = overallComfort.mean / Math.max(0.01, overallPop.mean);
 
@@ -518,12 +770,21 @@ async function run() {
       status: ov.status,
       runtimeErrors: runtimeErrors.length,
       centerLineLinearityStdPx: Number(linearityStdPx.toFixed(3)),
+      centerHorizLineLinearityStdPx: Number(horizLinearityStdPx.toFixed(3)),
       sbsForegroundDisparityMean: Number(fgDisp.mean.toFixed(2)),
       sbsForegroundDisparityMax: Number(fgDisp.max.toFixed(1)),
       sbsOverallPopMean: Number(overallPop.mean.toFixed(2)),
       sbsComfortMean: Number(overallComfort.mean.toFixed(2)),
       comfortDisparityRatio: Number(comfortRatio.toFixed(3)),
       edgeFeatherRatio: Number(edgeFeatherRatio.toFixed(3)),
+      stereoMatchedFgProbes: fgMatches.length,
+      stereoMatchedBgProbes: bgMatches.length,
+      fgCrossedDispMeanPx: Number(fgCrossedDispMeanPx.toFixed(2)),
+      bgMedianDispPx: Number(bgMedianDispPx.toFixed(2)),
+      verticalDisparityP95Px: Number(verticalDisparityP95Px.toFixed(2)),
+      stereoOrderingAccuracy: Number(stereoOrderingAccuracy.toFixed(3)),
+      orbitParallaxShift: Number(orbitParallaxShift.toFixed(2)),
+      disocclusionBlackVoidFrac: Number(disocclusionBlackVoidFrac.toFixed(4)),
     };
 
     console.log('\n=== Live WebGL2/ORT Objective Pixel Evaluation ===');
@@ -535,8 +796,29 @@ async function run() {
       `Center-eye vertical line waving too high: stdDev=${linearityStdPx.toFixed(2)}px`,
     );
     assert(
+      horizLinearityStdPx < 2.0,
+      `Center-eye horizontal line waving too high: stdDev=${horizLinearityStdPx.toFixed(2)}px`,
+    );
+    assert(
       fgDisp.mean >= 0.8 && fgDisp.max >= 25,
       `Foreground SBS stereo too weak: mean=${fgDisp.mean.toFixed(2)}, max=${fgDisp.max.toFixed(1)}`,
+    );
+    assert(
+      fgMatches.length >= 4 && bgMatches.length >= 4,
+      `Too few stereo correspondence matches (fg=${fgMatches.length}, bg=${bgMatches.length})`,
+    );
+    assert(
+      verticalDisparityP95Px <= 1.0,
+      `Vertical stereo misalignment too high: p95 |dy|=${verticalDisparityP95Px}px > 1.0px`,
+    );
+    assert(
+      fgCrossedDispMeanPx > bgMedianDispPx + 1.0,
+      `Stereo depth ordering invalid: fg=${fgCrossedDispMeanPx.toFixed(2)}px <= ` +
+        `bg=${bgMedianDispPx.toFixed(2)}px + 1.0px`,
+    );
+    assert(
+      stereoOrderingAccuracy >= 0.8,
+      `Stereo foreground/background ordering accuracy too low: ${stereoOrderingAccuracy.toFixed(3)} < 0.80`,
     );
     assert(
       edgeFeatherRatio < 0.2,
@@ -546,6 +828,14 @@ async function run() {
       overallComfort.mean < overallPop.mean,
       `Comfort mode (${overallComfort.mean.toFixed(2)}) did not reduce ` +
         `disparity below POP (${overallPop.mean.toFixed(2)})`,
+    );
+    assert(
+      orbitParallaxShift > 2.0,
+      `Disocclusion orbit parallax too weak: shift=${orbitParallaxShift.toFixed(2)}`,
+    );
+    assert(
+      disocclusionBlackVoidFrac < 0.05,
+      `Disocclusion black void hole detected: frac=${disocclusionBlackVoidFrac.toFixed(4)}`,
     );
 
     console.log('[OBJECTIVE LIVE PIXEL EVAL PASSED]');
