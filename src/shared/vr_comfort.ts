@@ -34,7 +34,6 @@ export interface ComfortBoundsOutput {
   curvature: number;
   popOutScale: number;
   edgeFeather: number;
-  popOutBreakout: number;
 }
 
 export interface DepthPresetConfig {
@@ -579,18 +578,16 @@ export function applyVrComfortBounds(params: {
       curvature: Number(clamp(params.curvature, 0.0, 0.3).toFixed(3)),
       popOutScale: 0.55,
       edgeFeather: 0.14,
-      popOutBreakout: 0.0,
     };
   }
   return {
     depthScale: Number(clamp(params.depthScale, 0.05, 0.55).toFixed(3)),
     // Floor convergence at 0.22 so background scenery stays recessed behind the crisp
-    // rectangular frame while foreground subjects break cleanly out ahead of the border.
+    // rectangular frame while foreground subjects stand vividly forward in 3D space.
     convergence: Number(clamp(params.convergence, 0.22, 0.85).toFixed(3)),
     curvature: Number(clamp(params.curvature, 0.0, 0.45).toFixed(3)),
     popOutScale: 1.0,
     edgeFeather: 0.0,
-    popOutBreakout: 0.5,
   };
 }
 
@@ -625,7 +622,6 @@ export function projectSpatialVertex(params: {
   curvature: number;
   popOutScale: number;
   edgeFeather: number;
-  popOutBreakout?: number;
   depthContrast: number;
   depthBlend?: number;
   headLocalPos?: Vec3Like;
@@ -680,32 +676,27 @@ export function projectSpatialVertex(params: {
   const depthBlend = params.depthBlend ?? 1.0;
 
   let deltaInvZ = 0;
-  if (dSigned > 0) {
-    const fgNorm = dSigned / Math.max(0.2, 1.0 - params.convergence);
-    // Projective-linear foreground inverse-depth mapping: keeps tilted planes planar, straight
-    // lines straight, and human faces/torsos naturally proportional without quadratic ballooning.
+  if (dSigned >= 0) {
+    // C1-continuous projective-linear inverse-depth mapping across convergence: keeps tilted
+    // floors/walls planar, faces naturally rounded, and background-to-foreground crease-free.
     const maxPopD = isComfort ? 0.08 : 0.5;
-    const rawPopD = fgNorm * depthRatio * 0.74 * params.popOutScale;
+    const rawPopD = dSigned * depthRatio * 1.28 * params.popOutScale;
     deltaInvZ = maxPopD * Math.tanh(rawPopD / maxPopD) * edgePop * depthBlend;
   } else {
-    const bgNorm = -dSigned / Math.max(0.2, params.convergence);
-    const maxRecessD = Math.min(baseInvZ * 0.34, isComfort ? 0.11 : 0.15);
-    const rawRecessD = bgNorm * depthRatio * 0.34;
+    const maxRecessD = Math.min(baseInvZ * 0.34, isComfort ? 0.075 : 0.082);
+    const rawRecessD = -dSigned * depthRatio * (isComfort ? 0.65 : 1.28);
     deltaInvZ = -maxRecessD * Math.tanh(rawRecessD / maxRecessD) * edgeBg * depthBlend;
   }
 
-  // 5. Rigid world-anchored hybrid perspective break-out projection:
-  //    Keeps displaced 3D geometry locked rigidly in anchor space (preserving genuine 6DoF
-  //    head-motion parallax) while blending toward parallel extrusion (`popOutBreakout`)
-  //    so foreground subjects burst cleanly past the recessed rectangular frame border.
+  // 5. Rigid world-anchored pure perspective ray unprojection:
+  //    Locks displaced 3D geometry strictly onto anchor-space perspective rays so monocular
+  //    shapes have zero surface shear/anisotropy distortion while keeping full 6DoF parallax.
   const targetInvZ = clamp(baseInvZ + deltaInvZ, baseInvZ * 0.52, 1.0 / 0.9);
   const zNew = -1.0 / targetInvZ;
   const rayScale = zNew / screenZ;
-  const breakout = clamp(params.popOutBreakout ?? 0, 0, 1);
-  const effScale = rayScale + (1 - rayScale) * breakout;
   return {
-    x: screenX * effScale,
-    y: screenY * effScale,
+    x: screenX * rayScale,
+    y: screenY * rayScale,
     z: zNew,
     screenZ,
     rayScale,

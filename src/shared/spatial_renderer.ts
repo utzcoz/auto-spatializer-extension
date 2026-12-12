@@ -1362,7 +1362,6 @@ uniform float uConvergence;
 uniform float uCurvature;
 uniform float uPopOutScale;
 uniform float uEdgeFeather;
-uniform float uPopOutBreakout;
 uniform float uDepthBlend;
 uniform float uDepthContrast;
 
@@ -1479,29 +1478,25 @@ void main() {
   float isComfort = 1.0 - step(0.8, uPopOutScale);
 
   float deltaInvZ = 0.0;
-  if (dSigned > 0.0) {
-    float fgNorm = dSigned / max(0.2, 1.0 - uConvergence);
-    // Projective-linear foreground inverse-depth mapping: preserves planar walls, straight
-    // lines, and natural human facial proportions without quadratic ballooning distortion.
+  if (dSigned >= 0.0) {
+    // C1-continuous projective-linear inverse-depth mapping preserves planar floors/walls
+    // across convergence while keeping natural facial roundness without quadratic ballooning.
     float maxPopD = mix(0.50, 0.08, isComfort);
-    float rawPopD = fgNorm * depthRatio * 0.74 * uPopOutScale;
+    float rawPopD = dSigned * depthRatio * 1.28 * uPopOutScale;
     deltaInvZ = maxPopD * tanh(rawPopD / maxPopD) * edgePop * uDepthBlend;
   } else {
-    float bgNorm = -dSigned / max(0.2, uConvergence);
-    float maxRecessD = min(baseInvZ * 0.34, mix(0.15, 0.11, isComfort));
-    float rawRecessD = bgNorm * depthRatio * 0.34;
+    float maxRecessD = min(baseInvZ * 0.34, mix(0.082, 0.075, isComfort));
+    float rawRecessD = -dSigned * depthRatio * mix(1.28, 0.65, isComfort);
     deltaInvZ = -maxRecessD * tanh(rawRecessD / maxRecessD) * edgeBg * uDepthBlend;
   }
 
-  // 5. Rigid world-anchored hybrid perspective break-out projection:
-  //    Keeps displaced 3D geometry locked rigidly in anchor space for true 6DoF head
-  //    parallax while blending toward parallel extrusion (uPopOutBreakout) so foreground
-  //    subjects burst cleanly past the recessed straight rectangular background frame.
+  // 5. Rigid world-anchored pure perspective ray unprojection:
+  //    Locks displaced 3D geometry onto anchor-space perspective rays so monocular shapes
+  //    have zero shear/radial distortion while preserving genuine 6DoF head parallax.
   float targetInvZ = clamp(baseInvZ + deltaInvZ, baseInvZ * 0.52, 1.0 / 0.90);
   float zNew = -1.0 / targetInvZ;
   float rayScale = zNew / screenZ;
-  float effScale = mix(rayScale, 1.0, clamp(uPopOutBreakout, 0.0, 1.0));
-  vec3 localPos = vec3(screenX * effScale, screenY * effScale, zNew);
+  vec3 localPos = vec3(screenX, screenY, screenZ) * rayScale;
 
   vTexUv = uCropRect.xy + aUv * uCropRect.zw;
   vClampedUv = aUv;
@@ -2893,7 +2888,6 @@ export class SpatialRenderer {
   private readonly uCurvature: WebGLUniformLocation | null;
   private readonly uPopOutScale: WebGLUniformLocation | null;
   private readonly uEdgeFeather: WebGLUniformLocation | null;
-  private readonly uPopOutBreakout: WebGLUniformLocation | null;
   private readonly uDepthBlend: WebGLUniformLocation | null;
   private readonly uDepthContrast: WebGLUniformLocation | null;
   private readonly uColorTexel: WebGLUniformLocation | null;
@@ -3118,7 +3112,6 @@ export class SpatialRenderer {
     this.uCurvature = gl.getUniformLocation(this.screenProgram, 'uCurvature');
     this.uPopOutScale = gl.getUniformLocation(this.screenProgram, 'uPopOutScale');
     this.uEdgeFeather = gl.getUniformLocation(this.screenProgram, 'uEdgeFeather');
-    this.uPopOutBreakout = gl.getUniformLocation(this.screenProgram, 'uPopOutBreakout');
     this.uDepthBlend = gl.getUniformLocation(this.screenProgram, 'uDepthBlend');
     this.uDepthContrast = gl.getUniformLocation(this.screenProgram, 'uDepthContrast');
     this.uColorTexel = gl.getUniformLocation(this.screenProgram, 'uColorTexel');
@@ -5844,7 +5837,6 @@ export class SpatialRenderer {
     gl.uniform1f(this.uCurvature, curvature);
     gl.uniform1f(this.uPopOutScale, popOutScale);
     gl.uniform1f(this.uEdgeFeather, bounds.edgeFeather);
-    gl.uniform1f(this.uPopOutBreakout, bounds.popOutBreakout);
     gl.uniform1f(this.uDepthBlend, depthBlend);
     gl.uniform1f(this.uDepthContrast, depthContrast);
     if (this.srUpscaleActive) {

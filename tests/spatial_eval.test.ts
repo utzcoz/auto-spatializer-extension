@@ -24,7 +24,7 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(stereo.metrics.faceRoundnessMeters).toBeGreaterThanOrEqual(0.06);
     expect(stereo.metrics.noseReliefMeters).toBeGreaterThanOrEqual(0.012);
     expect(stereo.metrics.edgePopViolationMeters).toBeLessThanOrEqual(0.025);
-    expect(stereo.metrics.frameBreakoutRatio).toBeGreaterThanOrEqual(1.25);
+    expect(stereo.metrics.stereoBorderOverhangDeg).toBeGreaterThanOrEqual(0.5);
     expect(stereo.metrics.twoLayerSmoothFaceAlpha).toBeGreaterThanOrEqual(0.99);
     expect(stereo.metrics.twoLayerCliffStretchAlpha).toBeLessThanOrEqual(0.01);
     expect(stereo.metrics.screen16x9FovHDeg).toBeGreaterThanOrEqual(64);
@@ -124,7 +124,12 @@ describe('Objective Spatializer Evaluation System', () => {
     const geom = report.categories.geometricDistortionFidelity;
     expect(geom.passed).toBe(true);
     expect(geom.metrics.disparityNonlinearityRatio).toBeLessThanOrEqual(1.18);
-    expect(geom.metrics.maxPlanarLineBendDeg).toBeLessThanOrEqual(0.14);
+    expect(geom.metrics.convergenceSlopeKinkRatio).toBeLessThanOrEqual(1.05);
+    expect(geom.metrics.maxPlanarLineBendDeg).toBeLessThanOrEqual(0.08);
+    expect(geom.metrics.maxMonoRadialShiftDeg).toBeLessThanOrEqual(0.05);
+    expect(geom.metrics.maxMonoLineShearDeg).toBeLessThanOrEqual(0.05);
+    expect(geom.metrics.maxMonoSurfaceAnisotropy).toBeLessThanOrEqual(1.03);
+    expect(geom.metrics.maxDepthJitterSwimArcmin).toBeLessThanOrEqual(0.5);
     expect(geom.metrics.minBinocularJacobianStationary).toBeGreaterThanOrEqual(0.78);
     expect(geom.metrics.minBinocularJacobianHeadSway).toBeGreaterThanOrEqual(0.45);
     expect(geom.metrics.maxBorderFoldSlope).toBeLessThanOrEqual(4.2);

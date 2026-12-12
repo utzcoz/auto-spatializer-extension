@@ -68,7 +68,7 @@ export interface SpatializerEvaluationReport {
       faceRoundnessMeters: number;
       noseReliefMeters: number;
       edgePopViolationMeters: number;
-      frameBreakoutRatio: number;
+      stereoBorderOverhangDeg: number;
       nearVergenceDeg: number;
       focalDiopterOffset: number;
       totalDepthSpanMeters: number;
@@ -164,7 +164,12 @@ export interface SpatializerEvaluationReport {
     }>;
     geometricDistortionFidelity: EvalCategoryResult<{
       disparityNonlinearityRatio: number;
+      convergenceSlopeKinkRatio: number;
       maxPlanarLineBendDeg: number;
+      maxMonoRadialShiftDeg: number;
+      maxMonoLineShearDeg: number;
+      maxMonoSurfaceAnisotropy: number;
+      maxDepthJitterSwimArcmin: number;
       minBinocularJacobianStationary: number;
       minBinocularJacobianHeadSway: number;
       maxBorderFoldSlope: number;
@@ -232,7 +237,6 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
       curvature: b.curvature,
       popOutScale: b.popOutScale,
       edgeFeather: b.edgeFeather,
-      popOutBreakout: b.popOutBreakout,
       depthContrast: comfortMode ? Math.min(cfg.depthContrast, 1.1) : cfg.depthContrast,
     });
   };
@@ -254,11 +258,17 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   ];
   const edgePopViolationMeters = Number(Math.max(0, ...borderSamples.map((s) => s.z - s.screenZ)).toFixed(4));
 
-  // Default pop-out frame break-out ratio: foreground angular boundary vs recessed background border
-  const fgEdge = projectAt(0.95, false, 0.5, 0.99);
-  const bgEdge = projectAt(0.05, false, 0.5, 0.99);
-  const frameBreakoutRatio = Number(
-    (Math.abs(fgEdge.y / fgEdge.z) / Math.max(1e-5, Math.abs(bgEdge.y / bgEdge.z))).toFixed(3),
+  // Binocular + 6DoF border overhang: foreground at right border vs recessed background
+  const fgEdge = projectAt(0.95, false, 0.99, 0.5);
+  const bgEdge = projectAt(0.05, false, 0.99, 0.5);
+  const halfIpd = HUMAN_IPD_METERS * 0.5;
+  const stereoBorderOverhangDeg = Number(
+    (
+      ((Math.abs(Math.atan2(fgEdge.x + halfIpd, -fgEdge.z) - Math.atan2(bgEdge.x + halfIpd, -bgEdge.z)) +
+        Math.abs(Math.atan2(fgEdge.x - halfIpd, -fgEdge.z) - Math.atan2(bgEdge.x - halfIpd, -bgEdge.z))) *
+        180) /
+      Math.PI
+    ).toFixed(3),
   );
 
   const screenZ = -dist;
@@ -346,12 +356,11 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   if (noseReliefMeters < 0.012) {
     issues.push(`Near peak is hard-clamped flat (z(1.0)-z(0.95) = ${noseReliefMeters.toFixed(3)}m < 0.012m)`);
   }
-  // 4. VR Comfort stereo window safety + Default mode frame-breaking foreground pop-out
   if (edgePopViolationMeters > 0.025) {
     issues.push(`Stereo window edge violation (${edgePopViolationMeters.toFixed(3)}m ahead of frame border)`);
   }
-  if (frameBreakoutRatio < 1.25) {
-    issues.push(`Frame-breaking foreground breakout ratio (${frameBreakoutRatio}) < 1.25x`);
+  if (stereoBorderOverhangDeg < 0.5) {
+    issues.push(`Binocular border overhang (${stereoBorderOverhangDeg} deg) < 0.50 deg`);
   }
   // 5. Cinema FOV size & binocular fit (calm 68°x48° mid-theater scale inside lens sweet spot)
   if (screen16x9FovHDeg < 64 || screen16x9FovHDeg > 72) {
@@ -386,7 +395,7 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   if (backgroundBehindScreenMeters < 0.5) score -= 10;
   if (faceRoundnessMeters < 0.06 || noseReliefMeters < 0.012) score -= 25;
   if (edgePopViolationMeters > 0.025) score -= 20;
-  if (frameBreakoutRatio < 1.25) score -= 15;
+  if (stereoBorderOverhangDeg < 0.5) score -= 15;
   if (screen16x9FovHDeg < 64 || screen16x9FovHDeg > 72) score -= 20;
   if (screenPortraitFovVDeg > 52 || narrowHmdClampedFovHDeg > 66 || !hudClearsScreen) score -= 15;
   if (comfortDisparityRatio >= 0.6) score -= 15;
@@ -409,7 +418,7 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
       faceRoundnessMeters,
       noseReliefMeters,
       edgePopViolationMeters,
-      frameBreakoutRatio,
+      stereoBorderOverhangDeg,
       nearVergenceDeg,
       focalDiopterOffset,
       totalDepthSpanMeters,
@@ -469,7 +478,6 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
             curvature: cfg.curvature,
             popOutScale: baseBounds.popOutScale,
             edgeFeather: baseBounds.edgeFeather,
-            popOutBreakout: baseBounds.popOutBreakout,
             depthContrast: cfg.depthContrast,
             headLocalPos: { x: 0, y: 0, z: 0 },
           });
@@ -485,7 +493,6 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
             curvature: cfg.curvature,
             popOutScale: baseBounds.popOutScale,
             edgeFeather: baseBounds.edgeFeather,
-            popOutBreakout: baseBounds.popOutBreakout,
             depthContrast: cfg.depthContrast,
             headLocalPos,
           });
@@ -509,7 +516,6 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
     curvature: cfg.curvature,
     popOutScale: baseBounds.popOutScale,
     edgeFeather: baseBounds.edgeFeather,
-    popOutBreakout: baseBounds.popOutBreakout,
     depthContrast: cfg.depthContrast,
   });
   const bgRig = projectSpatialVertex({
@@ -524,7 +530,6 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
     curvature: cfg.curvature,
     popOutScale: baseBounds.popOutScale,
     edgeFeather: baseBounds.edgeFeather,
-    popOutBreakout: baseBounds.popOutBreakout,
     depthContrast: cfg.depthContrast,
   });
   const fgA0 = Math.atan2(fgRig.x, -fgRig.z);
@@ -1875,7 +1880,6 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
       curvature: bounds.curvature,
       popOutScale: bounds.popOutScale,
       edgeFeather: bounds.edgeFeather,
-      popOutBreakout: bounds.popOutBreakout,
       depthContrast: cfg.depthContrast,
     });
   // perceptual local disparity contrast (Didyk SIGGRAPH 2011) on curved facial/body geometry:
@@ -2064,19 +2068,17 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
 
 /**
  * Gate 11: Geometric Distortion & Stereo Linearity.
- * Measures real optical/geometric warping visible in binocular VR headsets:
- * 1. Foreground disparity linearity (`maxSlope / minSlope` of `1/|z(d)|` — catches convex
- *    quadratic ballooning / Pinocchio warping on faces & tilted surfaces).
- * 2. Binocular straight-line bending (`maxPlanarLineBendDeg`) on tilted 3D planes viewed
- *    from left/right eyes (`±IPD/2` — catches screen curvature & nonlinear disparity bowing).
- * 3. Binocular Jacobian stretch & fold-over safety (`J_x(e) = 1 - e * D * d(invZ)/dx`)
- *    across realistic soft `3.5%`-wide depth transitions at stationary IPD (`0.032 m`) and
- *    gentle head sway (`0.08 m`, must stay strictly positive with zero rubber-sheet fold-over).
- * 4. Frame-border edge-feather crease slope (`|dz/dy|`, `|dz/dx|`) inside visible video
- *    (`u, v in [0.05..0.95]`), preventing violent funnel-bend distortion on torsos/walls.
- * 5. Layer 1 vertex cliff-lift fidelity: zero false bloating on smooth continuous foreground
- *    slopes (`isRealFg = true`) while Ring-1 background support still lifts cleanly.
- * 6. Depth-normalization planar S-curve RMS error (`normalizeDepthMap` on linear ramp).
+ * Measures true 2D retinal & geometric surface distortions visible in monocular & stereo VR:
+ * 1. Foreground disparity linearity & C1 slope continuity across convergence (`maxSlope/minSlope`).
+ * 2. Binocular straight-line bending (`maxPlanarLineBendDeg`) on tilted 3D planes crossing
+ *    midground (`d = 0.12 -> 0.92`) viewed from L/R eyes (`±IPD/2`).
+ * 3. Monocular 2D radial magnification bloat (`maxMonoRadialShiftDeg`) off-center across depth.
+ * 4. Monocular off-axis straight-line shear (`maxMonoLineShearDeg`) on sloped walls/doors.
+ * 5. Monocular curved-surface anisotropic squash/stretch (`maxMonoSurfaceAnisotropy`).
+ * 6. Neural depth-jitter monocular surface swimming (`maxDepthJitterSwimArcmin`).
+ * 7. True 2D retinal binocular Jacobian (`minBinocularJacobianStationary`, `...HeadSway`)
+ *    computed directly from projected L/R coordinates across soft 2.4%-wide transitions.
+ * 8. Frame-border edge-feather crease slope, Layer 1 cliff-lift fidelity, and planar S-curve RMS.
  */
 type GeometricDistortionResult = SpatializerEvaluationReport['categories']['geometricDistortionFidelity'];
 
@@ -2114,7 +2116,7 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
       depthContrast: cfg.depthContrast,
     });
 
-  // 1. Foreground disparity linearity: sample d(invZ)/dd across foreground [convergence+0.05..0.98]
+  // 1. Foreground disparity linearity & C1 slope continuity across convergence
   const fgStart = Math.min(0.8, bounds.convergence + 0.05);
   const fgSteps = 12;
   let minFgSlope = Infinity;
@@ -2133,8 +2135,15 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   const disparityNonlinearityRatio = Number(
     (minFgSlope > 1e-6 && Number.isFinite(minFgSlope) ? maxFgSlope / minFgSlope : 99).toFixed(3),
   );
+  const kEps = 0.005;
+  const kMid = -1 / projectAt(0.5, 0.5, bounds.convergence).z;
+  const kSlopeFg = (-1 / projectAt(0.5, 0.5, bounds.convergence + kEps).z - kMid) / kEps;
+  const kSlopeBg = (kMid - -1 / projectAt(0.5, 0.5, bounds.convergence - kEps).z) / kEps;
+  const convergenceSlopeKinkRatio = Number(
+    (kSlopeFg > 1e-6 && kSlopeBg > 1e-6 ? Math.max(kSlopeFg / kSlopeBg, kSlopeBg / kSlopeFg) : 99).toFixed(3),
+  );
 
-  // 2. Binocular straight-line bending on tilted 3D planes (horizontal & vertical lines from L/R eyes)
+  // 2. Full-depth binocular straight-line bending across floors/walls crossing convergence
   const measureLineBendDeg = (pts: Array<{ x: number; y: number; z: number }>, eyeX: number) => {
     const proj2d = pts.map((p) => {
       const dz = Math.max(0.25, -p.z);
@@ -2157,11 +2166,11 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
 
   const horizPlanePts = [];
   const vertPlanePts = [];
-  for (let i = 0; i <= 16; i++) {
-    const t = i / 16;
-    const u = 0.12 + t * 0.76;
-    const v = 0.12 + t * 0.76;
-    const dTilted = 0.32 + t * 0.62;
+  for (let i = 0; i <= 20; i++) {
+    const t = i / 20;
+    const u = 0.1 + t * 0.8;
+    const v = 0.1 + t * 0.8;
+    const dTilted = 0.12 + t * 0.8;
     horizPlanePts.push(projectAt(u, 0.35, dTilted));
     vertPlanePts.push(projectAt(0.35, v, dTilted));
   }
@@ -2175,18 +2184,82 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
     ).toFixed(4),
   );
 
-  // 3. Binocular Jacobian horizontal stretch & head-sway fold-over safety across realistic
-  //    2.4%-wide (~6 ViT depth texels) soft depth transition:
-  //    J_x(e) = 1 - e * D * d(invZ)/dx. Negative J_x means literal back-facing rubber-sheet fold-over!
-  const rampDu = 0.024;
-  const rampDxMeters = rampDu * screenSize.width;
-  const invZLow = -1 / projectAt(0.48, 0.5, 0.15).z;
-  const invZHigh = -1 / projectAt(0.48 + rampDu, 0.5, 0.95).z;
-  const dInvZdx = Math.abs(invZHigh - invZLow) / rampDxMeters;
-  const minBinocularJacobianStationary = Number((1 - halfIpd * dist * dInvZdx).toFixed(3));
-  const minBinocularJacobianHeadSway = Number((1 - 0.08 * dist * dInvZdx).toFixed(3));
+  // 3. Monocular 2D radial shift, line shear, curved-surface anisotropy & depth-jitter swimming
+  const monoAngles = (p: { x: number; y: number; z: number }) => ({
+    ax: Math.atan2(p.x, Math.max(0.25, -p.z)),
+    ay: Math.atan2(p.y, Math.max(0.25, -p.z)),
+  });
+  let maxMonoRadialShiftRad = 0;
+  for (const u of [0.15, 0.25, 0.75, 0.85]) {
+    for (const v of [0.2, 0.5, 0.8]) {
+      const refA = monoAngles(projectAt(u, v, bounds.convergence));
+      for (const d of [0.05, 0.95]) {
+        const curA = monoAngles(projectAt(u, v, d));
+        maxMonoRadialShiftRad = Math.max(
+          maxMonoRadialShiftRad,
+          Math.hypot(curA.ax - refA.ax, curA.ay - refA.ay),
+        );
+      }
+    }
+  }
+  const maxMonoRadialShiftDeg = Number(((maxMonoRadialShiftRad * 180) / Math.PI).toFixed(4));
 
-  // 4. Visible frame-border edge-feather crease slope (|dz/dy| and |dz/dx| across visible [0.03..0.97])
+  const shearVertAx: number[] = [];
+  const shearHorizAy: number[] = [];
+  for (let i = 0; i <= 16; i++) {
+    const t = i / 16;
+    const dSlope = 0.15 + t * 0.75;
+    shearVertAx.push(monoAngles(projectAt(0.2, 0.1 + t * 0.8, dSlope)).ax);
+    shearHorizAy.push(monoAngles(projectAt(0.1 + t * 0.8, 0.2, dSlope)).ay);
+  }
+  const vertDrift = Math.max(...shearVertAx) - Math.min(...shearVertAx);
+  const horizDrift = Math.max(...shearHorizAy) - Math.min(...shearHorizAy);
+  const maxMonoLineShearDeg = Number(((Math.max(vertDrift, horizDrift) * 180) / Math.PI).toFixed(4));
+
+  let maxAniso = 1.0;
+  const anisoDu = 0.01;
+  for (const u of [0.25, 0.75]) {
+    const refDax =
+      monoAngles(projectAt(u + anisoDu, 0.5, bounds.convergence)).ax -
+      monoAngles(projectAt(u, 0.5, bounds.convergence)).ax;
+    const p0 = monoAngles(projectAt(u, 0.5, 0.55));
+    for (const slope of [-4.0, 4.0]) {
+      const p1 = monoAngles(projectAt(u + anisoDu, 0.5, 0.55 + slope * anisoDu));
+      const jMono = (p1.ax - p0.ax) / Math.max(1e-6, refDax);
+      maxAniso = Math.max(maxAniso, jMono > 1e-4 ? Math.max(jMono, 1 / jMono) : 99);
+    }
+  }
+  const maxMonoSurfaceAnisotropy = Number(maxAniso.toFixed(3));
+
+  const swim0 = monoAngles(projectAt(0.2, 0.5, 0.77));
+  const swim1 = monoAngles(projectAt(0.2, 0.5, 0.83));
+  const maxDepthJitterSwimArcmin = Number(
+    (((Math.hypot(swim1.ax - swim0.ax, swim1.ay - swim0.ay) * 180) / Math.PI) * 60).toFixed(3),
+  );
+
+  // 4. True 2D retinal binocular Jacobian stretch & fold-over check across soft 2.4% depth ramp
+  const rampDu = 0.024;
+  let minJStat = Infinity;
+  let minJSway = Infinity;
+  for (const u0 of [0.2, 0.5, 0.8]) {
+    const q0 = projectAt(u0, 0.5, 0.15);
+    const q1 = projectAt(u0 + rampDu, 0.5, 0.95);
+    const r0 = projectAt(u0, 0.5, bounds.convergence);
+    const r1 = projectAt(u0 + rampDu, 0.5, bounds.convergence);
+    const dRef = r1.x / Math.max(0.25, -r1.z) - r0.x / Math.max(0.25, -r0.z);
+    for (const eyeX of [-halfIpd, halfIpd]) {
+      const dEye = (q1.x - eyeX) / Math.max(0.25, -q1.z) - (q0.x - eyeX) / Math.max(0.25, -q0.z);
+      minJStat = Math.min(minJStat, dEye / Math.max(1e-6, dRef));
+    }
+    for (const eyeX of [-0.08, 0.08]) {
+      const dEye = (q1.x - eyeX) / Math.max(0.25, -q1.z) - (q0.x - eyeX) / Math.max(0.25, -q0.z);
+      minJSway = Math.min(minJSway, dEye / Math.max(1e-6, dRef));
+    }
+  }
+  const minBinocularJacobianStationary = Number(minJStat.toFixed(3));
+  const minBinocularJacobianHeadSway = Number(minJSway.toFixed(3));
+
+  // 5. Visible frame-border edge-feather crease slope (|dz/dy| and |dz/dx| across visible [0.03..0.97])
   let maxBorderFoldSlope = 0;
   const probeBorderSlope = (vertical: boolean) => {
     const steps = 48;
@@ -2206,13 +2279,13 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   probeBorderSlope(false);
   maxBorderFoldSlope = Number(maxBorderFoldSlope.toFixed(3));
 
-  // 5. Layer 1 vertex cliff-lift fidelity: smooth interior foreground slope vs Ring-1 background cliff
+  // 6. Layer 1 vertex cliff-lift fidelity: smooth interior foreground slope vs Ring-1 background cliff
   const smoothSlopeVert = computeLayer1VertexDepth(0.7, 0.45, 0.8);
   const interiorSlopeFalseLiftError = Number(Math.abs(smoothSlopeVert.rawDepth - 0.7).toFixed(4));
   const ring1BgVert = computeLayer1VertexDepth(0.25, 0.25, 0.85);
   const ring1BgSupportLift = Number(ring1BgVert.cliffLift.toFixed(3));
 
-  // 6. Depth-normalization planar S-curve RMS distortion on a linear ramp (raw 10..90)
+  // 7. Depth-normalization planar S-curve RMS distortion on a linear ramp (raw 10..90)
   const rw = 64;
   const rh = 32;
   const rawRamp = new Float32Array(rw * rh);
@@ -2243,9 +2316,28 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
       `Foreground disparity nonlinearity ratio (${disparityNonlinearityRatio} > 1.18 — ballooning/warping)`,
     );
   }
-  if (maxPlanarLineBendDeg > 0.14) {
+  if (convergenceSlopeKinkRatio > 1.05) {
+    issues.push(`Convergence slope kink ratio (${convergenceSlopeKinkRatio} > 1.05 — midground crease)`);
+  }
+  if (maxPlanarLineBendDeg > 0.08) {
     issues.push(
-      `Straight-line binocular bend (${maxPlanarLineBendDeg} deg > 0.14 deg — curved walls/horizons)`,
+      `Straight-line binocular bend (${maxPlanarLineBendDeg} deg > 0.08 deg — curved walls/horizons)`,
+    );
+  }
+  if (maxMonoRadialShiftDeg > 0.05) {
+    issues.push(
+      `Monocular radial magnification shift (${maxMonoRadialShiftDeg} deg > 0.05 deg — surface bloat)`,
+    );
+  }
+  if (maxMonoLineShearDeg > 0.05) {
+    issues.push(`Monocular off-axis line shear (${maxMonoLineShearDeg} deg > 0.05 deg — warped walls)`);
+  }
+  if (maxMonoSurfaceAnisotropy > 1.03) {
+    issues.push(`Monocular curved-surface anisotropy (${maxMonoSurfaceAnisotropy} > 1.03 — squash/stretch)`);
+  }
+  if (maxDepthJitterSwimArcmin > 0.5) {
+    issues.push(
+      `Depth-jitter surface swim (${maxDepthJitterSwimArcmin} arcmin > 0.5 arcmin — liquid warping)`,
     );
   }
   if (minBinocularJacobianStationary < 0.78) {
@@ -2279,7 +2371,12 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
 
   let score = 100;
   score -= Math.min(22, Math.max(0, disparityNonlinearityRatio - 1.18) * 55);
-  score -= Math.min(18, Math.max(0, maxPlanarLineBendDeg - 0.14) * 75);
+  score -= Math.min(15, Math.max(0, convergenceSlopeKinkRatio - 1.05) * 40);
+  score -= Math.min(18, Math.max(0, maxPlanarLineBendDeg - 0.08) * 75);
+  score -= Math.min(25, Math.max(0, maxMonoRadialShiftDeg - 0.05) * 10);
+  score -= Math.min(20, Math.max(0, maxMonoLineShearDeg - 0.05) * 10);
+  score -= Math.min(20, Math.max(0, maxMonoSurfaceAnisotropy - 1.03) * 40);
+  score -= Math.min(20, Math.max(0, maxDepthJitterSwimArcmin - 0.5) * 2);
   score -= Math.min(18, Math.max(0, 0.78 - minBinocularJacobianStationary) * 110);
   score -= Math.min(18, Math.max(0, 0.45 - minBinocularJacobianHeadSway) * 55);
   score -= Math.min(18, Math.max(0, maxBorderFoldSlope - 4.2) * 3.5);
@@ -2295,7 +2392,12 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
     passed: issues.length === 0,
     metrics: {
       disparityNonlinearityRatio,
+      convergenceSlopeKinkRatio,
       maxPlanarLineBendDeg,
+      maxMonoRadialShiftDeg,
+      maxMonoLineShearDeg,
+      maxMonoSurfaceAnisotropy,
+      maxDepthJitterSwimArcmin,
       minBinocularJacobianStationary,
       minBinocularJacobianHeadSway,
       maxBorderFoldSlope,
