@@ -27,6 +27,7 @@
     <a href="#release-process">Release</a> &middot;
     <a href="#security--privacy">Security</a> &middot;
     <a href="#license">License</a> &middot;
+    <a href="docs/depth-spatialization-overview.md">Depth Overview</a> &middot;
     <a href="ARCHITECTURE.md">Architecture</a>
   </p>
 </div>
@@ -278,6 +279,7 @@ What [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes:
 auto-spatializer-extension/
 ├── docs/
 │   ├── cws-privacy-justifications.md  # Chrome Web Store single-purpose & permission justifications
+│   ├── depth-spatialization-overview.md  # Concepts & algorithms survey with Mermaid diagrams
 │   ├── screenshots/        # 1280x800 Linux Chrome showcase & Chrome Web Store screenshots
 │   └── store/              # 440x280 Chrome Web Store small promo tile
 ├── public/                 # MV3 manifest, venice_sunrise_ibl.jpg (+ .license), popup/offscreen/viewer HTML, icons
@@ -291,8 +293,9 @@ auto-spatializer-extension/
 │   └── viewer/             # Protected-stream chrome.tabCapture XR viewer
 ├── tests/
 │   ├── bench/              # CPU/Chrome micro-benchmarks, VR depth benchmark, 480p SR benchmark
-│   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & 480p SR E2E, Pixel & Perfetto E2E
-│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (102 tests)
+│   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & Multi-Pattern Video E2E, Pixel & Perfetto E2E
+│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites
+├── AGENTS.md               # Repository rules (mandatory asset .license sidecars, fixtures, verification)
 ├── ARCHITECTURE.md         # Diagrams, shader passes, stereo math, and subsystem reference
 ├── LICENSE                 # GNU Affero General Public License v3.0 (AGPL-3.0)
 ├── LICENSE-COMMERCIAL.md   # Commercial dual-license terms
