@@ -5,6 +5,7 @@
   <p>Turn any web <code>&lt;video&gt;</code>, <code>&lt;img&gt;</code>, <code>&lt;canvas&gt;</code>, <code>&lt;svg&gt;</code>, or CSS background into stereoscopic 3D &mdash; 100% locally, without modifying host DOM or media streams.</p>
 
   <p>
+    <a href="https://chromewebstore.google.com/detail/auto-spatializer-%E2%80%94-local/cdnfdpedhgepllbfikcohajmbfahnmgl"><img src="https://img.shields.io/badge/Chrome%20Web%20Store-Install%20Extension-4285F4?style=flat-square&logo=googlechrome&logoColor=white" alt="Install from Chrome Web Store" /></a>
     <img src="https://img.shields.io/badge/Manifest-V3%20(Split%20Incognito)-2563eb?style=flat-square" alt="Manifest V3 Split Incognito" />
     <img src="https://img.shields.io/badge/WebXR-OpenXR%20VR%20%7C%20AR%20Fallback-0ea5e9?style=flat-square" alt="WebXR Support" />
     <img src="https://img.shields.io/badge/Inference-Depth%20Anything%20V2%20%7C%20V3%20%7C%20MoGe--2-8b5cf6?style=flat-square" alt="Commercial Depth Models" />
@@ -15,6 +16,7 @@
   </p>
 
   <p>
+    <a href="https://chromewebstore.google.com/detail/auto-spatializer-%E2%80%94-local/cdnfdpedhgepllbfikcohajmbfahnmgl">Chrome Web Store</a> &middot;
     <a href="#screenshots">Screenshots</a> &middot;
     <a href="#features">Features</a> &middot;
     <a href="#quick-start">Quick Start</a> &middot;
@@ -65,6 +67,10 @@ Generated directly with Linux Chrome (`npm run screenshots`, `1280×800` PNG —
 ---
 
 ## Quick Start
+
+### Install from Chrome Web Store (Recommended)
+
+Install the latest release directly from the [**Chrome Web Store**](https://chromewebstore.google.com/detail/auto-spatializer-%E2%80%94-local/cdnfdpedhgepllbfikcohajmbfahnmgl).
 
 ### Prerequisites
 
