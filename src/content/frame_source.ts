@@ -133,6 +133,12 @@ export class FrameSource {
     this.colorTextureDirty = true;
   }
 
+  public invalidateDepthCapture(): void {
+    this.lastCapturedVideoTime = -1;
+    this.lastCapturedVideoWidth = 0;
+    this.colorTextureDirty = true;
+  }
+
   private resizeCaptureCanvas(width: number, height: number): void {
     if (this.captureCanvas.width !== width) {
       this.captureCanvas.width = width;

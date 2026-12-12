@@ -4,6 +4,8 @@ import {
   computeModelDimensions,
   computeRgbSceneStats,
   convertLinearDepthToDisparity,
+  cropRgbU8,
+  detectLetterboxBounds,
   extractRgbU8,
   type LinearDepthFloorState,
   normalizeDepthMap,
@@ -13,6 +15,7 @@ import {
   rgbaToNchwFloat32,
   rgbaToNchwUnitFloat32,
   rgbU8ToRgbaClamped,
+  scatterActiveFloat32ToFrame,
   type TemporalDepthState,
   uint8ToBase64,
 } from '../shared/depth_preprocess';
@@ -449,7 +452,7 @@ async function runDepthInference(
       let rgba: Uint8ClampedArray;
       let width: number;
       let height: number;
-      let curRgb: Uint8Array | undefined;
+      let curRgb: Uint8Array;
       if (payload.rawRgbBase64 && payload.rawWidth && payload.rawHeight) {
         const rawBytes = base64ToUint8(payload.rawRgbBase64);
         const target = computeModelDimensions(payload.rawWidth, payload.rawHeight, effectiveMaxDim);
@@ -470,29 +473,40 @@ async function runDepthInference(
         rgba = decoded.rgba;
         width = decoded.width;
         height = decoded.height;
-        if (isVideo) {
-          const rgbLen = width * height * 3;
-          if (!reusableRgbBuf || reusableRgbBuf.length !== rgbLen) {
-            reusableRgbBuf = new Uint8Array(rgbLen);
-          }
-          curRgb = extractRgbU8(rgba, width, height, reusableRgbBuf);
+        const rgbLen = width * height * 3;
+        if (!reusableRgbBuf || reusableRgbBuf.length !== rgbLen) {
+          reusableRgbBuf = new Uint8Array(rgbLen);
+        }
+        curRgb = extractRgbU8(rgba, width, height, reusableRgbBuf);
+      }
+      const pixelCount = width * height;
+      const activeBounds = detectLetterboxBounds(curRgb, width, height);
+      const spec = getDepthModelSpec(effectiveModelId);
+      const activeW = activeBounds.right - activeBounds.left;
+      const activeH = activeBounds.bottom - activeBounds.top;
+      const activeDims = activeBounds.hasBars
+        ? computeModelDimensions(activeW, activeH, effectiveMaxDim)
+        : { width, height };
+      const inferW = spec.fixedInputSize ?? activeDims.width;
+      const inferH = spec.fixedInputSize ?? activeDims.height;
+      let inferRgba = rgba;
+      if (activeBounds.hasBars) {
+        // Crop active picture away from black letterbox/pillarbox bars before ViT inference
+        // so attention tokens never waste capacity or invert depth across flat black borders.
+        const activeRgb = cropRgbU8(curRgb, width, activeBounds.left, activeBounds.top, activeW, activeH);
+        const scaledActiveRgb = resizeRgbU8(activeRgb, activeW, activeH, inferW, inferH);
+        inferRgba = rgbU8ToRgbaClamped(scaledActiveRgb, inferW, inferH);
+        preSharpenRgbaInPlace(inferRgba, inferW, inferH, 0.28);
+      } else {
+        // Fast edge-clamped pre-sharpen restores compressed video edges before ViT depth
+        // inference ("SR-sharpen before depth") for steadier, crisper 3D silhouettes.
+        preSharpenRgbaInPlace(rgba, width, height, 0.28);
+        if (inferW !== width || inferH !== height) {
+          const scaledRgb = resizeRgbU8(extractRgbU8(rgba, width, height), width, height, inferW, inferH);
+          inferRgba = rgbU8ToRgbaClamped(scaledRgb, inferW, inferH);
         }
       }
-      // Fast edge-clamped pre-sharpen restores compressed video edges before ViT depth
-      // inference ("SR-sharpen before depth") for steadier, crisper 3D silhouettes.
-      preSharpenRgbaInPlace(rgba, width, height, 0.28);
-      const pixelCount = width * height;
       traceEnd(decodeSpan);
-
-      const spec = getDepthModelSpec(effectiveModelId);
-      const inferW = spec.fixedInputSize ?? width;
-      const inferH = spec.fixedInputSize ?? height;
-      let inferRgba = rgba;
-      if (inferW !== width || inferH !== height) {
-        const srcRgb = curRgb ?? extractRgbU8(rgba, width, height);
-        const scaledRgb = resizeRgbU8(srcRgb, width, height, inferW, inferH);
-        inferRgba = rgbU8ToRgbaClamped(scaledRgb, inferW, inferH);
-      }
 
       const inferPixels = inferW * inferH;
       const needed = 3 * inferPixels;
@@ -508,10 +522,10 @@ async function runDepthInference(
 
       const prevState = isVideo ? temporalStates.get(sessionId) : null;
       const rgbStats =
-        isVideo && curRgb && prevState?.rgb && prevState.rgb.length === pixelCount * 3
+        isVideo && prevState?.rgb && prevState.rgb.length === pixelCount * 3
           ? computeRgbSceneStats(curRgb, prevState.rgb)
           : { meanDiff: 0, changedFrac: 0 };
-      const hardRgbCut = rgbStats.meanDiff > 0.14 || rgbStats.changedFrac > 0.32;
+      const hardRgbCut = rgbStats.meanDiff > 0.14 || rgbStats.changedFrac > 0.52;
 
       // Optional experimental Depth Anything V3 S=2 cross-frame attention ([1, 2, 3, H, W]):
       // strictly opt-in (`temporalMultiFrame === true`) and restricted to low-motion shots
@@ -523,6 +537,7 @@ async function runDepthInference(
           activeBackend === 'webgpu' &&
           spec.inputRank === 5 &&
           !spec.fixedInputSize &&
+          !activeBounds.hasBars &&
           payload.temporalMultiFrame === true &&
           !multiFrameUnsupportedModels.has(spec.id) &&
           !hardRgbCut &&
@@ -643,19 +658,56 @@ async function runDepthInference(
         let rawModelOutput: Float32Array;
         let validMask: Float32Array | undefined;
         if (isMoge2) {
-          const zArr = new Float32Array(pixelCount);
-          for (let i = 0; i < pixelCount; i++) {
+          const zArr = new Float32Array(inferPixels);
+          for (let i = 0; i < inferPixels; i++) {
             zArr[i] = fullOutput[i * 3 + 2];
           }
-          rawModelOutput = zArr;
-          validMask = maskTensor ? (maskTensor.data as Float32Array) : undefined;
-        } else if (inferW !== width || inferH !== height) {
-          rawModelOutput = resizeFloat32Bilinear(fullOutput, inferW, inferH, width, height);
+          const rawMask = maskTensor ? (maskTensor.data as Float32Array) : undefined;
+          if (activeBounds.hasBars) {
+            const activeZ = resizeFloat32Bilinear(zArr, inferW, inferH, activeW, activeH);
+            rawModelOutput = scatterActiveFloat32ToFrame(
+              activeZ,
+              activeW,
+              activeH,
+              activeBounds,
+              width,
+              height,
+            );
+            if (rawMask) {
+              const activeMask = resizeFloat32Bilinear(rawMask, inferW, inferH, activeW, activeH);
+              validMask = scatterActiveFloat32ToFrame(
+                activeMask,
+                activeW,
+                activeH,
+                activeBounds,
+                width,
+                height,
+              );
+            }
+          } else {
+            rawModelOutput = zArr;
+            validMask = rawMask;
+          }
         } else {
-          rawModelOutput =
-            usedMultiFrame && fullOutput.length >= pixelCount * 2
-              ? fullOutput.subarray(pixelCount, pixelCount * 2)
+          const curOut =
+            usedMultiFrame && fullOutput.length >= inferPixels * 2
+              ? fullOutput.subarray(inferPixels, inferPixels * 2)
               : fullOutput;
+          if (activeBounds.hasBars) {
+            const activeOut = resizeFloat32Bilinear(curOut, inferW, inferH, activeW, activeH);
+            rawModelOutput = scatterActiveFloat32ToFrame(
+              activeOut,
+              activeW,
+              activeH,
+              activeBounds,
+              width,
+              height,
+            );
+          } else if (inferW !== width || inferH !== height) {
+            rawModelOutput = resizeFloat32Bilinear(curOut, inferW, inferH, width, height);
+          } else {
+            rawModelOutput = curOut;
+          }
         }
         // Depth Anything V3 & MoGe-2 predict positive ray depth z (smaller = closer); convert
         // to physically proportional optical disparity (1/z) with asymmetric floorZ damping.
@@ -685,6 +737,7 @@ async function runDepthInference(
           motionAdaptive: isVideo,
           spatialSmooth: isVideo,
           rgb: curRgb,
+          activeBounds: activeBounds.hasBars ? activeBounds : undefined,
           floorZ: floorState.outFloorZ,
           outDepthU8: isVideo ? outReuse?.u8 : undefined,
           outDepth16: isVideo ? outReuse?.u16 : undefined,

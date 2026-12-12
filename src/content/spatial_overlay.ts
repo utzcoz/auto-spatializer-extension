@@ -93,6 +93,8 @@ export class SpatialOverlay {
   private srInFlight = false;
   private disposed = false;
   private inFlight = false;
+  private pendingVideoDepthPump = false;
+  private pendingDepthPumpTimer: number | null = null;
   private hasDepthResult = false;
   private hasTuned = false;
   private videoFrameHandle: number | null = null;
@@ -1374,7 +1376,16 @@ export class SpatialOverlay {
     void direction;
   }
 
+  private clearPendingDepthPump(): void {
+    this.pendingVideoDepthPump = false;
+    if (this.pendingDepthPumpTimer !== null) {
+      clearTimeout(this.pendingDepthPumpTimer);
+      this.pendingDepthPumpTimer = null;
+    }
+  }
+
   private cancelVideoFrameLoop(): void {
+    this.clearPendingDepthPump();
     if (this.videoFrameHandle !== null && this.frameSource.element instanceof HTMLVideoElement) {
       const video = this.frameSource.element as HTMLVideoElement & {
         cancelVideoFrameCallback?: (id: number) => void;
@@ -1404,9 +1415,12 @@ export class SpatialOverlay {
     const elapsedSinceDone =
       this.lastDepthCompletedAt > 0 ? now - this.lastDepthCompletedAt : now - this.lastDepthSentAt;
     if (!this.inFlight && elapsedSinceDone >= minGapMs) {
+      this.clearPendingDepthPump();
       this.lastDepthSentAt = now;
       const maxDim = VIDEO_RESOLUTION_MAX_DIM[this.settings.videoResolution];
       void this.runSingleDepthStep(maxDim, true);
+    } else {
+      this.pendingVideoDepthPump = true;
     }
   }
 
@@ -1483,6 +1497,9 @@ export class SpatialOverlay {
 
   private onWatchedVideoPause = (): void => {
     const video = this.watchedVideoEl;
+    if (video && !this.disposed && this.frameSource.isVideo && !this.renderer.isInXr && !video.ended) {
+      this.maybePumpLiveVideoDepth();
+    }
     if (!video || this.disposed || this.userPausedVideo || video.ended || !this.wasVideoPlayingBeforeXr) {
       return;
     }
@@ -1499,10 +1516,13 @@ export class SpatialOverlay {
     this.watchedVideoEndedAtMs = 0;
     this.clearAiSuperResTexture();
     this.renderer.resetDepthState();
+    this.frameSource.invalidateDepthCapture();
     void chrome.runtime.sendMessage({ type: 'RELEASE_SESSION', sessionId: this.sessionId }).catch(() => {});
     this.lastDepthSentAt = 0;
     this.lastDepthCompletedAt = 0;
     this.inFlight = false;
+    this.clearPendingDepthPump();
+    this.maybePumpLiveVideoDepth();
   };
 
   private detachWatchedVideoListeners(): void {
@@ -1544,6 +1564,7 @@ export class SpatialOverlay {
     this.lastDepthSentAt = 0;
     this.lastDepthCompletedAt = 0;
     this.inFlight = false;
+    this.clearPendingDepthPump();
     this.hasTuned = false;
     this.syncVideoPlaybackUi(this.videoController.getState());
     if (!this.userPausedVideo) {
@@ -1672,6 +1693,7 @@ export class SpatialOverlay {
     this.lastDepthSentAt = 0;
     this.lastDepthCompletedAt = 0;
     this.inFlight = false;
+    this.clearPendingDepthPump();
     this.hasTuned = false;
     if (this.frameSource.isVideo) {
       this.startVideoDepthLoop(nextVideo);
@@ -1910,6 +1932,21 @@ export class SpatialOverlay {
     } finally {
       this.inFlight = false;
       this.lastDepthCompletedAt = performance.now();
+      if (
+        isVideo &&
+        !this.disposed &&
+        !this.renderer.isInXr &&
+        this.pendingVideoDepthPump &&
+        this.pendingDepthPumpTimer === null
+      ) {
+        const delayMs = Math.max(8, Math.min(24, Math.round(this.lastDepthInferenceMs * 0.18)));
+        this.pendingDepthPumpTimer = window.setTimeout(() => {
+          this.pendingDepthPumpTimer = null;
+          if (!this.disposed && this.pendingVideoDepthPump) {
+            this.maybePumpLiveVideoDepth();
+          }
+        }, delayMs);
+      }
     }
   }
 
@@ -2022,6 +2059,7 @@ export class SpatialOverlay {
       return;
     }
     this.disposed = true;
+    this.clearPendingDepthPump();
     if (this.pendingResumeClearTimer !== null) {
       clearTimeout(this.pendingResumeClearTimer);
       this.pendingResumeClearTimer = null;

@@ -5,6 +5,8 @@ import {
   computeModelDimensions,
   computeRgbSceneStats,
   convertLinearDepthToDisparity,
+  cropRgbU8,
+  detectLetterboxBounds,
   estimateGlobalPanShift,
   extractLumaU8,
   extractRgbU8,
@@ -16,6 +18,8 @@ import {
   rgbaToNchwFloat32,
   rgbaToNchwUnitFloat32,
   rgbU8ToRgbaClamped,
+  scatterActiveFloat32ToFrame,
+  stabilizeSubtitleDepthInPlace,
   uint8ToBase64,
   unpackDepth16ToFloat32,
 } from '../src/shared/depth_preprocess';
@@ -510,5 +514,139 @@ describe('base64 and raw RGB transport helpers', () => {
     expect(r2.depth16).toBe(outDepth16);
     expect(r2.nextState.smoothed).toBe(outSmoothedB);
     expect(r2.nextState.rgb).toBe(outRgbB);
+  });
+
+  it('detects letterbox/pillarbox bars while rejecting full-black fades, and pins bars safely', () => {
+    const w = 40;
+    const h = 24;
+    const lbRgb = new Uint8Array(w * h * 3);
+    for (let y = 4; y < 20; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 3;
+        lbRgb[o] = 90;
+        lbRgb[o + 1] = 130;
+        lbRgb[o + 2] = 80;
+      }
+    }
+    const lb = detectLetterboxBounds(lbRgb, w, h);
+    expect(lb).toEqual({ left: 0, top: 4, right: 40, bottom: 20, hasBars: true });
+
+    const cropped = cropRgbU8(lbRgb, w, lb.left, lb.top, lb.right - lb.left, lb.bottom - lb.top);
+    expect(cropped.length).toBe(40 * 16 * 3);
+    expect(cropped[0]).toBe(90);
+
+    const pbRgb = new Uint8Array(w * h * 3);
+    for (let y = 0; y < h; y++) {
+      for (let x = 6; x < 34; x++) {
+        const o = (y * w + x) * 3;
+        pbRgb[o] = 110;
+        pbRgb[o + 1] = 110;
+        pbRgb[o + 2] = 110;
+      }
+    }
+    expect(detectLetterboxBounds(pbRgb, w, h)).toEqual({
+      left: 6,
+      top: 0,
+      right: 34,
+      bottom: 24,
+      hasBars: true,
+    });
+
+    const fullRgb = new Uint8Array(w * h * 3).fill(120);
+    expect(detectLetterboxBounds(fullRgb, w, h).hasBars).toBe(false);
+
+    // Pure-black transition frame must NOT be misclassified as letterbox bars.
+    const blackRgb = new Uint8Array(w * h * 3);
+    expect(detectLetterboxBounds(blackRgb, w, h).hasBars).toBe(false);
+
+    // Active-picture depth scatter + normalizeDepthMap isolates active range and pins bars to 128.
+    const activeD = new Float32Array(40 * 16).fill(10);
+    for (let y = 2; y < 14; y++) {
+      for (let x = 15; x < 25; x++) activeD[y * 40 + x] = 60;
+    }
+    const scattered = scatterActiveFloat32ToFrame(activeD, 40, 16, lb, w, h);
+    // Inject extreme fake near spikes inside top & bottom black bars that would crush active range.
+    scattered.fill(500, 0, 4 * w);
+    scattered.fill(500, 20 * w, h * w);
+    const norm = normalizeDepthMap(scattered, w, h, null, 0, {
+      enhanceSubjects: false,
+      activeBounds: lb,
+    });
+    expect(norm.depthU8[1 * w + 20]).toBe(norm.depthU8[4 * w + 20]);
+    expect(norm.depthU8[22 * w + 20]).toBe(norm.depthU8[19 * w + 20]);
+    expect(norm.depthU8[10 * w + 20]).toBeGreaterThan(240);
+    expect(norm.depthU8[10 * w + 2]).toBeLessThan(15);
+  });
+
+  it('flattens black-outlined subtitles to one rigid plane while ignoring normal frames', () => {
+    const w = 80;
+    const h = 40;
+    const buf = new Float32Array(w * h);
+    const rgb = new Uint8Array(w * h * 3);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        buf[y * w + x] = x < 40 ? 0.15 : 0.85;
+        const o = (y * w + x) * 3;
+        rgb[o] = 70;
+        rgb[o + 1] = 90;
+        rgb[o + 2] = 65;
+      }
+    }
+    const normalBefore = new Float32Array(buf);
+    const noText = stabilizeSubtitleDepthInPlace(buf, w, h, rgb);
+    expect(noText).toBeUndefined();
+    expect(buf[34 * w + 20]).toBeCloseTo(normalBefore[34 * w + 20], 5);
+
+    // Paint centered 2px white glyph strokes with 2px black outlines across x in [16..64], y in [32..35].
+    for (let y = 32; y <= 35; y++) {
+      for (let x = 15; x <= 65; x++) {
+        const o = (y * w + x) * 3;
+        const isOutline = ((x - 15) & 2) === 0;
+        const v = isOutline ? 10 : 240;
+        rgb[o] = v;
+        rgb[o + 1] = v;
+        rgb[o + 2] = v;
+      }
+    }
+    const subDepth = stabilizeSubtitleDepthInPlace(buf, w, h, rgb);
+    expect(subDepth).toBeDefined();
+    const rowVals = Array.from({ length: 48 }, (_, k) => buf[33 * w + 16 + k]);
+    const meanVal = rowVals.reduce((a, b) => a + b, 0) / rowVals.length;
+    const variance = rowVals.reduce((a, b) => a + (b - meanVal) ** 2, 0) / rowVals.length;
+    expect(Math.sqrt(variance)).toBeLessThan(0.01);
+    expect(meanVal).toBeGreaterThanOrEqual(0.55);
+    expect(meanVal).toBeLessThanOrEqual(0.66);
+  });
+
+  it('snaps disocclusion wakes immediately on moderate RGB motion when depth drops sharply', () => {
+    const w = 10;
+    const h = 10;
+    const n = w * h;
+    const d1 = new Float32Array(n).fill(0);
+    for (let i = 50; i < n; i++) d1[i] = 100;
+    d1[1] = 100; // dark subject initially occludes pixel 1
+    const rgb1 = new Uint8Array(n * 3).fill(60);
+    rgb1[3] = 52;
+    rgb1[4] = 52;
+    rgb1[5] = 52;
+    const r1 = normalizeDepthMap(d1, w, h, null, 0.25, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      rgb: rgb1,
+    });
+
+    // Dark subject vacates pixel 1 over dark-ish background (|ΔRGB| = 8, depth drops from 1.0 -> 0.0).
+    const d2 = new Float32Array(n).fill(0);
+    for (let i = 50; i < n; i++) d2[i] = 100;
+    const rgb2 = new Uint8Array(rgb1);
+    rgb2[3] = 60;
+    rgb2[4] = 60;
+    rgb2[5] = 60;
+    const r2 = normalizeDepthMap(d2, w, h, r1.nextState, 0.25, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      rgb: rgb2,
+    });
+    expect(r2.nextState.smoothed[1]).toBe(0);
   });
 });

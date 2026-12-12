@@ -5626,11 +5626,11 @@ export class SpatialRenderer {
       this.lastXrViewerYaw !== null &&
       !isZeroIdentityPose &&
       dtMs > 0 &&
-      dtMs <= 3000
+      dtMs <= 6000
     ) {
       // Direct non-blurring OpenXR runtime recenter (e.g. holding the controller System/Menu
       // button): viewer pose teleports back onto the local-floor origin in a single XR frame
-      // (tolerating up to 3s xrWaitFrame hold during a runtime recenter countdown ring).
+      // (tolerating up to 6s xrWaitFrame hold during a runtime recenter countdown ring).
       const snappedToOrigin = Math.hypot(curPos.x, curPos.z) < 0.25 && Math.abs(curAnchor.yaw) < 0.16;
       if (snappedToOrigin) {
         const rawDiff = curAnchor.yaw - this.lastXrViewerYaw;

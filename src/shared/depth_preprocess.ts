@@ -41,6 +41,14 @@ for (let i = 0; i < INV_BILAT_LUT_SIZE; i++) {
   INV_BILAT_LUT[i] = 1 / (2 + i / INV_BILAT_LUT_SCALE);
 }
 
+export interface ActivePictureBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  hasBars: boolean;
+}
+
 export interface LinearDepthFloorState {
   prevFloorZ?: number;
   skipDamping?: boolean;
@@ -106,6 +114,131 @@ export function computeRgbSceneStats(curRgb: Uint8Array, prevRgb: Uint8Array): R
     meanDiff: n > 0 ? sum / (n * 255) : 0,
     changedFrac: n > 0 ? changed / n : 0,
   };
+}
+
+function isDarkBarRow(rgb: Uint8Array, width: number, y: number): boolean {
+  let dark = 0;
+  const rowBase = y * width * 3;
+  for (let x = 0, o = rowBase; x < width; x++, o += 3) {
+    if (rgb[o] <= 24 && rgb[o + 1] <= 24 && rgb[o + 2] <= 24) {
+      dark++;
+    }
+  }
+  return dark / Math.max(1, width) >= 0.98;
+}
+
+function isDarkBarCol(rgb: Uint8Array, width: number, x: number, top: number, bottom: number): boolean {
+  const span = bottom - top;
+  if (span <= 0) return false;
+  let dark = 0;
+  const stride = width * 3;
+  for (let y = top, o = (top * width + x) * 3; y < bottom; y++, o += stride) {
+    if (rgb[o] <= 24 && rgb[o + 1] <= 24 && rgb[o + 2] <= 24) {
+      dark++;
+    }
+  }
+  return dark / span >= 0.98;
+}
+
+/**
+ * Detects uniform black letterbox (top/bottom) or pillarbox (left/right) framing bars on
+ * packed `width x height` RGB frames while rejecting pure-black fade frames.
+ */
+export function detectLetterboxBounds(rgb: Uint8Array, width: number, height: number): ActivePictureBounds {
+  const full: ActivePictureBounds = { left: 0, top: 0, right: width, bottom: height, hasBars: false };
+  if (width < 16 || height < 16 || rgb.length < width * height * 3) {
+    return full;
+  }
+  let top = 0;
+  while (top < height && isDarkBarRow(rgb, width, top)) {
+    top++;
+  }
+  let bottom = height;
+  while (bottom > top && isDarkBarRow(rgb, width, bottom - 1)) {
+    bottom--;
+  }
+  const minBarY = Math.max(4, Math.floor(height * 0.05));
+  if (top < minBarY && height - bottom < minBarY) {
+    top = 0;
+    bottom = height;
+  }
+  if (bottom - top < height * 0.35) {
+    return full;
+  }
+
+  let left = 0;
+  while (left < width && isDarkBarCol(rgb, width, left, top, bottom)) {
+    left++;
+  }
+  let right = width;
+  while (right > left && isDarkBarCol(rgb, width, right - 1, top, bottom)) {
+    right--;
+  }
+  const minBarX = Math.max(4, Math.floor(width * 0.05));
+  if (left < minBarX && width - right < minBarX) {
+    left = 0;
+    right = width;
+  }
+  if (right - left < width * 0.35) {
+    return full;
+  }
+
+  const hasBars = top > 0 || bottom < height || left > 0 || right < width;
+  return hasBars ? { left, top, right, bottom, hasBars: true } : full;
+}
+
+/** Copies the active-picture crop `[left, top, cropW, cropH)` from packed RGB bytes. */
+export function cropRgbU8(
+  srcRgb: Uint8Array,
+  srcW: number,
+  left: number,
+  top: number,
+  cropW: number,
+  cropH: number,
+  out?: Uint8Array,
+): Uint8Array {
+  const needed = cropW * cropH * 3;
+  const dst = out && out.length === needed ? out : new Uint8Array(needed);
+  const srcStride = srcW * 3;
+  const rowBytes = cropW * 3;
+  const leftBytes = left * 3;
+  for (let y = 0; y < cropH; y++) {
+    const srcOff = (top + y) * srcStride + leftBytes;
+    dst.set(srcRgb.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+  }
+  return dst;
+}
+
+/**
+ * Places active-picture depth `(activeW x activeH)` into a full `(fullW x fullH)` buffer,
+ * clamp-filling bar regions with nearest active border depth so downstream disparity conversion
+ * never reads invalid zeros or boundary NaNs.
+ */
+export function scatterActiveFloat32ToFrame(
+  active: Float32Array,
+  activeW: number,
+  activeH: number,
+  bounds: ActivePictureBounds,
+  fullW: number,
+  fullH: number,
+  out?: Float32Array,
+): Float32Array {
+  const needed = fullW * fullH;
+  const dst = out && out.length >= needed ? out.subarray(0, needed) : new Float32Array(needed);
+  const { left, top, right, bottom } = bounds;
+  for (let y = 0; y < fullH; y++) {
+    const sy = y < top ? 0 : y >= bottom ? activeH - 1 : y - top;
+    const srcRow = sy * activeW;
+    const dstRow = y * fullW;
+    if (left > 0) {
+      dst.fill(active[srcRow], dstRow, dstRow + left);
+    }
+    dst.set(active.subarray(srcRow, srcRow + activeW), dstRow + left);
+    if (right < fullW) {
+      dst.fill(active[srcRow + activeW - 1], dstRow + right, dstRow + fullW);
+    }
+  }
+  return dst;
 }
 
 /**
@@ -387,6 +520,7 @@ export interface TemporalDepthState {
   medNorm?: number;
   iqrNorm?: number;
   floorZ?: number;
+  subtitleDepth?: number;
   luma?: Uint8Array;
   rgb?: Uint8Array;
 }
@@ -525,6 +659,8 @@ export interface DepthNormalizeOptions {
   luma?: Uint8Array;
   /** Optional current-frame packed RGB (`0..255`, length = 3*width*height) for hue-aware zero-ghost EMA. */
   rgb?: Uint8Array;
+  /** Optional active-picture bounds excluding black letterbox/pillarbox framing bars. */
+  activeBounds?: ActivePictureBounds;
   /** Optional stabilized V3 linear depth floorZ to persist in nextState. */
   floorZ?: number;
   /** Optional reusable output buffers for zero-allocation steady-state video loops. */
@@ -533,6 +669,211 @@ export interface DepthNormalizeOptions {
   outSmoothed?: Float32Array;
   outRgb?: Uint8Array;
   outLuma?: Uint8Array;
+}
+
+function computeRgbStatsInBounds(
+  curRgb: Uint8Array,
+  prevRgb: Uint8Array,
+  width: number,
+  height: number,
+  bounds?: ActivePictureBounds,
+): RgbSceneStats {
+  if (!bounds?.hasBars) {
+    return computeRgbSceneStats(curRgb, prevRgb);
+  }
+  const activeW = bounds.right - bounds.left;
+  const activeH = bounds.bottom - bounds.top;
+  const activePixels = activeW * activeH;
+  if (activePixels <= 0 || curRgb.length < width * height * 3 || prevRgb.length < width * height * 3) {
+    return computeRgbSceneStats(curRgb, prevRgb);
+  }
+  const step = Math.max(1, Math.round(Math.sqrt(activePixels / 1024)));
+  let sum = 0;
+  let changed = 0;
+  let n = 0;
+  for (let y = bounds.top; y < bounds.bottom; y += step) {
+    const rowBase = y * width;
+    for (let x = bounds.left; x < bounds.right; x += step) {
+      const o = (rowBase + x) * 3;
+      const maxCh = Math.max(
+        Math.abs(curRgb[o] - prevRgb[o]),
+        Math.abs(curRgb[o + 1] - prevRgb[o + 1]),
+        Math.abs(curRgb[o + 2] - prevRgb[o + 2]),
+      );
+      sum += maxCh;
+      if (maxCh > 28) changed++;
+      n++;
+    }
+  }
+  return { meanDiff: n > 0 ? sum / (n * 255) : 0, changedFrac: n > 0 ? changed / n : 0 };
+}
+
+function clampActiveBorderInPlace(
+  buf: Float32Array,
+  width: number,
+  height: number,
+  bounds: ActivePictureBounds,
+): void {
+  const { left, top, right, bottom } = bounds;
+  if (!bounds.hasBars || right <= left || bottom <= top) return;
+  for (let y = top; y < bottom; y++) {
+    const row = y * width;
+    if (left > 0) buf.fill(buf[row + left], row, row + left);
+    if (right < width) buf.fill(buf[row + right - 1], row + right, row + width);
+  }
+  const topSrc = top * width;
+  for (let y = 0; y < top; y++) {
+    buf.set(buf.subarray(topSrc, topSrc + width), y * width);
+  }
+  const botSrc = (bottom - 1) * width;
+  for (let y = bottom; y < height; y++) {
+    buf.set(buf.subarray(botSrc, botSrc + width), y * width);
+  }
+}
+
+/**
+ * Detects centered high-contrast burnt-in subtitle rows inside the bottom 28% of the active
+ * picture and flattens their depth onto a single rigid plane near screen convergence so text
+ * stays sharp, avoids inter-word depth cliffs, and never swims across frames.
+ */
+export function stabilizeSubtitleDepthInPlace(
+  buf: Float32Array,
+  width: number,
+  height: number,
+  rgb: Uint8Array,
+  activeBounds?: ActivePictureBounds,
+  prevSubtitleDepth?: number,
+): number | undefined {
+  if (width < 24 || height < 24 || buf.length < width * height || rgb.length < width * height * 3) {
+    return prevSubtitleDepth;
+  }
+  const left = activeBounds?.hasBars ? activeBounds.left : 0;
+  const top = activeBounds?.hasBars ? activeBounds.top : 0;
+  const right = activeBounds?.hasBars ? activeBounds.right : width;
+  const bottom = activeBounds?.hasBars ? activeBounds.bottom : height;
+  const activeW = right - left;
+  const activeH = bottom - top;
+  if (activeW < 24 || activeH < 24) {
+    return prevSubtitleDepth;
+  }
+  const yStart = Math.floor(top + activeH * 0.72);
+  const yEnd = bottom - 1;
+  const minHits = Math.max(6, Math.floor(activeW * 0.03));
+  const xMinBound = Math.max(left + 2, left);
+  const xMaxBound = Math.min(right - 3, right - 1);
+  const rowRgbStride = width * 3;
+  const nyUpOff = -2 * rowRgbStride;
+  const nyDownOff = 2 * rowRgbStride;
+
+  const detectedRows: { y: number; minX: number; maxX: number }[] = [];
+  for (let y = yStart; y < yEnd; y++) {
+    let hits = 0;
+    let transitions = 0;
+    let prevBright = false;
+    let minX = right;
+    let maxX = left - 1;
+    const rowBase = y * width;
+    const canUp = y - 2 >= top;
+    const canDown = y + 2 < bottom;
+    for (let x = xMinBound; x <= xMaxBound; x += 2) {
+      const o = (rowBase + x) * 3;
+      const r = rgb[o];
+      const g = rgb[o + 1];
+      const b = rgb[o + 2];
+      const hi = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const lo = r < g ? (r < b ? r : b) : g < b ? g : b;
+      const isWhite = lo >= 165 && hi - lo <= 45;
+      const isYellow = r >= 180 && g >= 170 && b <= 110;
+      const isBright = isWhite || isYellow;
+      if (isBright) {
+        const oL1 = o - 3;
+        const oR1 = o + 3;
+        const oL2 = o - 6;
+        const oR2 = o + 6;
+        const oU = o + nyUpOff;
+        const oD = o + nyDownOff;
+        const hasDark =
+          (rgb[oL1] <= 65 && rgb[oL1 + 1] <= 65 && rgb[oL1 + 2] <= 65) ||
+          (rgb[oR1] <= 65 && rgb[oR1 + 1] <= 65 && rgb[oR1 + 2] <= 65) ||
+          (rgb[oL2] <= 65 && rgb[oL2 + 1] <= 65 && rgb[oL2 + 2] <= 65) ||
+          (rgb[oR2] <= 65 && rgb[oR2 + 1] <= 65 && rgb[oR2 + 2] <= 65) ||
+          (canUp && rgb[oU] <= 65 && rgb[oU + 1] <= 65 && rgb[oU + 2] <= 65) ||
+          (canDown && rgb[oD] <= 65 && rgb[oD + 1] <= 65 && rgb[oD + 2] <= 65);
+        if (hasDark) {
+          hits++;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+        }
+      }
+      if (isBright !== prevBright) {
+        transitions++;
+        prevBright = isBright;
+      }
+    }
+    const span = maxX >= minX ? (maxX - minX + 1) / activeW : 0;
+    const centered = minX < left + activeW * 0.45 && maxX > left + activeW * 0.55;
+    if (hits >= minHits && span >= 0.25 && centered && transitions >= 10) {
+      detectedRows.push({ y, minX, maxX });
+    }
+  }
+  if (detectedRows.length === 0) {
+    return prevSubtitleDepth;
+  }
+
+  let bandTop = detectedRows[0].y;
+  let bandBot = detectedRows[0].y;
+  let boxMinX = detectedRows[0].minX;
+  let boxMaxX = detectedRows[0].maxX;
+  for (let i = 1; i < detectedRows.length; i++) {
+    const row = detectedRows[i];
+    if (row.y - bandBot <= 2) {
+      bandBot = row.y;
+      if (row.minX < boxMinX) boxMinX = row.minX;
+      if (row.maxX > boxMaxX) boxMaxX = row.maxX;
+    } else {
+      bandTop = row.y;
+      bandBot = row.y;
+      boxMinX = row.minX;
+      boxMaxX = row.maxX;
+    }
+  }
+
+  const coreTop = Math.max(top, bandTop - 2);
+  const coreBot = Math.min(bottom - 1, bandBot + 2);
+  const featherTop = Math.max(top, coreTop - 2);
+  const featherBot = Math.min(bottom - 1, coreBot + 2);
+  const x0 = Math.max(left, boxMinX - 6);
+  const x1 = Math.min(right - 1, boxMaxX + 6);
+
+  const boxSamples = (x1 - x0 + 1) * (coreBot - coreTop + 1);
+  if (sampleScratch.length < boxSamples) {
+    sampleScratch = new Float32Array(boxSamples);
+  }
+  let sN = 0;
+  for (let y = coreTop; y <= coreBot; y++) {
+    const rOff = y * width;
+    for (let x = x0; x <= x1; x++) {
+      sampleScratch[sN++] = buf[rOff + x];
+    }
+  }
+  const view = sampleScratch.subarray(0, sN);
+  view.sort();
+  const p75 = view[Math.min(sN - 1, Math.floor(sN * 0.75))] ?? 0.58;
+  const rawTarget = p75 > 0.72 ? 0.62 : 0.58;
+  const targetDepth =
+    prevSubtitleDepth !== undefined ? prevSubtitleDepth + (rawTarget - prevSubtitleDepth) * 0.15 : rawTarget;
+
+  for (let y = featherTop; y <= featherBot; y++) {
+    const dist = y < coreTop ? coreTop - y : y > coreBot ? y - coreBot : 0;
+    const w = dist === 0 ? 1.0 : dist === 1 ? 0.65 : 0.33;
+    const oneMinusW = 1 - w;
+    const rOff = y * width;
+    for (let x = x0; x <= x1; x++) {
+      const idx = rOff + x;
+      buf[idx] = w === 1.0 ? targetDepth : buf[idx] * oneMinusW + targetDepth * w;
+    }
+  }
+  return targetDepth;
 }
 
 /**
@@ -823,15 +1164,41 @@ export function normalizeDepthMap(
     throw new Error(`Expected ${count} depth samples, got ${rawDepth.length}`);
   }
 
-  // Sample <=1024 strided values into a reusable typed scratch buffer for fast native sort (~0.04ms).
-  const sampleStride = Math.max(1, (count / 1024) | 0);
-  const sampleCount = Math.ceil(count / sampleStride);
-  if (sampleScratch.length < sampleCount) {
-    sampleScratch = new Float32Array(sampleCount);
-  }
-  for (let i = 0, s = 0; i < count; i += sampleStride, s++) {
-    const val = rawDepth[i];
-    sampleScratch[s] = Number.isFinite(val) ? val : 0;
+  const activeBounds = options?.activeBounds;
+  const hasBars = Boolean(activeBounds?.hasBars);
+  const actL = hasBars ? activeBounds!.left : 0;
+  const actT = hasBars ? activeBounds!.top : 0;
+  const actR = hasBars ? activeBounds!.right : width;
+  const actB = hasBars ? activeBounds!.bottom : height;
+  const actW = actR - actL;
+  const actH = actB - actT;
+
+  // Sample <=1024 strided values (inside activeBounds when letterboxed) into a reusable typed scratch buffer.
+  let sampleCount = 0;
+  if (hasBars && actW > 0 && actH > 0) {
+    const activePixels = actW * actH;
+    const step = Math.max(1, Math.round(Math.sqrt(activePixels / 1024)));
+    const maxNeeded = Math.ceil(actW / step) * Math.ceil(actH / step);
+    if (sampleScratch.length < maxNeeded) {
+      sampleScratch = new Float32Array(maxNeeded);
+    }
+    for (let y = actT; y < actB; y += step) {
+      const rowBase = y * width;
+      for (let x = actL; x < actR; x += step) {
+        const val = rawDepth[rowBase + x];
+        sampleScratch[sampleCount++] = Number.isFinite(val) ? val : 0;
+      }
+    }
+  } else {
+    const sampleStride = Math.max(1, (count / 1024) | 0);
+    sampleCount = Math.ceil(count / sampleStride);
+    if (sampleScratch.length < sampleCount) {
+      sampleScratch = new Float32Array(sampleCount);
+    }
+    for (let i = 0, s = 0; i < count; i += sampleStride, s++) {
+      const val = rawDepth[i];
+      sampleScratch[s] = Number.isFinite(val) ? val : 0;
+    }
   }
 
   const sampleView = sampleScratch.subarray(0, sampleCount);
@@ -924,36 +1291,60 @@ export function normalizeDepthMap(
     let diffN = 0;
     const lut0 = shapeLut[0];
     const lutEnd = shapeLut[lutScale];
-    for (let i = 0; i < count; i += diffStride) {
-      let curNorm = invCurRange > 0 ? (rawDepth[i] - curLo) * invCurRange : 0.5;
-      if (curNorm < 0) curNorm = 0;
-      else if (curNorm > 1) curNorm = 1;
-      const curShaped = enhanceSubjects
-        ? curNorm <= 0
-          ? lut0
-          : curNorm >= 1
-            ? lutEnd
-            : shapeLut[(curNorm * lutScale + 0.5) | 0]
-        : curNorm;
-      const d = curShaped - prevSmoothedCheck[i];
-      diffSum += d < 0 ? -d : d;
-      diffN++;
+    if (hasBars && actW > 0 && actH > 0) {
+      const diffStep = Math.max(1, Math.round(Math.sqrt((actW * actH) / 512)));
+      for (let y = actT; y < actB; y += diffStep) {
+        const rowBase = y * width;
+        for (let x = actL; x < actR; x += diffStep) {
+          const i = rowBase + x;
+          let curNorm = invCurRange > 0 ? (rawDepth[i] - curLo) * invCurRange : 0.5;
+          if (curNorm < 0) curNorm = 0;
+          else if (curNorm > 1) curNorm = 1;
+          const curShaped = enhanceSubjects
+            ? curNorm <= 0
+              ? lut0
+              : curNorm >= 1
+                ? lutEnd
+                : shapeLut[(curNorm * lutScale + 0.5) | 0]
+            : curNorm;
+          const d = curShaped - prevSmoothedCheck[i];
+          diffSum += d < 0 ? -d : d;
+          diffN++;
+        }
+      }
+    } else {
+      for (let i = 0; i < count; i += diffStride) {
+        let curNorm = invCurRange > 0 ? (rawDepth[i] - curLo) * invCurRange : 0.5;
+        if (curNorm < 0) curNorm = 0;
+        else if (curNorm > 1) curNorm = 1;
+        const curShaped = enhanceSubjects
+          ? curNorm <= 0
+            ? lut0
+            : curNorm >= 1
+              ? lutEnd
+              : shapeLut[(curNorm * lutScale + 0.5) | 0]
+          : curNorm;
+        const d = curShaped - prevSmoothedCheck[i];
+        diffSum += d < 0 ? -d : d;
+        diffN++;
+      }
     }
     const sceneDiff = diffN > 0 ? diffSum / diffN : 0;
-    const rgbStats = prevRgb && curRgb ? computeRgbSceneStats(curRgb, prevRgb) : null;
+    const rgbStats =
+      prevRgb && curRgb ? computeRgbStatsInBounds(curRgb, prevRgb, width, height, activeBounds) : null;
     rgbMeanDiff = rgbStats ? rgbStats.meanDiff : 0;
     const lumaDiff = !rgbStats && prevLuma && curLuma ? computeLumaSceneDiff(curLuma, prevLuma) : 0;
     const visualDiff = rgbStats ? rgbStats.meanDiff : lumaDiff;
     const visualChangedFrac = rgbStats ? rgbStats.changedFrac : 0;
-    // When full 3-channel RGB confirms >=78% of the frame is the same static room/shot,
-    // a sudden person/hand entering the frame must NOT trigger a violent 1-frame scene-cut slam.
+    // When full 3-channel RGB confirms >=72% of the active frame is the same static shot,
+    // a fast person/occluder crossing must NOT trigger a violent 1-frame scene-cut slam.
     const visualConfirmsSameShot = Boolean(
-      rgbStats && rgbStats.meanDiff < 0.06 && rgbStats.changedFrac < 0.22,
+      rgbStats && rgbStats.meanDiff < 0.06 && rgbStats.changedFrac < 0.28,
     );
     if (
       (!visualConfirmsSameShot && sceneDiff > 0.22) ||
       visualDiff > 0.14 ||
-      visualChangedFrac > 0.32 ||
+      visualChangedFrac > 0.52 ||
       (visualDiff > 0.085 && sceneDiff > 0.11)
     ) {
       useEma = false;
@@ -961,29 +1352,55 @@ export function normalizeDepthMap(
     } else if (prevState.lo !== undefined && prevState.hi !== undefined) {
       // Video Depth Anything (CVPR 2025) affine scale-shift alignment:
       // On confirmed static-camera shots with RGB, fit a zero-allocation 1D affine alignment
-      // over unchanged-RGB background pixels so approaching/entering foreground subjects cannot
-      // pump or slam the stationary background while still expanding hi cleanly to avoid face clipping.
+      // over unchanged-RGB background pixels inside activeBounds so approaching/entering
+      // foreground subjects cannot pump stationary backgrounds.
       if (visualConfirmsSameShot && prevRgb && curRgb && curRange > 1e-6) {
-        const alignStride = Math.max(1, (count / 256) | 0);
         let nStatic = 0;
         let sumX = 0;
         let sumY = 0;
         let sumXX = 0;
         let sumXY = 0;
-        for (let i = 0; i < count; i += alignStride) {
-          const o = i * 3;
-          const dr = Math.abs(curRgb[o] - prevRgb[o]);
-          const dg = Math.abs(curRgb[o + 1] - prevRgb[o + 1]);
-          const db = Math.abs(curRgb[o + 2] - prevRgb[o + 2]);
-          if (dr < 12 && dg < 12 && db < 12) {
-            const yPrev = prevSmoothedCheck[i];
-            if (yPrev < 0.995) {
-              const xCur = rawDepth[i];
-              sumX += xCur;
-              sumY += yPrev;
-              sumXX += xCur * xCur;
-              sumXY += xCur * yPrev;
-              nStatic++;
+        if (hasBars && actW > 0 && actH > 0) {
+          const alignStep = Math.max(1, Math.round(Math.sqrt((actW * actH) / 256)));
+          for (let y = actT; y < actB; y += alignStep) {
+            const rowBase = y * width;
+            for (let x = actL; x < actR; x += alignStep) {
+              const i = rowBase + x;
+              const o = i * 3;
+              if (
+                Math.abs(curRgb[o] - prevRgb[o]) < 12 &&
+                Math.abs(curRgb[o + 1] - prevRgb[o + 1]) < 12 &&
+                Math.abs(curRgb[o + 2] - prevRgb[o + 2]) < 12
+              ) {
+                const yPrev = prevSmoothedCheck[i];
+                if (yPrev < 0.995) {
+                  const xCur = rawDepth[i];
+                  sumX += xCur;
+                  sumY += yPrev;
+                  sumXX += xCur * xCur;
+                  sumXY += xCur * yPrev;
+                  nStatic++;
+                }
+              }
+            }
+          }
+        } else {
+          const alignStride = Math.max(1, (count / 256) | 0);
+          for (let i = 0; i < count; i += alignStride) {
+            const o = i * 3;
+            const dr = Math.abs(curRgb[o] - prevRgb[o]);
+            const dg = Math.abs(curRgb[o + 1] - prevRgb[o + 1]);
+            const db = Math.abs(curRgb[o + 2] - prevRgb[o + 2]);
+            if (dr < 12 && dg < 12 && db < 12) {
+              const yPrev = prevSmoothedCheck[i];
+              if (yPrev < 0.995) {
+                const xCur = rawDepth[i];
+                sumX += xCur;
+                sumY += yPrev;
+                sumXX += xCur * xCur;
+                sumXY += xCur * yPrev;
+                nStatic++;
+              }
             }
           }
         }
@@ -1039,20 +1456,10 @@ export function normalizeDepthMap(
     if (prevSmoothed) {
       const flatNew = emaAlpha * 0.5;
       for (let i = 0; i < count; i++) {
-        const v = flatNew + keep * prevSmoothed[i];
-        smoothed[i] = v;
-        const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
-        depthU8[i] = q16 >> 8;
-        depth16[i * 2] = q16 >> 8;
-        depth16[i * 2 + 1] = q16 & 0xff;
+        smoothed[i] = flatNew + keep * prevSmoothed[i];
       }
     } else {
       smoothed.fill(0.5);
-      depthU8.fill(128);
-      for (let i = 0; i < count; i++) {
-        depth16[i * 2] = 128;
-        depth16[i * 2 + 1] = 0;
-      }
     }
   } else {
     const invRange = 1 / range;
@@ -1087,6 +1494,10 @@ export function normalizeDepthMap(
       }
     }
 
+    if (hasBars && activeBounds) {
+      clampActiveBorderInPlace(frameBuf, width, height, activeBounds);
+    }
+
     if (spatialSmooth && width >= 3 && height >= 3) {
       smoothNormalizedDepthInPlace(frameBuf, width, height, curRgb);
     }
@@ -1112,16 +1523,11 @@ export function normalizeDepthMap(
       const mildAlpha = Math.max(0.05, emaAlpha * 0.25);
 
       if (!hasPan && !motionAdaptive) {
-        for (let i = 0, b = 0; i < count; i++, b += 2) {
-          const blended = emaAlpha * frameBuf[i] + keep * prevSrc[i];
-          smoothed[i] = blended;
-          const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
-          depthU8[i] = q16 >> 8;
-          depth16[b] = q16 >> 8;
-          depth16[b + 1] = q16 & 0xff;
+        for (let i = 0; i < count; i++) {
+          smoothed[i] = emaAlpha * frameBuf[i] + keep * prevSrc[i];
         }
       } else if (!hasPan && activePrevRgb && curRgb) {
-        for (let i = 0, b = 0, o = 0; i < count; i++, b += 2, o += 3) {
+        for (let i = 0, o = 0; i < count; i++, o += 3) {
           const shaped = frameBuf[i];
           const prevVal = prevSrc[i];
           const dr = curRgb[o] - activePrevRgb[o];
@@ -1131,11 +1537,12 @@ export function normalizeDepthMap(
           const adg = dg < 0 ? -dg : dg;
           const adb = db < 0 ? -db : db;
           const rgbDelta = adr > adg ? (adr > adb ? adr : adb) : adg > adb ? adg : adb;
+          const depthDrop = prevVal - shaped;
+          const delta = depthDrop >= 0 ? depthDrop : -depthDrop;
           let blended: number;
-          if (rgbDelta >= 13) {
+          if (rgbDelta >= 13 || (depthDrop >= 0.11 && rgbDelta >= 6) || (delta >= 0.15 && rgbDelta >= 5)) {
             blended = shaped;
           } else {
-            const delta = shaped > prevVal ? shaped - prevVal : prevVal - shaped;
             let alpha: number;
             if (delta <= 0.028) {
               alpha = staticAlpha;
@@ -1156,14 +1563,9 @@ export function normalizeDepthMap(
             blended = alpha * shaped + (1 - alpha) * prevVal;
           }
           smoothed[i] = blended;
-          const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
-          const hi8 = q16 >> 8;
-          depthU8[i] = hi8;
-          depth16[b] = hi8;
-          depth16[b + 1] = q16 & 0xff;
         }
       } else {
-        for (let i = 0, b = 0; i < count; i++, b += 2) {
+        for (let i = 0; i < count; i++) {
           const shaped = frameBuf[i];
           let prevIdx = i;
           let outOfPanBounds = false;
@@ -1181,7 +1583,8 @@ export function normalizeDepthMap(
           const prevVal = prevSrc[prevIdx];
           let alpha = outOfPanBounds ? 1.0 : emaAlpha;
           if (motionAdaptive && !outOfPanBounds) {
-            const delta = shaped > prevVal ? shaped - prevVal : prevVal - shaped;
+            const depthDrop = prevVal - shaped;
+            const delta = depthDrop >= 0 ? depthDrop : -depthDrop;
             if (delta <= 0.028) {
               alpha = staticAlpha;
             } else if (delta <= 0.052) {
@@ -1201,7 +1604,11 @@ export function normalizeDepthMap(
               const adg = Math.abs(curRgb[o + 1] - activePrevRgb[op + 1]);
               const adb = Math.abs(curRgb[o + 2] - activePrevRgb[op + 2]);
               const rgbDelta = adr > adg ? (adr > adb ? adr : adb) : adg > adb ? adg : adb;
-              if (rgbDelta >= 13) {
+              if (
+                rgbDelta >= 13 ||
+                (depthDrop >= 0.11 && rgbDelta >= 6) ||
+                (delta >= 0.15 && rgbDelta >= 5)
+              ) {
                 alpha = 1.0;
               } else if (rgbDelta >= 7) {
                 const motionAlpha = 0.68 + ((rgbDelta - 7) / 6) * 0.32;
@@ -1221,24 +1628,35 @@ export function normalizeDepthMap(
               }
             }
           }
-          const blended = alpha * shaped + (1 - alpha) * prevVal;
-          smoothed[i] = blended;
-          const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
-          depthU8[i] = q16 >> 8;
-          depth16[b] = q16 >> 8;
-          depth16[b + 1] = q16 & 0xff;
+          smoothed[i] = alpha * shaped + (1 - alpha) * prevVal;
         }
       }
     } else {
-      for (let i = 0, b = 0; i < count; i++, b += 2) {
-        const shaped = frameBuf[i];
-        smoothed[i] = shaped;
-        const q16 = shaped <= 0 ? 0 : shaped >= 1 ? 65535 : (shaped * 65535 + 0.5) | 0;
-        depthU8[i] = q16 >> 8;
-        depth16[b] = q16 >> 8;
-        depth16[b + 1] = q16 & 0xff;
-      }
+      smoothed.set(frameBuf);
     }
+  }
+
+  let subtitleDepth: number | undefined;
+  if (curRgb) {
+    subtitleDepth = stabilizeSubtitleDepthInPlace(
+      smoothed,
+      width,
+      height,
+      curRgb,
+      activeBounds,
+      useEma ? prevState?.subtitleDepth : undefined,
+    );
+  }
+  if (hasBars && activeBounds) {
+    clampActiveBorderInPlace(smoothed, width, height, activeBounds);
+  }
+  for (let i = 0, b = 0; i < count; i++, b += 2) {
+    const v = smoothed[i];
+    const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
+    const hi8 = q16 >> 8;
+    depthU8[i] = hi8;
+    depth16[b] = hi8;
+    depth16[b + 1] = q16 & 0xff;
   }
 
   let nextLuma: Uint8Array | undefined;
@@ -1273,6 +1691,7 @@ export function normalizeDepthMap(
       medNorm,
       iqrNorm,
       floorZ: options?.floorZ ?? prevState?.floorZ,
+      subtitleDepth,
       luma: nextLuma,
       rgb: nextRgb,
     },
