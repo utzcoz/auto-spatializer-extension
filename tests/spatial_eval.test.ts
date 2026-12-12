@@ -43,6 +43,7 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(antiWave.metrics.rigidHeadParallaxDeg).toBeGreaterThanOrEqual(1.5);
     expect(antiWave.metrics.staticBackgroundJitterU8).toBeLessThan(1.5);
     expect(antiWave.metrics.bgQuantilePumpDriftU8).toBeLessThanOrEqual(8.0);
+    expect(antiWave.metrics.enteringSubjectFalseCuts).toBe(0);
     expect(antiWave.metrics.temporalGradientError).toBeLessThan(0.003);
     expect(antiWave.metrics.temporalAlignmentError).toBeLessThan(0.006);
     expect(antiWave.metrics.sceneCutFirstFrameConvergence).toBeGreaterThanOrEqual(0.8);
@@ -80,10 +81,16 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(aa.passed).toBe(true);
     expect(aa.metrics.smoothFaceAlpha).toBeGreaterThanOrEqual(0.99);
     expect(aa.metrics.cliffStretchAlpha).toBeLessThanOrEqual(0.02);
+    expect(aa.metrics.fgOverMidgroundAlpha).toBeLessThanOrEqual(0.02);
+    expect(aa.metrics.plungeStretchAlpha).toBeLessThanOrEqual(0.02);
     expect(aa.metrics.outerCliffTriangleAlpha).toBeLessThanOrEqual(0.01);
     expect(aa.metrics.confettiIslandAlpha).toBeLessThanOrEqual(0.05);
     expect(aa.metrics.maxSinglePixelAlphaStep).toBeLessThanOrEqual(0.62);
     expect(aa.metrics.intermediateAaSamples).toBeGreaterThanOrEqual(2);
+    expect(aa.metrics.inpaintFgBleedFrac).toBeLessThanOrEqual(0.01);
+    expect(aa.metrics.inpaintBgMaeU8).toBeLessThanOrEqual(5.0);
+    expect(aa.metrics.inpaintSeamU8).toBeLessThanOrEqual(4.0);
+    expect(aa.metrics.inpaintOnionBandingStepU8).toBeLessThanOrEqual(4.0);
 
     // 8. 480p -> 720p/1080p upscaling quality, strict anti-ringing & low-end SGSR fidelity
     const up = report.categories.videoUpscalingQuality;

@@ -17,6 +17,7 @@ import {
   applyGpuEasuRcasFilter,
   applyGpuFsr2PassFilter,
   applyLowEndSinglePassSgsrFilter,
+  BG_INPAINT_CONSTANTS,
   computeContinuousTransitionStart,
   computeJacobianUvDepthSlope,
   computeLayer1VertexDepth,
@@ -25,11 +26,17 @@ import {
   computeRcasLobe,
   computeRgssSilhouetteCoverage,
   computeTwoLayerStretchAlpha,
+  evalFgMemberAlphaTs,
+  evalOuterCliffAlphaTs,
   evaluateDepthTransitionEase,
   fitButtonLayout,
   isStretchedOuterCliffTriangle,
+  SILHOUETTE_FRAG_CONSTANTS,
+  SPATIAL_BG_INPAINT_FRAG_SOURCE,
+  SPATIAL_SCREEN_FRAG_SOURCE,
   SPATIAL_SCREEN_VERT_SOURCE,
   shouldAcceptCliffNeighbor,
+  simulateBgInpaint2Pass,
 } from './spatial_renderer';
 import { DEFAULT_SETTINGS } from './storage';
 import {
@@ -92,6 +99,7 @@ export interface SpatializerEvaluationReport {
       rigidHeadParallaxDeg: number;
       staticBackgroundJitterU8: number;
       bgQuantilePumpDriftU8: number;
+      enteringSubjectFalseCuts: number;
       temporalGradientError: number;
       temporalAlignmentError: number;
       silhouetteEdgeRetention: number;
@@ -126,10 +134,16 @@ export interface SpatializerEvaluationReport {
     silhouetteAntiAliasing: EvalCategoryResult<{
       smoothFaceAlpha: number;
       cliffStretchAlpha: number;
+      fgOverMidgroundAlpha: number;
+      plungeStretchAlpha: number;
       outerCliffTriangleAlpha: number;
       confettiIslandAlpha: number;
       maxSinglePixelAlphaStep: number;
       intermediateAaSamples: number;
+      inpaintFgBleedFrac: number;
+      inpaintBgMaeU8: number;
+      inpaintSeamU8: number;
+      inpaintOnionBandingStepU8: number;
     }>;
     videoUpscalingQuality: EvalCategoryResult<{
       psnr720DeltaDb: number;
@@ -640,34 +654,45 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   // Pixel (2, 2) flipped from deep background (~15) to foreground (~100)
   const sceneCutFirstFrameConvergence = Number((cutRes.depthU8[2 * w + 2] / 255).toFixed(3));
 
-  // 4. Walking-closer quantile-pumping stability: person area grows 10% -> 40% while
-  //    stationary textured mid-background wall (raw=25, above deep-far corner raw=12) stays fixed.
-  const pw = 48;
-  const ph = 28;
+  // 4. Realistic approaching-subject quantile-pumping stability + entering-subject cut immunity:
+  //    Person grows in BOTH raw disparity (75 -> 135) and area (10% -> 38%) while a stationary
+  //    textured room (static RGB wall=28, mid=20, far=12) stays fixed.
+  const pw = 64;
+  const ph = 36;
   let pumpState: TemporalDepthState | null = null;
   let bgBaseU8 = -1;
   let bgQuantilePumpDriftU8 = 0;
-  for (let f = 0; f < 10; f++) {
+  for (let f = 0; f < 12; f++) {
     const raw = new Float32Array(pw * ph);
-    const radiusX = 6 + f * 1.1;
-    const radiusY = 6 + f * 0.95;
+    const rgb = new Uint8Array(pw * ph * 3);
+    const radiusX = 6 + f * 1.4;
+    const radiusY = 7 + f * 1.2;
+    const fgRaw = 75 + f * 5.5;
     for (let y = 0; y < ph; y++) {
       for (let x = 0; x < pw; x++) {
-        let d = x >= pw - 4 ? 12 : 25;
+        const i = y * pw + x;
+        let d = x >= pw - 5 ? 12 : x < 24 ? 28 : 20;
+        rgb[i * 3] = x >= pw - 5 ? 200 : 40;
+        rgb[i * 3 + 1] = 60;
+        rgb[i * 3 + 2] = 90;
         const dx = (x - pw * 0.5) / radiusX;
-        const dy = (y - ph * 0.56) / radiusY;
+        const dy = (y - ph * 0.58) / radiusY;
         if (dx * dx + dy * dy <= 1.0) {
-          d = 92;
+          d = fgRaw + (1 - dx * dx - dy * dy) * 10;
+          rgb[i * 3] = 220;
+          rgb[i * 3 + 1] = 170;
+          rgb[i * 3 + 2] = 130;
         }
-        raw[y * pw + x] = d;
+        raw[i] = d;
       }
     }
     const res = normalizeDepthMap(raw, pw, ph, pumpState, 0.24, {
       enhanceSubjects: true,
       motionAdaptive: true,
       spatialSmooth: true,
+      rgb,
     });
-    const wallU8 = res.depthU8[4 * pw + 4];
+    const wallU8 = res.depthU8[4 * pw + 6];
     if (f === 0) {
       bgBaseU8 = wallU8;
     } else {
@@ -676,6 +701,43 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
     pumpState = res.nextState;
   }
   bgQuantilePumpDriftU8 = Number(bgQuantilePumpDriftU8.toFixed(2));
+
+  // 5. Subject entering an empty room from offscreen must NOT trigger false scene-cut EMA resets.
+  let enterState: TemporalDepthState | null = null;
+  let enteringSubjectFalseCuts = 0;
+  for (let f = 0; f < 10; f++) {
+    const raw = new Float32Array(pw * ph);
+    const rgb = new Uint8Array(pw * ph * 3);
+    for (let y = 0; y < ph; y++) {
+      for (let x = 0; x < pw; x++) {
+        const i = y * pw + x;
+        let d = x >= pw - 5 ? 12 : x < 20 ? 30 : 22;
+        rgb[i * 3] = 40;
+        rgb[i * 3 + 1] = 65;
+        rgb[i * 3 + 2] = 95;
+        if (f >= 4) {
+          const cx = pw - 2 - (f - 4) * 3.5;
+          const dx = (x - cx) / 8;
+          const dy = (y - ph * 0.55) / 11;
+          if (dx * dx + dy * dy <= 1.0) {
+            d = 95;
+            rgb[i * 3] = 230;
+            rgb[i * 3 + 1] = 120;
+            rgb[i * 3 + 2] = 80;
+          }
+        }
+        raw[i] = d;
+      }
+    }
+    const res = normalizeDepthMap(raw, pw, ph, enterState, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb,
+    });
+    if (f >= 1 && res.sceneCut) enteringSubjectFalseCuts++;
+    enterState = res.nextState;
+  }
 
   const issues: string[] = [];
   if (maxHeadMorphErrorMeters > 0.0001) {
@@ -692,6 +754,9 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
       `Background quantile-pumping drift (${bgQuantilePumpDriftU8} u8) > 8.0 during subject approach`,
     );
   }
+  if (enteringSubjectFalseCuts > 0) {
+    issues.push(`${enteringSubjectFalseCuts} false scene-cut reset(s) when subject entered static room`);
+  }
   if (temporalGradientError > 0.015) {
     issues.push(`Temporal Gradient Matching (TGM) error (${temporalGradientError}) > 0.015`);
   }
@@ -707,16 +772,18 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   if (rigidHeadParallaxDeg < 1.5) score -= 15;
   score -= Math.min(25, Math.max(0, staticBackgroundJitterU8 - 1.0) * 6);
   score -= Math.min(20, Math.max(0, bgQuantilePumpDriftU8 - 8.0) * 3);
+  score -= enteringSubjectFalseCuts * 15;
   score -= Math.min(15, Math.max(0, temporalGradientError - 0.006) * 1500);
   if (silhouetteEdgeRetention < 0.72) score -= 20;
   if (sceneCutFirstFrameConvergence < 0.8) score -= 20;
 
   const headroomScore = clampScore(
-    headroomRamp(rigidHeadParallaxDeg, 1.2, 2.5) * 0.25 +
+    headroomRamp(rigidHeadParallaxDeg, 1.2, 2.5) * 0.2 +
       headroomRamp(staticBackgroundJitterU8, 3.0, 0.0) * 0.2 +
       headroomRamp(bgQuantilePumpDriftU8, 12.0, 0.0) * 0.25 +
-      headroomRamp(temporalGradientError, 0.01, 0.0) * 0.15 +
-      headroomRamp(silhouetteEdgeRetention, 0.7, 1.0) * 0.15,
+      headroomRamp(temporalGradientError, 0.01, 0.0) * 0.1 +
+      headroomRamp(silhouetteEdgeRetention, 0.7, 1.0) * 0.15 +
+      (enteringSubjectFalseCuts === 0 ? 10 : 0),
   );
 
   return {
@@ -729,6 +796,7 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
       rigidHeadParallaxDeg,
       staticBackgroundJitterU8,
       bgQuantilePumpDriftU8,
+      enteringSubjectFalseCuts,
       temporalGradientError,
       temporalAlignmentError,
       silhouetteEdgeRetention,
@@ -1164,43 +1232,57 @@ export function evaluateXrMaxResolutionUtilization(): EvalCategories['xrMaxResol
 }
 
 export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAntiAliasing'] {
+  // Test the ACTUAL production SCREEN_FRAG silhouette operators (`evalFgMemberAlphaTs` &
+  // `evalOuterCliffAlphaTs`, sharing constants directly with GLSL) plus 8-tap RGSS and
+  // 2-pass directional `BG_INPAINT_FRAG` background disocclusion inpainting.
   const smoothFaceAlpha = Number(
-    computeRgssSilhouetteCoverage(
-      0.85,
-      0.84,
-      [0.85, 0.84, 0.85, 0.84, 0.85, 0.84, 0.85, 0.84],
-      1.5,
-      0.02,
-      0.01,
+    Math.min(
+      evalFgMemberAlphaTs(0.84, 0.2, 0.85, 0.02, 0.096),
+      computeRgssSilhouetteCoverage(
+        0.85,
+        0.84,
+        [0.85, 0.84, 0.85, 0.84, 0.85, 0.84, 0.85, 0.84],
+        1.5,
+        0.02,
+        0.01,
+      ),
     ).toFixed(4),
   );
+  // Pure background behind a lifted foreground quad (0.85) must vanish cleanly.
   const cliffStretchAlpha = Number(
-    computeRgssSilhouetteCoverage(
-      0.55,
-      0.85,
-      [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
-      112.0,
-      0.45,
-      0.35,
+    Math.max(
+      evalFgMemberAlphaTs(0.18, 0.18, 0.85, 0.65, 0.14),
+      computeRgssSilhouetteCoverage(
+        0.55,
+        0.85,
+        [0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85],
+        112.0,
+        0.45,
+        0.35,
+      ),
     ).toFixed(4),
   );
-  // Regression gate for zero-derivative stretched outer-cliff triangle discard:
-  // MUST discard pure-background outer cliff tips (vIsRealFg=0, vCliffLift>0)
-  // while NEVER tearing interior foreground or genuine silhouette triangles!
-  // Regression gate for wide-subject 8.8% rBg3 boundary interior tear guard:
-  // - Rejects interior chest/face neighbor across rBg3 discontinuity (self=0.80, nbr=0.86, nbrBg=0.15)
-  // - Accepts genuine Ring-1 background vertex (self=0.15, nbr=0.85, nbrBg=0.15)
-  // - Accepts overlapping foreground arm over wide torso (self=0.72, nbr=0.95, nbrBg=0.72)
+  // Foreground-over-midground overhang (mid-depth patron/bookshelf 0.32 over 0.05 far window
+  // behind a lifted 0.80 coat quad): deepDrop must cleanly cut it to ~0 (prevents coat spikes!).
+  const fgOverMidgroundAlpha = Number(evalFgMemberAlphaTs(0.32, 0.05, 0.8, 0.45, 0.12).toFixed(4));
+  // Downward-plunge stretched cliff triangle dragging foreground coat texel (0.85) down to 0.45.
+  const plungeStretchAlpha = Number(evalFgMemberAlphaTs(0.85, 0.15, 0.45, 0.5, 0.12).toFixed(4));
+  // Wide-subject 8.8% rBg2 boundary protection + Ring-1 mid-depth background lifting
+  // (e.g. seated patron/bookshelf d=0.50 beside coat d=0.90 over far window d=0.08 MUST lift
+  // to prevent triangular mesh teeth, while wide-subject interior slope 0.78 beside 0.88 MUST NOT!)
   const wideSubjectInteriorProtected =
     !shouldAcceptCliffNeighbor(0.86, 0.15, 0.8, 0.8) &&
+    !shouldAcceptCliffNeighbor(0.88, 0.1, 0.78, 0.76) &&
     shouldAcceptCliffNeighbor(0.85, 0.15, 0.15, 0.15) &&
-    shouldAcceptCliffNeighbor(0.95, 0.72, 0.72, 0.72);
+    shouldAcceptCliffNeighbor(0.95, 0.72, 0.72, 0.72) &&
+    shouldAcceptCliffNeighbor(0.9, 0.08, 0.5, 0.48);
   const outerTipDiscarded =
     isStretchedOuterCliffTriangle(0.0, 0.01) &&
     isStretchedOuterCliffTriangle(0.0, 0.5) &&
     !isStretchedOuterCliffTriangle(1.0, 0.0) &&
     !isStretchedOuterCliffTriangle(0.5, 0.5) &&
     !isStretchedOuterCliffTriangle(0.0, 0.0) &&
+    evalOuterCliffAlphaTs(0.0, 1.0, 0.85, 0.15) >= 0.99 &&
     wideSubjectInteriorProtected;
   const stretchedCliffUvSlope = computeJacobianUvDepthSlope(
     0.7 / 40,
@@ -1211,7 +1293,13 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
     1 / (180 * 4),
   );
   const outerCliffTriangleAlpha = outerTipDiscarded
-    ? Number(computeTwoLayerStretchAlpha(0.15, 0.15, stretchedCliffUvSlope, 0.0, 0.01).toFixed(4))
+    ? Number(
+        Math.max(
+          evalOuterCliffAlphaTs(0.0, 0.5, 0.85, 0.15),
+          evalOuterCliffAlphaTs(0.0, 0.8, 0.25, 0.15),
+          computeTwoLayerStretchAlpha(0.15, 0.15, stretchedCliffUvSlope, 0.0, 0.01),
+        ).toFixed(4),
+      )
     : 1.0;
   // Isolated 1px foreground confetti speckle surrounded by background sub-samples must vanish.
   const confettiIslandAlpha = Number(
@@ -1226,7 +1314,7 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   );
 
   // Sample a steep 0.85 -> 0.15 person outline (spanning 1.5 display pixels) across 1px steps
-  // and verify fast 4-tap Tent-RGSS sub-pixel coverage produces a silky 2px+ anti-aliased ramp.
+  // and verify sub-pixel coverage produces a silky 2px+ anti-aliased ramp.
   const depthAt = (x: number): number => {
     const t = Math.max(0, Math.min(1, (x - 1.0) / 1.5));
     return 0.85 * (1 - t) + 0.15 * t;
@@ -1255,12 +1343,115 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   }
   maxSinglePixelAlphaStep = Number(maxSinglePixelAlphaStep.toFixed(3));
 
+  // 2-Pass BG_INPAINT_FRAG disocclusion quality audit on a realistic 96x54 foreground-over-midground
+  // scene (red-orange jacket d=0.85 over mid-depth teal wall d=0.38 with far white window d=0.08):
+  // catches both Pass-1 propagation blockage and mid-depth background rejection!
+  const iw = 96;
+  const ih = 54;
+  const inRgb = new Float32Array(iw * ih * 3);
+  const inGR = new Float32Array(iw * ih);
+  const inGB = new Float32Array(iw * ih);
+  const inGA = new Float32Array(iw * ih);
+  for (let y = 0; y < ih; y++) {
+    for (let x = 0; x < iw; x++) {
+      const idx = y * iw + x;
+      const isFg = x >= 20 && x <= 62 && y >= 8 && y <= 50;
+      const isWin = x >= 76;
+      inGR[idx] = isFg ? 0.85 : isWin ? 0.08 : 0.38;
+      inGB[idx] = x >= 46 || isWin ? 0.08 : 0.38;
+      inGA[idx] = isFg ? 1.0 : 0.0;
+      const c = isFg ? [235, 70, 35] : isWin ? [220, 220, 230] : [40, 150, 165];
+      inRgb[idx * 3] = c[0];
+      inRgb[idx * 3 + 1] = c[1];
+      inRgb[idx * 3 + 2] = c[2];
+    }
+  }
+  const inpainted = simulateBgInpaint2Pass(inRgb, inGR, inGB, inGA, iw, ih);
+  let bleedPx = 0;
+  let bgMaeSum = 0;
+  let inpaintN = 0;
+  for (let y = 16; y <= 44; y++) {
+    for (let x = 20; x <= 62; x++) {
+      const idx = (y * iw + x) * 4;
+      const r = inpainted[idx];
+      const g = inpainted[idx + 1];
+      const b = inpainted[idx + 2];
+      const distFg = Math.abs(r - 235) + Math.abs(g - 70) + Math.abs(b - 35);
+      const distBg = Math.abs(r - 40) + Math.abs(g - 150) + Math.abs(b - 165);
+      if (distFg < distBg) bleedPx++;
+      bgMaeSum += distBg / 3;
+      inpaintN++;
+    }
+  }
+  const inpaintFgBleedFrac = Number((bleedPx / Math.max(1, inpaintN)).toFixed(4));
+  const inpaintBgMaeU8 = Number((bgMaeSum / Math.max(1, inpaintN)).toFixed(2));
+
+  // Multi-object background transition test (bright wall -> dark patron -> window): catches
+  // concentric onion-skin stepping bands & outer silhouette seams inside disocclusion strips!
+  const bw = 256;
+  const bh = 32;
+  const bRgb = new Float32Array(bw * bh * 3);
+  const bGR = new Float32Array(bw * bh);
+  const bGB = new Float32Array(bw * bh);
+  const bGA = new Float32Array(bw * bh);
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const idx = y * bw + x;
+      const isFg = x >= 106 && x < 150;
+      let c: [number, number, number];
+      if (isFg) {
+        c = [18, 24, 42];
+        bGR[idx] = 0.88;
+        bGB[idx] = x > 128 ? 0.08 : 0.35;
+        bGA[idx] = 1.0;
+      } else if (x < 106) {
+        c = x < 94 ? [60, 40, 25] : x < 101 ? [240, 210, 150] : [145, 105, 70];
+        bGR[idx] = 0.35;
+        bGB[idx] = 0.35;
+        bGA[idx] = 0.0;
+      } else {
+        c = x < 157 ? [210, 195, 175] : x < 172 ? [45, 65, 95] : [235, 230, 220];
+        bGR[idx] = x < 172 ? 0.38 : 0.08;
+        bGB[idx] = 0.08;
+        bGA[idx] = 0.0;
+      }
+      bRgb[idx * 3] = c[0];
+      bRgb[idx * 3 + 1] = c[1];
+      bRgb[idx * 3 + 2] = c[2];
+    }
+  }
+  const bOut = simulateBgInpaint2Pass(bRgb, bGR, bGB, bGA, bw, bh);
+  const midRow = 16;
+  const seamL = Math.abs(bOut[(midRow * bw + 106) * 4] - bOut[(midRow * bw + 105) * 4]);
+  const seamR = Math.abs(bOut[(midRow * bw + 149) * 4] - bOut[(midRow * bw + 150) * 4]);
+  let maxBandStep = 0;
+  for (let x = 106; x < 119; x++) {
+    maxBandStep = Math.max(
+      maxBandStep,
+      Math.abs(bOut[(midRow * bw + x + 1) * 4] - bOut[(midRow * bw + x) * 4]),
+    );
+  }
+  for (let x = 136; x < 149; x++) {
+    maxBandStep = Math.max(
+      maxBandStep,
+      Math.abs(bOut[(midRow * bw + x + 1) * 4] - bOut[(midRow * bw + x) * 4]),
+    );
+  }
+  const inpaintSeamU8 = Number(Math.max(seamL, seamR).toFixed(2));
+  const inpaintOnionBandingStepU8 = Number(maxBandStep.toFixed(2));
+
   const issues: string[] = [];
   if (smoothFaceAlpha < 0.99) {
     issues.push(`Smooth interior face alpha (${smoothFaceAlpha}) dropped below 0.99`);
   }
   if (cliffStretchAlpha > 0.02) {
     issues.push(`Stretched cliff triangle alpha (${cliffStretchAlpha}) leaked > 0.02`);
+  }
+  if (fgOverMidgroundAlpha > 0.02) {
+    issues.push(`Foreground-over-midground overhang alpha (${fgOverMidgroundAlpha}) leaked > 0.02`);
+  }
+  if (plungeStretchAlpha > 0.02) {
+    issues.push(`Downward-plunge stretched cliff alpha (${plungeStretchAlpha}) leaked > 0.02`);
   }
   if (outerCliffTriangleAlpha > 0.01) {
     issues.push(`Outer stretched cliff tip alpha (${outerCliffTriangleAlpha}) leaked > 0.01`);
@@ -1274,33 +1465,66 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   if (intermediateAaSamples < 2) {
     issues.push(`Too few intermediate sub-pixel AA samples across cliff (${intermediateAaSamples} < 2)`);
   }
+  if (inpaintFgBleedFrac > 0.01) {
+    issues.push(`BG disocclusion inpainting leaked foreground color (${inpaintFgBleedFrac} > 0.01)`);
+  }
+  if (inpaintBgMaeU8 > 5.0) {
+    issues.push(`BG disocclusion inpainting mid-depth accuracy error (${inpaintBgMaeU8} u8 > 5.0)`);
+  }
+  if (inpaintSeamU8 > 4.0) {
+    issues.push(`BG disocclusion boundary seam jump too large (${inpaintSeamU8} u8 > 4.0)`);
+  }
+  if (inpaintOnionBandingStepU8 > 4.0) {
+    issues.push(`BG disocclusion concentric onion-skin banding step (${inpaintOnionBandingStepU8} u8 > 4.0)`);
+  }
 
   let score = 100;
   if (smoothFaceAlpha < 0.99) score -= 25;
-  if (cliffStretchAlpha > 0.02) score -= 25;
-  if (outerCliffTriangleAlpha > 0.01) score -= 35;
+  if (cliffStretchAlpha > 0.02) score -= 20;
+  if (fgOverMidgroundAlpha > 0.02) score -= 25;
+  if (plungeStretchAlpha > 0.02) score -= 20;
+  if (outerCliffTriangleAlpha > 0.01) score -= 30;
   score -= Math.min(25, Math.max(0, confettiIslandAlpha - 0.02) * 120);
   score -= Math.min(25, Math.max(0, maxSinglePixelAlphaStep - 0.55) * 90);
   if (intermediateAaSamples < 2) score -= 25;
+  score -= Math.min(25, inpaintFgBleedFrac * 200);
+  score -= Math.min(25, Math.max(0, inpaintBgMaeU8 - 5.0) * 1.5);
+  score -= Math.min(20, Math.max(0, inpaintSeamU8 - 4.0) * 1.5);
+  score -= Math.min(20, Math.max(0, inpaintOnionBandingStepU8 - 4.0) * 1.5);
 
   const headroomScore = clampScore(
-    headroomRamp(maxSinglePixelAlphaStep, 0.65, 0.35) * 0.4 +
-      headroomRamp(intermediateAaSamples, 1, 4) * 0.25 +
-      (smoothFaceAlpha >= 0.99 && cliffStretchAlpha <= 0.01 && outerCliffTriangleAlpha <= 0.01 ? 35 : 0),
+    headroomRamp(maxSinglePixelAlphaStep, 0.65, 0.35) * 0.25 +
+      headroomRamp(intermediateAaSamples, 1, 4) * 0.15 +
+      headroomRamp(inpaintBgMaeU8, 12.0, 0.0) * 0.2 +
+      headroomRamp(Math.max(inpaintSeamU8, inpaintOnionBandingStepU8), 16.0, 0.0) * 0.15 +
+      (smoothFaceAlpha >= 0.99 &&
+      cliffStretchAlpha <= 0.01 &&
+      fgOverMidgroundAlpha <= 0.01 &&
+      plungeStretchAlpha <= 0.01 &&
+      outerCliffTriangleAlpha <= 0.01 &&
+      inpaintFgBleedFrac <= 0.005
+        ? 25
+        : 0),
   );
 
   return {
-    name: 'Silhouette Sub-Pixel Anti-Aliasing',
+    name: 'Silhouette Sub-Pixel Anti-Aliasing & Disocclusion',
     score: clampScore(score),
     headroomScore,
     passed: issues.length === 0,
     metrics: {
       smoothFaceAlpha,
       cliffStretchAlpha,
+      fgOverMidgroundAlpha,
+      plungeStretchAlpha,
       outerCliffTriangleAlpha,
       confettiIslandAlpha,
       maxSinglePixelAlphaStep,
       intermediateAaSamples,
+      inpaintFgBleedFrac,
+      inpaintBgMaeU8,
+      inpaintSeamU8,
+      inpaintOnionBandingStepU8,
     },
     issues,
   };
@@ -2417,9 +2641,13 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   maxBorderFoldSlope = Number(maxBorderFoldSlope.toFixed(3));
 
   // 6. Layer 1 vertex cliff-lift fidelity: smooth interior foreground slope vs Ring-1 background cliff
-  const smoothSlopeVert = computeLayer1VertexDepth(0.7, 0.45, 0.8);
-  const interiorSlopeFalseLiftError = Number(Math.abs(smoothSlopeVert.rawDepth - 0.7).toFixed(4));
-  const ring1BgVert = computeLayer1VertexDepth(0.25, 0.25, 0.85);
+  //    plus silhouette-border rim coplanar alignment (prevents sawtooth mesh teeth on curved sleeves).
+  const smoothSlopeVert = computeLayer1VertexDepth(0.7, 0.45, 0.8, 0.6);
+  const rimAlignVert = computeLayer1VertexDepth(0.74, 0.15, 0.88, 0.15);
+  const interiorSlopeFalseLiftError = Number(
+    (Math.abs(smoothSlopeVert.rawDepth - 0.7) + Math.abs(rimAlignVert.rawDepth - 0.88)).toFixed(4),
+  );
+  const ring1BgVert = computeLayer1VertexDepth(0.25, 0.25, 0.85, 0.25);
   const ring1BgSupportLift = Number(ring1BgVert.cliffLift.toFixed(3));
 
   // 7. Depth-normalization planar S-curve RMS distortion on a linear ramp (raw 10..90)
@@ -2481,7 +2709,15 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   }
   let meshInvertedTriangleCount = 0;
   const conformalRatios: number[] = [];
-  const auditEyes = [-halfIpd, halfIpd, -0.08, 0.08];
+  // Audit stationary binocular eyes plus horizontal AND diagonal 6DoF head sway (eyeX, eyeY).
+  const auditEyes: Array<[number, number]> = [
+    [-halfIpd, 0],
+    [halfIpd, 0],
+    [-0.08, 0],
+    [0.08, 0],
+    [-0.08, 0.06],
+    [0.08, -0.06],
+  ];
   const evalTri = (i0: number, i1: number, i2: number) => {
     const r0 = refVerts[i0];
     const r1 = refVerts[i1];
@@ -2497,13 +2733,13 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
     const v1 = meshVerts[i1];
     const v2 = meshVerts[i2];
     for (let eIdx = 0; eIdx < auditEyes.length; eIdx++) {
-      const ex = auditEyes[eIdx];
+      const [ex, ey] = auditEyes[eIdx];
       const p0x = (v0.x - ex) / Math.max(0.25, -v0.z);
-      const p0y = v0.y / Math.max(0.25, -v0.z);
+      const p0y = (v0.y - ey) / Math.max(0.25, -v0.z);
       const p1x = (v1.x - ex) / Math.max(0.25, -v1.z);
-      const p1y = v1.y / Math.max(0.25, -v1.z);
+      const p1y = (v1.y - ey) / Math.max(0.25, -v1.z);
       const p2x = (v2.x - ex) / Math.max(0.25, -v2.z);
-      const p2y = v2.y / Math.max(0.25, -v2.z);
+      const p2y = (v2.y - ey) / Math.max(0.25, -v2.z);
       const du1 = p1x - p0x;
       const dv1 = p1y - p0y;
       const du2 = p2x - p0x;
@@ -2598,14 +2834,37 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   presetMatrixMinJSway = Number(presetMatrixMinJSway.toFixed(3));
   presetMatrixMaxVergenceDeg = Number(presetMatrixMaxVergenceDeg.toFixed(3));
 
-  // 10. Single-source-of-truth TS -> GLSL constant parity verification against real SCREEN_VERT
+  // 10. Full 3-shader TS -> GLSL constant parity verification (SCREEN_VERT, SCREEN_FRAG, BG_INPAINT_FRAG)
   const P = SPATIAL_PROJECTION_CONSTANTS;
+  const S = SILHOUETTE_FRAG_CONSTANTS;
+  const BI = BG_INPAINT_CONSTANTS;
   const shaderConstantParity =
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.maxDepthContrast.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.curveMaxBendMeters.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.eyeDropMeters.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.edgeFeatherGuard.toFixed(3)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.maxPopDiopters.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.comfortMaxPopDiopters.toFixed(2)) &&
     SPATIAL_SCREEN_VERT_SOURCE.includes(P.linearGain.toFixed(2)) &&
     SPATIAL_SCREEN_VERT_SOURCE.includes(P.comfortBgGain.toFixed(2)) &&
     SPATIAL_SCREEN_VERT_SOURCE.includes(P.maxRecessDiopters.toFixed(3)) &&
     SPATIAL_SCREEN_VERT_SOURCE.includes(P.comfortMaxRecessDiopters.toFixed(3)) &&
-    SPATIAL_SCREEN_VERT_SOURCE.includes(P.edgeFeatherGuard.toFixed(3));
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.minInvZFrac.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(P.minDepthMeters.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(S.vertexCliffMaxRealFg.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(S.vertexBgLiftCliffMin.toFixed(2)) &&
+    SPATIAL_SCREEN_VERT_SOURCE.includes(S.vertexRimSpanMin.toFixed(2)) &&
+    SPATIAL_SCREEN_FRAG_SOURCE.includes(S.deepDropMin.toFixed(2)) &&
+    SPATIAL_SCREEN_FRAG_SOURCE.includes(S.deepDropMax.toFixed(2)) &&
+    SPATIAL_SCREEN_FRAG_SOURCE.includes(S.plungeMin.toFixed(2)) &&
+    SPATIAL_SCREEN_FRAG_SOURCE.includes(S.flatSupportMin.toFixed(2)) &&
+    SPATIAL_SCREEN_FRAG_SOURCE.includes(S.flatSupportMax.toFixed(3)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.pass0StepScale.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.pass1StepScale.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.softBgDepthFalloff.toFixed(1)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.fillWeightMax.toFixed(4)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.passConfMax.toFixed(4)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.pass1DiffMinAlpha.toFixed(2));
 
   const issues: string[] = [];
   if (disparityNonlinearityRatio > 1.18) {

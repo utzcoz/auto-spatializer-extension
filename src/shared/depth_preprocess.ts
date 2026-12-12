@@ -904,8 +904,8 @@ export function normalizeDepthMap(
     }
   };
 
-  const lo = curLo;
-  const hi = curHi;
+  let lo = curLo;
+  let hi = curHi;
   let medNorm = curMedNorm;
   let iqrNorm = curIqrNorm;
   let rgbMeanDiff = 0;
@@ -945,8 +945,13 @@ export function normalizeDepthMap(
     const lumaDiff = !rgbStats && prevLuma && curLuma ? computeLumaSceneDiff(curLuma, prevLuma) : 0;
     const visualDiff = rgbStats ? rgbStats.meanDiff : lumaDiff;
     const visualChangedFrac = rgbStats ? rgbStats.changedFrac : 0;
+    // When full 3-channel RGB confirms >=78% of the frame is the same static room/shot,
+    // a sudden person/hand entering the frame must NOT trigger a violent 1-frame scene-cut slam.
+    const visualConfirmsSameShot = Boolean(
+      rgbStats && rgbStats.meanDiff < 0.06 && rgbStats.changedFrac < 0.22,
+    );
     if (
-      sceneDiff > 0.22 ||
+      (!visualConfirmsSameShot && sceneDiff > 0.22) ||
       visualDiff > 0.14 ||
       visualChangedFrac > 0.32 ||
       (visualDiff > 0.085 && sceneDiff > 0.11)
@@ -955,9 +960,63 @@ export function normalizeDepthMap(
       sceneCut = true;
     } else if (prevState.lo !== undefined && prevState.hi !== undefined) {
       // Video Depth Anything (CVPR 2025) affine scale-shift alignment:
-      // Normalize each frame with its own robust (curLo, curHi) so global per-frame affine
-      // scale & offset jitter cancels mathematically (0.000 drift), while temporally damping
-      // the scale-invariant histogram shape descriptors (medNorm, iqrNorm).
+      // On confirmed static-camera shots with RGB, fit a zero-allocation 1D affine alignment
+      // over unchanged-RGB background pixels so approaching/entering foreground subjects cannot
+      // pump or slam the stationary background while still expanding hi cleanly to avoid face clipping.
+      if (visualConfirmsSameShot && prevRgb && curRgb && curRange > 1e-6) {
+        const alignStride = Math.max(1, (count / 256) | 0);
+        let nStatic = 0;
+        let sumX = 0;
+        let sumY = 0;
+        let sumXX = 0;
+        let sumXY = 0;
+        for (let i = 0; i < count; i += alignStride) {
+          const o = i * 3;
+          const dr = Math.abs(curRgb[o] - prevRgb[o]);
+          const dg = Math.abs(curRgb[o + 1] - prevRgb[o + 1]);
+          const db = Math.abs(curRgb[o + 2] - prevRgb[o + 2]);
+          if (dr < 12 && dg < 12 && db < 12) {
+            const yPrev = prevSmoothedCheck[i];
+            if (yPrev < 0.995) {
+              const xCur = rawDepth[i];
+              sumX += xCur;
+              sumY += yPrev;
+              sumXX += xCur * xCur;
+              sumXY += xCur * yPrev;
+              nStatic++;
+            }
+          }
+        }
+        if (nStatic >= 32) {
+          const meanX = sumX / nStatic;
+          const meanY = sumY / nStatic;
+          const varX = sumXX / nStatic - meanX * meanX;
+          const covXY = sumXY / nStatic - meanX * meanY;
+          if (varX > curRange * curRange * 0.0005 && covXY > 0) {
+            const s = covXY / varX;
+            const b = meanY - s * meanX;
+            const alignedLo = -b / s;
+            const alignedHi = (1 - b) / s;
+            const alignedRange = alignedHi - alignedLo;
+            if (
+              Number.isFinite(alignedLo) &&
+              Number.isFinite(alignedHi) &&
+              alignedRange > curRange * 0.12 &&
+              alignedRange < curRange * 3.5
+            ) {
+              // Anchor lo strongly to static background, and smoothly open hi toward curHi when
+              // foreground approaches/enters so faces keep full 3D volume without background slam.
+              lo = alignedLo * 0.8 + curLo * 0.2;
+              const hiExpand = curHi > alignedHi ? 0.25 : 0.2;
+              hi = alignedHi * (1 - hiExpand) + curHi * hiExpand;
+              if (hi <= lo + 1e-4) {
+                lo = curLo;
+                hi = curHi;
+              }
+            }
+          }
+        }
+      }
       const shapeAlpha = visualDiff > 0.045 ? 0.42 : sceneDiff < 0.055 ? 0.04 : 0.1;
       medNorm =
         prevState.medNorm !== undefined

@@ -702,9 +702,10 @@ export function computeAdaptiveVideoTransitionMs(inferenceMs: number, sceneCut?:
 /**
  * Exact TypeScript mirror of `SCREEN_VERT`'s wide-subject-safe cliff-neighbor guard.
  * Returns `true` only when neighbor `nbr` is a genuine foreground overhang (`nbrDepth - nbrBg > 0.10`)
- * AND, on `selfDepth - selfBg < 0.08` vertices, `self` sits in the lower half of `nbr`'s cliff
- * (`selfDepth - nbrBg < nbrDepth - selfDepth`). This mathematically eliminates interior body/face
- * tears at the 8.8% `rBg3` background-envelope boundary inside wide close-up subjects.
+ * AND, on `selfDepth - selfBg < 0.08` vertices, `self` sits across a real depth cliff (`drop >= 0.16`,
+ * lifting mid-depth background objects even when a far window lowers `nbrBg`) OR in the lower
+ * two-thirds of `nbr`'s cliff (`selfDepth - nbrBg < drop * 2.0`). This eliminates interior body/face
+ * tears at the 8.8% `rBg3` envelope boundary while lifting 100% of Ring-1 background & mid-depth vertices.
  */
 export function shouldAcceptCliffNeighbor(
   nbrDepth: number,
@@ -715,9 +716,338 @@ export function shouldAcceptCliffNeighbor(
   if (nbrDepth - nbrBg <= 0.1) return false;
   const selfDelta = selfDepth - selfBg;
   if (selfDelta < 0.08) {
-    return selfDepth - nbrBg < nbrDepth - selfDepth;
+    const drop = nbrDepth - selfDepth;
+    return drop >= SILHOUETTE_FRAG_CONSTANTS.vertexBgLiftCliffMin || selfDepth - nbrBg < drop * 2.0;
   }
   return true;
+}
+
+export const SILHOUETTE_FRAG_CONSTANTS = {
+  vertexCliffMaxRealFg: 0.16,
+  vertexBgLiftCliffMin: 0.16,
+  vertexRimSpanMin: 0.24,
+  nearBgMin: 0.04,
+  nearBgMax: 0.18,
+  deepDropMin: 0.14,
+  deepDropMax: 0.28,
+  plungeMin: 0.14,
+  plungeMax: 0.28,
+  cliffFgMin: 0.1,
+  cliffFgMax: 0.24,
+  flatSupportMin: 0.92,
+  flatSupportMax: 0.995,
+  outerAboveBgMin: 0.015,
+  outerAboveBgMax: 0.095,
+} as const;
+
+export const BG_INPAINT_CONSTANTS = {
+  pass0StepScale: 0.5,
+  pass1StepScale: 0.75,
+  softBgDepthFalloff: 2.5,
+  behindFgMin: 0.06,
+  behindFgMax: 0.16,
+  fillWeightMax: 0.0002,
+  passConfMax: 0.0004,
+  pass1DiffMinAlpha: 0.85,
+} as const;
+
+/** Exact TS mirror of `SCREEN_FRAG`'s `evalFgMemberAlpha` using shared GLSL constants. */
+export function evalFgMemberAlphaTs(
+  pixelDepth: number,
+  pixelBgDepth: number,
+  vertDepth: number,
+  cliff: number,
+  halfAa: number,
+): number {
+  const C = SILHOUETTE_FRAG_CONSTANTS;
+  const ss = (e0: number, e1: number, x: number): number => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+  const dj = Math.max(0, vertDepth - pixelDepth);
+  const midThresh = Math.max(0.08, Math.min(0.26, cliff * 0.35));
+  const jr = ss(Math.max(0.02, midThresh - halfAa), midThresh + halfAa, dj);
+  const aboveBg = Math.max(0, pixelDepth - pixelBgDepth);
+  const nearBg = 1 - ss(C.nearBgMin, C.nearBgMax, aboveBg);
+  const deepDrop = ss(C.deepDropMin, C.deepDropMax, dj);
+  const plunge = Math.max(0, pixelDepth - vertDepth);
+  const cliffFg = ss(C.cliffFgMin, C.cliffFgMax, aboveBg);
+  const plungeReject = ss(C.plungeMin, C.plungeMax, plunge) * cliffFg;
+  return 1 - Math.max(Math.max(jr * nearBg, deepDrop), plungeReject);
+}
+
+/** Exact TS mirror of `SCREEN_FRAG`'s outer-cliff triangle rejection using shared constants. */
+export function evalOuterCliffAlphaTs(
+  isRealFg: number,
+  cliffLift: number,
+  pixelDepth: number,
+  pixelBgDepth: number,
+): number {
+  if (isRealFg >= 0.001 || cliffLift <= 0.001) return 1;
+  const C = SILHOUETTE_FRAG_CONSTANTS;
+  const ss = (e0: number, e1: number, x: number): number => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+  const aboveBgOuter = pixelDepth - pixelBgDepth;
+  const flatSupport = ss(C.flatSupportMin, C.flatSupportMax, cliffLift);
+  const alpha = ss(C.outerAboveBgMin, C.outerAboveBgMax, aboveBgOuter) * flatSupport;
+  return alpha < 0.02 ? 0 : alpha;
+}
+
+/**
+ * Exact 2-pass TypeScript mirror of `BG_INPAINT_FRAG` first-hit boundary-seeking ray-march +
+ * Pass-1 smooth diffusion disocclusion inpainting. Used by Gate 7 to verify zero foreground
+ * color bleed, zero concentric onion-skin banding, zero boundary seam, and accurate mid-depth
+ * background propagation across wide disocclusion strips.
+ */
+export function simulateBgInpaint2Pass(
+  rgb: Float32Array,
+  guidedR: Float32Array,
+  guidedB: Float32Array,
+  guidedA: Float32Array,
+  w: number,
+  h: number,
+): Float32Array {
+  const C = BG_INPAINT_CONSTANTS;
+  const dirs = [
+    [-1.0, 0.0],
+    [1.0, 0.0],
+    [-0.92, -0.38],
+    [0.92, -0.38],
+    [0.0, -0.85],
+  ];
+  const p0Steps = [0, 1, 2, 3, 4].map((s) => 2.0 + s * (2.0 + s * C.pass0StepScale));
+  const p1Steps = [0, 1, 2, 3, 4].map((s) => 3.0 + s * (3.75 + s * C.pass1StepScale));
+  const diffOffsets: [number, number, number][] = [
+    [0, 0, 1.0],
+    [-2.0, 0, 0.72],
+    [2.0, 0, 0.72],
+    [0, -2.0, 0.72],
+    [0, 2.0, 0.72],
+    [-2.0, -2.0, 0.5],
+    [2.0, -2.0, 0.5],
+    [-2.0, 2.0, 0.5],
+    [2.0, 2.0, 0.5],
+  ];
+  const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
+  const ss = (e0: number, e1: number, x: number): number => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const sampleGuided = (fx: number, fy: number): [number, number] => {
+    const cx = clamp(fx, 0, w - 1);
+    const cy = clamp(fy, 0, h - 1);
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const x1 = Math.min(w - 1, x0 + 1);
+    const y1 = Math.min(h - 1, y0 + 1);
+    const tx = cx - x0;
+    const ty = cy - y0;
+    const i00 = y0 * w + x0;
+    const i10 = y0 * w + x1;
+    const i01 = y1 * w + x0;
+    const i11 = y1 * w + x1;
+    const r =
+      (guidedR[i00] * (1 - tx) + guidedR[i10] * tx) * (1 - ty) +
+      (guidedR[i01] * (1 - tx) + guidedR[i11] * tx) * ty;
+    const a =
+      (guidedA[i00] * (1 - tx) + guidedA[i10] * tx) * (1 - ty) +
+      (guidedA[i01] * (1 - tx) + guidedA[i11] * tx) * ty;
+    return [r, a];
+  };
+  const sampleRgb = (fx: number, fy: number): [number, number, number] => {
+    const cx = clamp(fx, 0, w - 1);
+    const cy = clamp(fy, 0, h - 1);
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const x1 = Math.min(w - 1, x0 + 1);
+    const y1 = Math.min(h - 1, y0 + 1);
+    const tx = cx - x0;
+    const ty = cy - y0;
+    const i00 = (y0 * w + x0) * 3;
+    const i10 = (y0 * w + x1) * 3;
+    const i01 = (y1 * w + x0) * 3;
+    const i11 = (y1 * w + x1) * 3;
+    return [
+      (rgb[i00] * (1 - tx) + rgb[i10] * tx) * (1 - ty) + (rgb[i01] * (1 - tx) + rgb[i11] * tx) * ty,
+      (rgb[i00 + 1] * (1 - tx) + rgb[i10 + 1] * tx) * (1 - ty) +
+        (rgb[i01 + 1] * (1 - tx) + rgb[i11 + 1] * tx) * ty,
+      (rgb[i00 + 2] * (1 - tx) + rgb[i10 + 2] * tx) * (1 - ty) +
+        (rgb[i01 + 2] * (1 - tx) + rgb[i11 + 2] * tx) * ty,
+    ];
+  };
+  const sampleRgba = (buf: Float32Array, fx: number, fy: number): [number, number, number, number] => {
+    const cx = clamp(fx, 0, w - 1);
+    const cy = clamp(fy, 0, h - 1);
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const x1 = Math.min(w - 1, x0 + 1);
+    const y1 = Math.min(h - 1, y0 + 1);
+    const tx = cx - x0;
+    const ty = cy - y0;
+    const i00 = (y0 * w + x0) * 4;
+    const i10 = (y0 * w + x1) * 4;
+    const i01 = (y1 * w + x0) * 4;
+    const i11 = (y1 * w + x1) * 4;
+    return [
+      (buf[i00] * (1 - tx) + buf[i10] * tx) * (1 - ty) + (buf[i01] * (1 - tx) + buf[i11] * tx) * ty,
+      (buf[i00 + 1] * (1 - tx) + buf[i10 + 1] * tx) * (1 - ty) +
+        (buf[i01 + 1] * (1 - tx) + buf[i11 + 1] * tx) * ty,
+      (buf[i00 + 2] * (1 - tx) + buf[i10 + 2] * tx) * (1 - ty) +
+        (buf[i01 + 2] * (1 - tx) + buf[i11 + 2] * tx) * ty,
+      (buf[i00 + 3] * (1 - tx) + buf[i10 + 3] * tx) * (1 - ty) +
+        (buf[i01 + 3] * (1 - tx) + buf[i11 + 3] * tx) * ty,
+    ];
+  };
+
+  // Pass 0: First-hit boundary-seeking ray march
+  const pass0 = new Float32Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (guidedA[i] < 0.01) {
+        pass0[i * 4] = rgb[i * 3];
+        pass0[i * 4 + 1] = rgb[i * 3 + 1];
+        pass0[i * 4 + 2] = rgb[i * 3 + 2];
+        pass0[i * 4 + 3] = 1;
+        continue;
+      }
+      const selfDepth = guidedR[i];
+      const bgDepth = guidedB[i];
+      const isOverhangFg = selfDepth - bgDepth > 0.08;
+      let csR = 0;
+      let csG = 0;
+      let csB = 0;
+      let wSum = 0;
+      for (let d = 0; d < dirs.length; d++) {
+        const [dx, dy] = dirs[d];
+        const hb = d < 2 ? 1.5 : d < 4 ? 0.85 : 0.35;
+        let prevRad = 0;
+        for (let s = 0; s < p0Steps.length; s++) {
+          const rad = p0Steps[s];
+          const [gnR, gnA] = sampleGuided(x + dx * rad, y + dy * rad);
+          const bgPure = ss(0.08, 0.0, gnA);
+          const behindFg = isOverhangFg
+            ? ss(C.behindFgMin, C.behindFgMax, selfDepth - gnR)
+            : ss(0.08, -0.02, gnR - selfDepth);
+          const valid = bgPure * behindFg;
+          if (valid > 0.15) {
+            let hitRad = rad;
+            let hitDepth = gnR;
+            if (s > 0) {
+              const midRad = 0.5 * (prevRad + rad);
+              const [mR, mA] = sampleGuided(x + dx * midRad, y + dy * midRad);
+              const vMid =
+                ss(0.08, 0.0, mA) *
+                (isOverhangFg
+                  ? ss(C.behindFgMin, C.behindFgMax, selfDepth - mR)
+                  : ss(0.08, -0.02, mR - selfDepth));
+              if (vMid > 0.15) {
+                hitRad = midRad;
+                hitDepth = mR;
+              }
+            }
+            const clearRad = hitRad + 1.0;
+            const [cR, cA] = sampleGuided(x + dx * clearRad, y + dy * clearRad);
+            const vClear =
+              ss(0.08, 0.0, cA) * (isOverhangFg ? ss(C.behindFgMin, C.behindFgMax, selfDepth - cR) : 1.0);
+            const pickRad = vClear > 0.5 ? clearRad : hitRad;
+            const [sR, sG, sB] = sampleRgb(x + dx * pickRad, y + dy * pickRad);
+            const softBgPref = Math.exp(-Math.max(0, hitDepth - bgDepth) * C.softBgDepthFalloff);
+            const ww = (valid * softBgPref * hb) / (0.6 + hitRad * hitRad * 0.14);
+            csR += sR * ww;
+            csG += sG * ww;
+            csB += sB * ww;
+            wSum += ww;
+            break;
+          }
+          prevRad = rad;
+        }
+      }
+      const passConf = ss(0, C.passConfMax, wSum);
+      const fR = wSum > 1e-6 ? csR / wSum : 0;
+      const fG = wSum > 1e-6 ? csG / wSum : 0;
+      const fB = wSum > 1e-6 ? csB / wSum : 0;
+      pass0[i * 4] = fR * passConf;
+      pass0[i * 4 + 1] = fG * passConf;
+      pass0[i * 4 + 2] = fB * passConf;
+      pass0[i * 4 + 3] = passConf;
+    }
+  }
+
+  // Pass 1: Un-premultiplied smooth diffusion on filled overhang pixels + deep propagation
+  const pass1 = new Float32Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const baseA = pass0[i * 4 + 3];
+      const baseR = baseA > 1e-4 ? pass0[i * 4] / baseA : rgb[i * 3];
+      const baseG = baseA > 1e-4 ? pass0[i * 4 + 1] / baseA : rgb[i * 3 + 1];
+      const baseB = baseA > 1e-4 ? pass0[i * 4 + 2] / baseA : rgb[i * 3 + 2];
+      if (guidedA[i] < 0.01) {
+        pass1[i * 4] = baseR;
+        pass1[i * 4 + 1] = baseG;
+        pass1[i * 4 + 2] = baseB;
+        pass1[i * 4 + 3] = 1;
+        continue;
+      }
+      if (baseA >= C.pass1DiffMinAlpha) {
+        let csR = 0;
+        let csG = 0;
+        let csB = 0;
+        let wSum = 0;
+        for (const [ox, oy, gw] of diffOffsets) {
+          const [sR, sG, sB, sA] = sampleRgba(pass0, x + ox, y + oy);
+          if (sA > 0.15) {
+            const ww = gw * sA;
+            csR += (sR / sA) * ww;
+            csG += (sG / sA) * ww;
+            csB += (sB / sA) * ww;
+            wSum += ww;
+          }
+        }
+        const blend = ss(0.01, 0.18, guidedA[i]);
+        const dR = wSum > 1e-6 ? csR / wSum : baseR;
+        const dG = wSum > 1e-6 ? csG / wSum : baseG;
+        const dB = wSum > 1e-6 ? csB / wSum : baseB;
+        pass1[i * 4] = baseR * (1 - blend) + dR * blend;
+        pass1[i * 4 + 1] = baseG * (1 - blend) + dG * blend;
+        pass1[i * 4 + 2] = baseB * (1 - blend) + dB * blend;
+        pass1[i * 4 + 3] = 1;
+      } else {
+        let csR = 0;
+        let csG = 0;
+        let csB = 0;
+        let wSum = 0;
+        for (let d = 0; d < dirs.length; d++) {
+          const [dx, dy] = dirs[d];
+          const hb = d < 2 ? 1.5 : d < 4 ? 0.85 : 0.35;
+          for (let s = 0; s < p1Steps.length; s++) {
+            const rad = p1Steps[s];
+            const [sR, sG, sB, sA] = sampleRgba(pass0, x + dx * rad, y + dy * rad);
+            if (sA > 0.35) {
+              const ww = (sA * hb) / (0.6 + rad * rad * 0.05);
+              csR += (sR / sA) * ww;
+              csG += (sG / sA) * ww;
+              csB += (sB / sA) * ww;
+              wSum += ww;
+              break;
+            }
+          }
+        }
+        const fw = ss(0, C.fillWeightMax, wSum);
+        const fR = wSum > 1e-6 ? csR / wSum : baseR;
+        const fG = wSum > 1e-6 ? csG / wSum : baseG;
+        const fB = wSum > 1e-6 ? csB / wSum : baseB;
+        pass1[i * 4] = baseR * (1 - fw) + fR * fw;
+        pass1[i * 4 + 1] = baseG * (1 - fw) + fG * fw;
+        pass1[i * 4 + 2] = baseB * (1 - fw) + fB * fw;
+        pass1[i * 4 + 3] = Math.max(baseA, ss(0, C.passConfMax, wSum));
+      }
+    }
+  }
+  return pass1;
 }
 
 /**
@@ -730,6 +1060,7 @@ export function computeLayer1VertexDepth(
   selfDepth: number,
   selfBg: number,
   maxAcceptedNbrDepth: number,
+  minNbrDepth = selfDepth,
 ): { rawDepth: number; isRealFg: boolean; cliffLift: number } {
   const smoothstep01 = (e0: number, e1: number, x: number) => {
     const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
@@ -739,9 +1070,15 @@ export function computeLayer1VertexDepth(
   const isBgSide = fgDepthDelta < 0.08;
   const cliffDrop = Math.max(0, maxAcceptedNbrDepth - selfDepth);
   const cliffLift = smoothstep01(0.08, 0.18, cliffDrop);
-  const isRealFg = !isBgSide && fgDepthDelta >= cliffDrop && cliffDrop < 0.16;
+  const isRealFg =
+    !isBgSide && fgDepthDelta >= cliffDrop && cliffDrop < SILHOUETTE_FRAG_CONSTANTS.vertexCliffMaxRealFg;
+  const localSpan = maxAcceptedNbrDepth - minNbrDepth;
+  const rimAlign =
+    isRealFg && localSpan > SILHOUETTE_FRAG_CONSTANTS.vertexRimSpanMin
+      ? smoothstep01(0.04, 0.12, cliffDrop)
+      : 0;
   const effectiveLift = isRealFg ? 0 : cliffLift;
-  const rawDepth = selfDepth + (maxAcceptedNbrDepth - selfDepth) * effectiveLift;
+  const rawDepth = selfDepth + (maxAcceptedNbrDepth - selfDepth) * Math.max(effectiveLift, rimAlign);
   return { rawDepth, isRealFg, cliffLift: effectiveLift };
 }
 
@@ -1259,10 +1596,13 @@ void main() {
 }
 `;
 
-// Pass B1 & B2: 2-Step Ping-Pong Directional Background Disocclusion Inpainting.
-// Fills the hidden background strip behind foreground overhangs strictly from lower-depth
-// background neighbors (exp(-max(0, d_n - bgDepth) * 32.0)) so foreground skin/hair NEVER
-// leaks into the background layer exposed by binocular stereo or 6DoF head parallax.
+// Pass B1 & B2: 2-Step Premultiplied First-Hit Ray-March + 9-Tap Smooth Diffusion.
+// Pass 0 marches 5 rays up to 18 texels at 512x288 (early-exiting on first clean background hit
+// with explicit textureLod(..., 0.0) for <2ms compile & 3x faster execution) and writes
+// premultiplied alpha so GPU bilinear filtering NEVER bleeds unfilled foreground color across the
+// Pass-0 frontier. Pass 1 un-premultiplies for silky 9-tap diffusion and extends deep fills to
+// 48 texels (~9.4% screen width / ~84px) for seamless 25-degree 6DoF orbit disocclusions.
+const BI_GL = BG_INPAINT_CONSTANTS;
 const BG_INPAINT_FRAG = `#version 300 es
 precision highp float;
 
@@ -1274,83 +1614,149 @@ uniform vec4 uCropRect;
 uniform float uPassIndex;
 out vec4 outColor;
 
-vec4 sampleSrc(vec2 uv) {
+vec4 sampleSrcLod(vec2 uv) {
   if (uPassIndex < 0.5) {
     vec2 cuv = uCropRect.xy + uv * uCropRect.zw;
-    float fgMask = texture(uGuidedDepthTex, uv).a;
-    return vec4(texture(uSrcTex, cuv).rgb, 1.0 - fgMask);
+    float fgMask = textureLod(uGuidedDepthTex, uv, 0.0).a;
+    return vec4(textureLod(uSrcTex, cuv, 0.0).rgb, 1.0 - fgMask);
   }
-  return texture(uSrcTex, uv);
+  return textureLod(uSrcTex, uv, 0.0);
+}
+
+float evalBgValid(vec4 gn, float selfDepth, bool isOverhangFg) {
+  float bgPure = smoothstep(0.08, 0.0, gn.a);
+  float behindFg = isOverhangFg
+    ? smoothstep(${BI_GL.behindFgMin.toFixed(2)}, ${BI_GL.behindFgMax.toFixed(2)}, selfDepth - gn.r)
+    : smoothstep(0.08, -0.02, gn.r - selfDepth);
+  return bgPure * behindFg;
 }
 
 void main() {
   vec2 uv = clamp(vUv, 0.0, 1.0);
-  vec4 g = texture(uGuidedDepthTex, uv);
-  vec4 base = sampleSrc(uv);
+  vec4 g = textureLod(uGuidedDepthTex, uv, 0.0);
+  vec4 base = sampleSrcLod(uv);
 
-  // Fast path: non-overhang pixels keep exact native color with confidence = 1.0.
+  // Fast path: non-overhang pixels keep exact native crisp color with confidence = 1.0.
   if (g.a < 0.01) {
     outColor = vec4(base.rgb, 1.0);
     return;
   }
-  // Pass 1 early-out: already high-confidence Pass-0 fills skip 20 texture taps and stay crisp.
-  if (uPassIndex > 0.5 && base.a >= 0.92) {
-    outColor = vec4(base.rgb, 1.0);
+
+  vec2 dirs[5];
+  dirs[0] = vec2(-1.0, 0.0);
+  dirs[1] = vec2(1.0, 0.0);
+  dirs[2] = vec2(-0.92, -0.38);
+  dirs[3] = vec2(0.92, -0.38);
+  dirs[4] = vec2(0.0, -0.85);
+
+  // Pass 0: First-hit boundary-seeking ray march with premultiplied-alpha output.
+  if (uPassIndex < 0.5) {
+    float selfDepth = g.r;
+    float bgDepth = g.b;
+    bool isOverhangFg = (selfDepth - bgDepth) > 0.08;
+    vec3 colSum = vec3(0.0);
+    float wSum = 0.0;
+    for (int i = 0; i < 5; i++) {
+      vec2 dir = dirs[i];
+      float horizBias = (i < 2) ? 1.50 : ((i < 4) ? 0.85 : 0.35);
+      float hitRad = -1.0;
+      float prevHitRad = 0.0;
+      float hitDepth = bgDepth;
+      float hitValid = 0.0;
+      float prevRad = 0.0;
+      for (int s = 0; s < 5; s++) {
+        float fs = float(s);
+        float rad = 2.0 + fs * (2.0 + fs * ${BI_GL.pass0StepScale.toFixed(2)});
+        vec4 gn = textureLod(uGuidedDepthTex, clamp(uv + dir * rad * uTexel, 0.0, 1.0), 0.0);
+        float valid = evalBgValid(gn, selfDepth, isOverhangFg);
+        if (valid > 0.15) {
+          hitRad = rad;
+          prevHitRad = prevRad;
+          hitDepth = gn.r;
+          hitValid = valid;
+          break;
+        }
+        prevRad = rad;
+      }
+      if (hitRad > 0.0) {
+        if (prevHitRad > 0.0) {
+          float midRad = 0.5 * (prevHitRad + hitRad);
+          vec4 gMid = textureLod(uGuidedDepthTex, clamp(uv + dir * midRad * uTexel, 0.0, 1.0), 0.0);
+          if (evalBgValid(gMid, selfDepth, isOverhangFg) > 0.15) {
+            hitRad = midRad;
+            hitDepth = gMid.r;
+          }
+        }
+        float clearRad = hitRad + 1.0;
+        vec4 gClr = textureLod(uGuidedDepthTex, clamp(uv + dir * clearRad * uTexel, 0.0, 1.0), 0.0);
+        float pickRad = (evalBgValid(gClr, selfDepth, isOverhangFg) > 0.5) ? clearRad : hitRad;
+        vec3 hitCol = sampleSrcLod(clamp(uv + dir * pickRad * uTexel, 0.0, 1.0)).rgb;
+        float softBgPref = exp(-max(0.0, hitDepth - bgDepth) * ${BI_GL.softBgDepthFalloff.toFixed(1)});
+        float w = hitValid * softBgPref * horizBias / (0.6 + hitRad * hitRad * 0.14);
+        colSum += hitCol * w;
+        wSum += w;
+      }
+    }
+    float passConf = smoothstep(0.0, ${BI_GL.passConfMax.toFixed(4)}, wSum);
+    vec3 filled = (wSum > 1e-6) ? (colSum / wSum) : vec3(0.0);
+    // Premultiplied output ensures linear filtering NEVER bleeds unfilled foreground RGB!
+    outColor = vec4(filled * passConf, passConf);
     return;
   }
 
-  float bgDepth = g.b;
-  // Epipolar-biased local-weighted 2-ring directional propagation (20 taps):
-  // Pass 0 steps cleanly past the 2px hair/bokeh rim (3.5 & 8.5 texels) with strong local
-  // distance preference so dark bookshelves stay dark and light walls stay light (zero color
-  // bleed caps); Pass 1 extends cleanly across wide disocclusion strips (7.5 & 20.0 texels)
-  // while taming vertical comb-streaks (0.28 vertical weight, shallow +-0.32 diagonals).
-  float rA = mix(3.5, 7.5, uPassIndex);
-  float rB = mix(8.5, 20.0, uPassIndex);
-  vec2 dirs[10] = vec2[10](
-    vec2(-1.0, 0.0), vec2(1.0, 0.0),
-    vec2(-1.6, 0.0), vec2(1.6, 0.0),
-    vec2(-1.15, -0.32), vec2(1.15, -0.32),
-    vec2(-1.15, 0.32), vec2(1.15, 0.32),
-    vec2(0.0, -0.85), vec2(0.0, 0.85)
-  );
+  vec3 baseRgb = (base.a > 1e-4) ? (base.rgb / base.a) : vec3(0.0);
 
-  vec3 colSum = vec3(0.0);
-  float wSum = 0.0;
-
-  for (int i = 0; i < 10; i++) {
-    vec2 dir = dirs[i];
-    float horizBias = (i < 4) ? 1.50 : ((i < 8) ? 0.95 : 0.28);
-    for (int ring = 0; ring < 2; ring++) {
-      float rad = (ring == 0) ? rA : rB;
-      vec2 nuv = clamp(uv + dir * rad * uTexel, 0.0, 1.0);
-      vec4 gn = texture(uGuidedDepthTex, nuv);
-      vec4 sn = sampleSrc(nuv);
-      // Strictly reject foreground coat/hair rim pixels via steep depth & pure-bg confidence.
-      float depthExcess = max(0.0, gn.r - bgDepth);
-      float wDepth = exp(-depthExcess * 46.0);
-      float bgPure = smoothstep(0.08, 0.0, gn.a);
-      float wConf = mix(bgPure * bgPure, sn.a * sn.a, uPassIndex);
-      float wDist = horizBias / (0.35 + rad * rad * 0.12);
-      float w = wDepth * wConf * wDist;
-      colSum += sn.rgb * w;
-      wSum += w;
+  // Pass 1a: Already-filled Pass-0 overhang pixels get fast un-premultiplied 9-tap diffusion.
+  if (base.a >= ${BI_GL.pass1DiffMinAlpha.toFixed(2)}) {
+    vec3 colSum = vec3(0.0);
+    float wSum = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        vec2 off = vec2(float(dx), float(dy)) * 2.0;
+        float gw = (dx == 0 && dy == 0) ? 1.0 : ((dx == 0 || dy == 0) ? 0.72 : 0.50);
+        vec4 sn = textureLod(uSrcTex, clamp(uv + off * uTexel, 0.0, 1.0), 0.0);
+        if (sn.a > 0.15) {
+          float w = gw * sn.a;
+          colSum += (sn.rgb / sn.a) * w;
+          wSum += w;
+        }
+      }
     }
+    vec3 diffused = (wSum > 1e-6) ? (colSum / wSum) : baseRgb;
+    float blend = smoothstep(0.01, 0.18, g.a);
+    outColor = vec4(mix(baseRgb, diffused, blend), 1.0);
+    return;
   }
 
-  vec3 filled = (wSum > 1e-5) ? (colSum / wSum) : base.rgb;
-  // Pass 1 preserves crisp local Pass-0 color right next to the silhouette (85% keep) while
-  // softly smoothing transitions and filling deeper disocclusion zones cleanly.
-  float fillWeight = smoothstep(0.0, 0.015, wSum);
-  float pass1Keep = uPassIndex * smoothstep(0.50, 0.88, base.a) * 0.85;
-  vec3 outRgb = mix(mix(base.rgb, filled, fillWeight), base.rgb, pass1Keep);
-  float passConf = clamp(wSum * 2.5, 0.0, 1.0);
-  float outConf = mix(passConf, max(base.a, passConf), uPassIndex);
-  outColor = vec4(outRgb, outConf);
+  // Pass 1b: Deep interior propagation (up to 48 texels / ~9.4% screen width) using
+  // un-premultiplied Pass-0 donors for zero dark-hair bleed across wide 6DoF orbits.
+  vec3 colSum = vec3(0.0);
+  float wSum = 0.0;
+  for (int i = 0; i < 5; i++) {
+    vec2 dir = dirs[i];
+    float horizBias = (i < 2) ? 1.50 : ((i < 4) ? 0.85 : 0.35);
+    for (int s = 0; s < 5; s++) {
+      float fs = float(s);
+      float rad = 3.0 + fs * (3.75 + fs * ${BI_GL.pass1StepScale.toFixed(2)});
+      vec4 sn = textureLod(uSrcTex, clamp(uv + dir * rad * uTexel, 0.0, 1.0), 0.0);
+      if (sn.a > 0.35) {
+        float w = sn.a * horizBias / (0.6 + rad * rad * 0.05);
+        colSum += (sn.rgb / sn.a) * w;
+        wSum += w;
+        break;
+      }
+    }
+  }
+  vec3 filled = (wSum > 1e-6) ? (colSum / wSum) : baseRgb;
+  float fillWeight = smoothstep(0.0, ${BI_GL.fillWeightMax.toFixed(4)}, wSum);
+  float passConf = smoothstep(0.0, ${BI_GL.passConfMax.toFixed(4)}, wSum);
+  outColor = vec4(mix(baseRgb, filled, fillWeight), max(base.a, passConf));
 }
 `;
+export const SPATIAL_BG_INPAINT_FRAG_SOURCE = BG_INPAINT_FRAG;
 
 const P_GL = SPATIAL_PROJECTION_CONSTANTS;
+const S_GL = SILHOUETTE_FRAG_CONSTANTS;
 const SCREEN_VERT = `#version 300 es
 precision highp float;
 
@@ -1405,6 +1811,7 @@ void main() {
     bool isBgSide = fgDepthDelta < 0.08;
     vec2 gs = uGridStep;
     float maxNbrR = gInfo.r;
+    float minNbrR = gInfo.r;
     vec4 nbrs[8] = vec4[8](
       texture(uGuidedDepthTex, clamp(aUv - vec2(gs.x, 0.0), 0.0, 1.0)),
       texture(uGuidedDepthTex, clamp(aUv + vec2(gs.x, 0.0), 0.0, 1.0)),
@@ -1417,22 +1824,32 @@ void main() {
     );
     for (int i = 0; i < 8; i++) {
       vec4 gN = nbrs[i];
+      minNbrR = min(minNbrR, gN.r);
       if (gN.r - gN.b > 0.10) {
-        if (!isBgSide || (gInfo.r - gN.b) < (gN.r - gInfo.r)) {
+        float dropN = gN.r - gInfo.r;
+        if (
+          !isBgSide ||
+          dropN >= ${S_GL.vertexBgLiftCliffMin.toFixed(2)} ||
+          (gInfo.r - gN.b) < dropN * 2.0
+        ) {
           maxNbrR = max(maxNbrR, gN.r);
         }
       }
     }
     float cliffDrop = max(0.0, maxNbrR - gInfo.r);
     float cliffLift = smoothstep(0.08, 0.18, cliffDrop);
-    // Reject mid-depth background vertices right beside a steep foreground cliff (cliffDrop >= 0.16)
-    // so foreground-over-midground silhouettes lift cleanly onto a flat support plateau instead of
-    // stretching diagonal coat/hair triangles across the disocclusion gap.
-    bool isRealFg = (!isBgSide) && (fgDepthDelta >= cliffDrop) && (cliffDrop < 0.16);
-    // Lift ONLY Ring-1 background/rim support vertices so continuous real foreground slopes
-    // (faces, shoulders, angled walls) render at exact undistorted depth with zero terracing.
+    // Reject mid-depth background vertices right beside a steep foreground cliff
+    // so foreground-over-midground silhouettes lift cleanly onto a flat support plateau.
+    bool isRealFg =
+      (!isBgSide) && (fgDepthDelta >= cliffDrop) && (cliffDrop < ${S_GL.vertexCliffMaxRealFg.toFixed(2)});
+    // Smoothly align silhouette-border foreground rim vertices (localSpan > vertexRimSpanMin)
+    // onto the coplanar foreground plateau to eliminate mesh-row sawtooth teeth on curved
+    // coat/sleeve rims while keeping smooth interior face/shoulder slopes 100% undistorted.
+    float rimAlign = (isRealFg && (maxNbrR - minNbrR) > ${S_GL.vertexRimSpanMin.toFixed(2)})
+      ? smoothstep(0.04, 0.12, cliffDrop)
+      : 0.0;
     float effectiveLift = isRealFg ? 0.0 : cliffLift;
-    rawDepth = mix(gInfo.r, maxNbrR, effectiveLift);
+    rawDepth = mix(gInfo.r, maxNbrR, max(effectiveLift, rimAlign));
     outIsRealFg = isRealFg ? 1.0 : 0.0;
     outCliffLift = effectiveLift;
   }
@@ -1627,11 +2044,12 @@ float evalFgMemberAlpha(vec2 subRB, float vertDepth, float cliff, float halfAa) 
   float midThresh = clamp(cliff * 0.35, 0.08, 0.26);
   float jr = smoothstep(max(0.02, midThresh - halfAa), midThresh + halfAa, dj);
   float aboveBg = max(0.0, subRB.x - subRB.y);
-  float nearBg = 1.0 - smoothstep(0.04, 0.18, aboveBg);
-  float deepDrop = smoothstep(0.12, 0.24, dj);
+  float nearBg = 1.0 - smoothstep(${S_GL.nearBgMin.toFixed(2)}, ${S_GL.nearBgMax.toFixed(2)}, aboveBg);
+  float deepDrop = smoothstep(${S_GL.deepDropMin.toFixed(2)}, ${S_GL.deepDropMax.toFixed(2)}, dj);
   float plunge = max(0.0, subRB.x - vertDepth);
-  float cliffFg = smoothstep(0.10, 0.24, aboveBg);
-  float plungeReject = smoothstep(0.14, 0.28, plunge) * cliffFg;
+  float cliffFg = smoothstep(${S_GL.cliffFgMin.toFixed(2)}, ${S_GL.cliffFgMax.toFixed(2)}, aboveBg);
+  float plungeReject =
+    smoothstep(${S_GL.plungeMin.toFixed(2)}, ${S_GL.plungeMax.toFixed(2)}, plunge) * cliffFg;
   return 1.0 - max(max(jr * nearBg, deepDrop), plungeReject);
 }
 
@@ -1689,13 +2107,20 @@ void main() {
   vec2 uvDx = dFdx(vClampedUv);
   vec2 uvDy = dFdy(vClampedUv);
   // Anti-aliased double-locked outer-cliff triangle rejection: discards 100% of pure-background
-  // and Ring-1->Ring-2 stretched outer cliff triangles (vCliffLift < 0.98) while preserving
-  // flat Class-S support triangles cleanly so oblique 6DoF views never sprout sawtooth spikes.
+  // and Ring-1->Ring-2 stretched outer cliff triangles while preserving flat Class-S support.
   float outerCliffAlpha = 1.0;
   if (vIsRealFg < 0.001 && vCliffLift > 0.001) {
     float aboveBgOuter = gPix.r - gPix.b;
-    float flatSupport = smoothstep(0.92, 0.995, vCliffLift);
-    outerCliffAlpha = smoothstep(0.015, 0.095, aboveBgOuter) * flatSupport;
+    float flatSupport = smoothstep(
+      ${S_GL.flatSupportMin.toFixed(2)},
+      ${S_GL.flatSupportMax.toFixed(3)},
+      vCliffLift
+    );
+    outerCliffAlpha = smoothstep(
+      ${S_GL.outerAboveBgMin.toFixed(3)},
+      ${S_GL.outerAboveBgMax.toFixed(3)},
+      aboveBgOuter
+    ) * flatSupport;
     if (outerCliffAlpha < 0.02) {
       discard;
     }
@@ -1735,10 +2160,10 @@ void main() {
     if (isSinglePassFg) {
       fgCov = (0.16 * aC + 0.84 * innerAvg) * smoothstep(0.06, 0.22, innerAvg) * outerCliffAlpha;
     } else {
-      vec2 g4 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.62 + uvDy * 1.18, 0.0, 1.0)).rb;
-      vec2 g5 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.62 - uvDy * 1.18, 0.0, 1.0)).rb;
-      vec2 g6 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 1.18 - uvDy * 0.62, 0.0, 1.0)).rb;
-      vec2 g7 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 1.18 + uvDy * 0.62, 0.0, 1.0)).rb;
+      vec2 g4 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.68 + uvDy * 1.32, 0.0, 1.0)).rb;
+      vec2 g5 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.68 - uvDy * 1.32, 0.0, 1.0)).rb;
+      vec2 g6 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 1.32 - uvDy * 0.68, 0.0, 1.0)).rb;
+      vec2 g7 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 1.32 + uvDy * 0.68, 0.0, 1.0)).rb;
       float outerAvg = 0.25 * (
         evalFgMemberAlpha(g4, vVertexDepth, gPix.g, halfAa) +
         evalFgMemberAlpha(g5, vVertexDepth, gPix.g, halfAa) +
@@ -1784,6 +2209,7 @@ void main() {
   outColor = vec4(colorRgb, fgAlpha);
 }
 `;
+export const SPATIAL_SCREEN_FRAG_SOURCE = SCREEN_FRAG;
 
 const PANEL_VERT = `#version 300 es
 precision highp float;

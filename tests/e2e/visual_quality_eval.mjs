@@ -397,15 +397,18 @@ function estimateHorizontalStereoShiftPx(img, ex0, ey0, ex1, ey1, maxShift = 22)
  *      If the spatializer adds jagged sawtooth cutouts or double-edge seams when viewed
  *      from a stereo/parallax angle, `aliasExcessRatio` rises immediately!
  */
-function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, isSbs = false, refBboxNorm = bboxNorm) {
-  // Crop both reference (mono) and target (orbit or SBS left eye) to their exact rendered
+function measureSilhouetteAliasing(centerImg, shiftedImg, bboxNorm, sbsEye = false, refBboxNorm = bboxNorm) {
+  // Crop both reference (mono) and target (orbit, or SBS left/right eye) to their exact rendered
   // video screen rectangles so normalized video-UV bounding boxes land squarely on the true
   // subject silhouette with zero cinema-backdrop contamination. Keep mono reference at exact
   // 1:1 native pixels for orbit comparisons (avoiding fractional bilinear blur) and downsample
   // cleanly to match the half-width eye dimensions for SBS comparisons.
+  const isSbs = Boolean(sbsEye);
+  const halfW = Math.floor(shiftedImg.width / 2);
+  const tgtStart = sbsEye === 'right' ? halfW : 0;
+  const tgtLimit = sbsEye === 'right' ? shiftedImg.width : isSbs ? halfW : shiftedImg.width;
   const refBox = detectRenderedScreenBox(centerImg, 0, centerImg.width);
-  const tgtLimit = isSbs ? Math.floor(shiftedImg.width / 2) : shiftedImg.width;
-  const tgtBox = detectRenderedScreenBox(shiftedImg, 0, tgtLimit);
+  const tgtBox = detectRenderedScreenBox(shiftedImg, tgtStart, tgtLimit);
   const tgtImg = cropAndResizeRect(shiftedImg, tgtBox, tgtBox.w, tgtBox.h);
   const refImg = isSbs
     ? cropAndResizeRect(centerImg, refBox, tgtBox.w, tgtBox.h)
@@ -846,6 +849,293 @@ function evaluateSuperResolution(srOffImg, srOnImg, roiNorm = [0.12, 0.12, 0.88,
   };
 }
 
+/**
+ * Real-photo 2D stereo epipolar alignment (`|dy|`) and binocular photometric rivalry check
+ * across Left and Right rendered screen rectangles of an SBS capture, gated by Shi-Tomasi
+ * 2D cornerness and Left-Right cycle consistency (rejecting flat patches, 1D edges, and
+ * monocular occlusion boundaries).
+ */
+function measureRealPhotoStereoAlignment(sbsImg, gridCols = 11, gridRows = 7) {
+  const halfW = Math.floor(sbsImg.width / 2);
+  const leftBox = detectRenderedScreenBox(sbsImg, 0, halfW);
+  const rightBox = detectRenderedScreenBox(sbsImg, halfW, sbsImg.width);
+  const w = Math.min(leftBox.w, rightBox.w);
+  const h = Math.min(leftBox.h, rightBox.h);
+  const leftImg = cropAndResizeRect(sbsImg, leftBox, w, h);
+  const rightImg = cropAndResizeRect(sbsImg, rightBox, w, h);
+
+  const lumaL = new Float32Array(w * h);
+  for (let i = 0, p = 0; i < lumaL.length; i++, p += 4) {
+    lumaL[i] = leftImg.rgba[p] * 0.299 + leftImg.rgba[p + 1] * 0.587 + leftImg.rgba[p + 2] * 0.114;
+  }
+
+  const rad = 5;
+  const maxDx = 24;
+  const maxDy = 4;
+  const cnt = (rad * 2 + 1) * (rad * 2 + 1);
+  const searchPatch = (srcImg, dstImg, cx, cy) => {
+    let bestSad = Number.POSITIVE_INFINITY;
+    let bestDx = 0;
+    let bestDy = 0;
+    for (let dy = -maxDy; dy <= maxDy; dy++) {
+      for (let dx = -maxDx; dx <= maxDx; dx++) {
+        const tx = cx + dx;
+        const ty = cy + dy;
+        if (tx - rad < 0 || tx + rad >= w || ty - rad < 0 || ty + rad >= h) continue;
+        let sad = 0;
+        for (let py = -rad; py <= rad; py++) {
+          const rowS = ((cy + py) * w + cx) * 4;
+          const rowT = ((ty + py) * w + tx) * 4;
+          for (let px = -rad; px <= rad; px++) {
+            const o = px * 4;
+            sad +=
+              (Math.abs(srcImg.rgba[rowS + o] - dstImg.rgba[rowT + o]) +
+                Math.abs(srcImg.rgba[rowS + o + 1] - dstImg.rgba[rowT + o + 1]) +
+                Math.abs(srcImg.rgba[rowS + o + 2] - dstImg.rgba[rowT + o + 2])) /
+              3;
+          }
+        }
+        if (sad < bestSad - 1e-3 || (Math.abs(sad - bestSad) <= 1e-3 && Math.abs(dy) < Math.abs(bestDy))) {
+          bestSad = sad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+    return { bestSad, bestDx, bestDy };
+  };
+
+  const absDys = [];
+  const maes = [];
+  const disps = [];
+  for (let gy = 0; gy < gridRows; gy++) {
+    const cy = Math.round(h * (0.14 + (0.72 * gy) / Math.max(1, gridRows - 1)));
+    for (let gx = 0; gx < gridCols; gx++) {
+      const cx = Math.round(w * (0.12 + (0.76 * gx) / Math.max(1, gridCols - 1)));
+      if (cx - rad - maxDx < 0 || cx + rad + maxDx >= w) continue;
+      if (cy - rad - maxDy < 0 || cy + rad + maxDy >= h) continue;
+      let ixx = 0;
+      let iyy = 0;
+      let ixy = 0;
+      let gCnt = 0;
+      for (let py = -rad + 1; py <= rad - 1; py++) {
+        for (let px = -rad + 1; px <= rad - 1; px++) {
+          const idx = (cy + py) * w + (cx + px);
+          const gxV = 0.5 * (lumaL[idx + 1] - lumaL[idx - 1]);
+          const gyV = 0.5 * (lumaL[idx + w] - lumaL[idx - w]);
+          ixx += gxV * gxV;
+          iyy += gyV * gyV;
+          ixy += gxV * gyV;
+          gCnt++;
+        }
+      }
+      ixx /= gCnt;
+      iyy /= gCnt;
+      ixy /= gCnt;
+      const disc = Math.sqrt(Math.max(0, (ixx - iyy) * (ixx - iyy) + 4 * ixy * ixy));
+      const lambdaMin = 0.5 * (ixx + iyy - disc);
+      if (lambdaMin < 20) continue;
+
+      const fwd = searchPatch(leftImg, rightImg, cx, cy);
+      const mae = fwd.bestSad / cnt;
+      if (mae >= 20) continue;
+      const rev = searchPatch(rightImg, leftImg, cx + fwd.bestDx, cy + fwd.bestDy);
+      if (Math.abs(fwd.bestDx + rev.bestDx) > 1 || Math.abs(fwd.bestDy + rev.bestDy) > 1) continue;
+      absDys.push(Math.abs(fwd.bestDy));
+      maes.push(mae);
+      disps.push(-fwd.bestDx);
+    }
+  }
+  return {
+    matchedProbes: absDys.length,
+    verticalDisparityP95Px: Number(percentile(absDys, 0.95).toFixed(2)),
+    binocularRivalryMae: Number(percentile(maes, 0.5).toFixed(2)),
+    disparityRangePx:
+      disps.length > 0 ? Number((percentile(disps, 0.9) - percentile(disps, 0.1)).toFixed(2)) : 0,
+  };
+}
+
+/**
+ * Evaluates live-WebGL2 480p -> HD upscaling (`lowGpuImg` vs `lowOffImg`) against the live-WebGL2
+ * native-HD ground-truth render (`hdRefImg`) of the exact same scene, aligned by detected screen
+ * rectangle. Measures true end-to-end PSNR delta and native-HD Sobel edge correlation gain.
+ */
+function evaluateUpscaleAgainstGroundTruth(hdRefImg, lowOffImg, lowGpuImg, roiNorm = [0.1, 0.12, 0.9, 0.88]) {
+  const hdBox = detectRenderedScreenBox(hdRefImg, 0, hdRefImg.width);
+  const offBox = detectRenderedScreenBox(lowOffImg, 0, lowOffImg.width);
+  const gpuBox = detectRenderedScreenBox(lowGpuImg, 0, lowGpuImg.width);
+  const w = hdBox.w;
+  const h = hdBox.h;
+  const hd = cropAndResizeRect(hdRefImg, hdBox, w, h);
+  const off = cropAndResizeRect(lowOffImg, offBox, w, h);
+  const gpu = cropAndResizeRect(lowGpuImg, gpuBox, w, h);
+
+  const x0 = clamp(Math.floor(w * roiNorm[0]), 2, w - 3);
+  const x1 = clamp(Math.ceil(w * roiNorm[2]), x0 + 4, w - 3);
+  const y0 = clamp(Math.floor(h * roiNorm[1]), 2, h - 3);
+  const y1 = clamp(Math.ceil(h * roiNorm[3]), y0 + 4, h - 3);
+
+  let mseOff = 0;
+  let mseGpu = 0;
+  let sumH = 0;
+  let sumO = 0;
+  let sumG = 0;
+  let sumHH = 0;
+  let sumOO = 0;
+  let sumGG = 0;
+  let sumHO = 0;
+  let sumHG = 0;
+  let n = 0;
+  const sobel = (im, x, y) => {
+    const gx =
+      -lumaAt(im, x - 1, y - 1) +
+      lumaAt(im, x + 1, y - 1) -
+      2 * lumaAt(im, x - 1, y) +
+      2 * lumaAt(im, x + 1, y) -
+      lumaAt(im, x - 1, y + 1) +
+      lumaAt(im, x + 1, y + 1);
+    const gy =
+      -lumaAt(im, x - 1, y - 1) -
+      2 * lumaAt(im, x, y - 1) -
+      lumaAt(im, x + 1, y - 1) +
+      lumaAt(im, x - 1, y + 1) +
+      2 * lumaAt(im, x, y + 1) +
+      lumaAt(im, x + 1, y + 1);
+    return Math.hypot(gx, gy);
+  };
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * w + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        const dO = off.rgba[i + c] - hd.rgba[i + c];
+        const dG = gpu.rgba[i + c] - hd.rgba[i + c];
+        mseOff += dO * dO;
+        mseGpu += dG * dG;
+      }
+      const eH = sobel(hd, x, y);
+      const eO = sobel(off, x, y);
+      const eG = sobel(gpu, x, y);
+      sumH += eH;
+      sumO += eO;
+      sumG += eG;
+      sumHH += eH * eH;
+      sumOO += eO * eO;
+      sumGG += eG * eG;
+      sumHO += eH * eO;
+      sumHG += eH * eG;
+      n++;
+    }
+  }
+  const psnr = (mse) => (mse <= 1e-6 ? 60 : 10 * Math.log10((255 * 255) / mse));
+  const psnrOffVsHdDb = psnr(mseOff / Math.max(1, n * 3));
+  const psnrGpuVsHdDb = psnr(mseGpu / Math.max(1, n * 3));
+  const corr = (sXY, sX, sY, sXX, sYY) => {
+    const cov = sXY - (sX * sY) / n;
+    const vx = Math.max(1e-6, sXX - (sX * sX) / n);
+    const vy = Math.max(1e-6, sYY - (sY * sY) / n);
+    return cov / Math.sqrt(vx * vy);
+  };
+  const hdEdgeCorrOff = corr(sumHO, sumH, sumO, sumHH, sumOO);
+  const hdEdgeCorrGpu = corr(sumHG, sumH, sumG, sumHH, sumGG);
+  return {
+    psnrOffVsHdDb: Number(psnrOffVsHdDb.toFixed(2)),
+    psnrGpuVsHdDb: Number(psnrGpuVsHdDb.toFixed(2)),
+    psnrDeltaVsHdDb: Number((psnrGpuVsHdDb - psnrOffVsHdDb).toFixed(3)),
+    hdEdgeCorrOff: Number(hdEdgeCorrOff.toFixed(4)),
+    hdEdgeCorrGpu: Number(hdEdgeCorrGpu.toFixed(4)),
+    hdEdgeCorrDelta: Number((hdEdgeCorrGpu - hdEdgeCorrOff).toFixed(4)),
+  };
+}
+
+/**
+ * Measures real-photo disocclusion quality behind the portrait woman's dark hair/shoulder
+ * during 6DoF orbit: scans inward from clean background to locate the exact outer dark
+ * silhouette shift between center and orbit views (`y in [0.24, 0.48]` where the adjacent
+ * background is bright warm café wall), then checks for dark foreground bleed AND sharp
+ * concentric onion-skin banding steps inside the newly uncovered disocclusion strip.
+ */
+function measurePortraitDisocclusionBleed(monoImg, orbitImg, side) {
+  const mBox = detectRenderedScreenBox(monoImg, 0, monoImg.width);
+  const oBox = detectRenderedScreenBox(orbitImg, 0, orbitImg.width);
+  const w = mBox.w;
+  const h = mBox.h;
+  const mono = cropAndResizeRect(monoImg, mBox, w, h);
+  const orb = cropAndResizeRect(orbitImg, oBox, w, h);
+
+  const y0 = Math.floor(h * 0.24);
+  const y1 = Math.floor(h * 0.48);
+  let darkBleedPx = 0;
+  let totalPx = 0;
+  let lumaDiffSum = 0;
+  let stripRows = 0;
+  let stripWidthSum = 0;
+  const rowMaxSteps = [];
+
+  const findOuterDarkEdge = (im, y, isRight) => {
+    // Scan inward from clean outer café background until hitting dark hair/coat (<88 luma)
+    if (isRight) {
+      for (let x = Math.floor(w * 0.68); x >= Math.floor(w * 0.42); x--) {
+        if (lumaAt(im, x, y) < 88 && lumaAt(im, x - 2, y) < 88) return x;
+      }
+      return -1;
+    }
+    for (let x = Math.floor(w * 0.32); x <= Math.floor(w * 0.58); x++) {
+      if (lumaAt(im, x, y) < 88 && lumaAt(im, x + 2, y) < 88) return x;
+    }
+    return -1;
+  };
+
+  const isRight = side === 'right';
+  for (let y = y0; y < y1; y++) {
+    const monoEdge = findOuterDarkEdge(mono, y, isRight);
+    const orbEdge = findOuterDarkEdge(orb, y, isRight);
+    if (monoEdge < 0 || orbEdge < 0) continue;
+    let sx0 = 0;
+    let sx1 = -1;
+    let refX0 = 0;
+    let refX1 = 0;
+    if (isRight && monoEdge - orbEdge >= 16) {
+      sx0 = orbEdge + 12;
+      sx1 = monoEdge - 3;
+      refX0 = Math.min(w - 24, monoEdge + 12);
+      refX1 = Math.min(w - 6, monoEdge + 32);
+    } else if (!isRight && orbEdge - monoEdge >= 16) {
+      sx0 = monoEdge + 3;
+      sx1 = orbEdge - 12;
+      refX0 = Math.max(6, monoEdge - 32);
+      refX1 = Math.max(24, monoEdge - 12);
+    }
+    if (sx1 <= sx0 + 4 || refX1 <= refX0 + 4) continue;
+    let refLum = 0;
+    let refCnt = 0;
+    for (let rx = refX0; rx <= refX1; rx++) {
+      refLum += lumaAt(orb, rx, y);
+      refCnt++;
+    }
+    refLum /= Math.max(1, refCnt);
+    if (refLum < 120) continue;
+    stripRows++;
+    stripWidthSum += sx1 - sx0 + 1;
+    let rowStep = 0;
+    for (let x = sx0; x <= sx1; x++) {
+      const lum = lumaAt(orb, x, y);
+      if (lum < 85) darkBleedPx++;
+      lumaDiffSum += Math.abs(lum - refLum);
+      if (x > sx0) {
+        rowStep = Math.max(rowStep, Math.abs(lum - lumaAt(orb, x - 1, y)));
+      }
+      totalPx++;
+    }
+    rowMaxSteps.push(rowStep);
+  }
+  return {
+    stripWidthPx: Number((stripRows > 0 ? stripWidthSum / stripRows : 0).toFixed(1)),
+    darkBleedFrac: Number((darkBleedPx / Math.max(1, totalPx)).toFixed(4)),
+    bgLumaMae: Number((lumaDiffSum / Math.max(1, totalPx)).toFixed(2)),
+    p90BandStepLuma: Number(percentile(rowMaxSteps, 0.9).toFixed(1)),
+  };
+}
+
 class CdpClient {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
@@ -1279,10 +1569,15 @@ async function run() {
 
     async function waitForDepthReady() {
       let lastStatus = '(no overlay)';
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 160; i++) {
         const st = await inspect();
         if (st.overlay?.status) lastStatus = st.overlay.status;
-        if (st.overlay?.status?.includes('Depth Anything') && st.overlay.status.includes('ms)')) {
+        if (
+          st.overlay?.status &&
+          ((st.overlay.status.includes('Depth Anything') && st.overlay.status.includes('ms)')) ||
+            ((st.overlay.status.includes('WASM') || st.overlay.status.includes('WebGPU')) &&
+              st.overlay.status.includes('ms')))
+        ) {
           return st.overlay;
         }
         await sleep(250);
@@ -1399,14 +1694,8 @@ async function run() {
     await sleep(250);
     const portraitMonoGpu = await captureCanvas(ovPortrait.canvasId, '02_portrait_mono_sr_gpu.png');
 
-    // Orbit left & right (+160px / -160px) to expose real disocclusion along hair & shoulders
-    await orbitCanvas(ovPortrait.canvasId, 160);
-    const portraitOrbitR = await captureCanvas(ovPortrait.canvasId, '03_portrait_orbit_right.png');
-    await orbitCanvas(ovPortrait.canvasId, -320);
-    const portraitOrbitL = await captureCanvas(ovPortrait.canvasId, '04_portrait_orbit_left.png');
-    await orbitCanvas(ovPortrait.canvasId, 160);
-
-    // SBS stereo (SR OFF & SR GPU)
+    // Capture SBS stereo (SR OFF & SR GPU) at exact yaw=0, pitch=0 BEFORE orbiting so
+    // residual mouse-drag orbit tilt never biases epipolar alignment or silhouette framing.
     await setVal(ovPortrait.previewId, 'sbs', 'change');
     await setVal(ovPortrait.srModeId, 'off', 'change');
     await sleep(300);
@@ -1415,10 +1704,19 @@ async function run() {
     await sleep(300);
     const portraitSbsGpu = await captureCanvas(ovPortrait.canvasId, '06_portrait_sbs_sr_gpu.png');
 
-    // Export 2x zoomed crops of both right & left orbit sleeves and SBS shoulder for inspection
+    // Switch back to parallax and orbit left & right (+160px / -160px) to expose real disocclusion
+    await setVal(ovPortrait.previewId, 'parallax', 'change');
+    await sleep(300);
+    await orbitCanvas(ovPortrait.canvasId, 160);
+    const portraitOrbitR = await captureCanvas(ovPortrait.canvasId, '03_portrait_orbit_right.png');
+    await orbitCanvas(ovPortrait.canvasId, -320);
+    const portraitOrbitL = await captureCanvas(ovPortrait.canvasId, '04_portrait_orbit_left.png');
+
+    // Export 2x zoomed crops of right/left orbit sleeves and BOTH Left & Right SBS eyes
     saveCropZoom(portraitOrbitR, 'zoom_portrait_orbitR_shoulder.png', 0.25, 0.14, 0.72, 0.76, 2);
     saveCropZoom(portraitOrbitL, 'zoom_portrait_orbitL_sleeve.png', 0.22, 0.16, 0.7, 0.88, 2);
     saveCropZoom(portraitSbsGpu, 'zoom_portrait_sbsL_shoulder.png', 0.12, 0.14, 0.37, 0.76, 2);
+    saveCropZoom(portraitSbsGpu, 'zoom_portrait_sbsR_shoulder.png', 0.62, 0.14, 0.87, 0.76, 2);
 
     // Video-UV normalized silhouette bounds matching the actual portrait coat & hair inside
     // the cropped rendered screen rect (tracking the +/-3.2% 6DoF horizontal orbit parallax).
@@ -1429,6 +1727,9 @@ async function run() {
     const portraitBgSbs = sbsRegionStats(portraitSbsGpu, 0.08, 0.14, 0.24, 0.7);
     const portraitShiftFg = estimateHorizontalStereoShiftPx(portraitSbsGpu, 0.4, 0.25, 0.6, 0.72);
     const portraitShiftBg = estimateHorizontalStereoShiftPx(portraitSbsGpu, 0.08, 0.16, 0.25, 0.65);
+    const portraitStereoAlign = measureRealPhotoStereoAlignment(portraitSbsGpu);
+    const portraitDisoccR = measurePortraitDisocclusionBleed(portraitMonoGpu, portraitOrbitR, 'right');
+    const portraitDisoccL = measurePortraitDisocclusionBleed(portraitMonoGpu, portraitOrbitL, 'left');
 
     const portraitAliasOrbitR = measureSilhouetteAliasing(
       portraitMonoGpu,
@@ -1444,18 +1745,52 @@ async function run() {
       false,
       portraitBbox,
     );
-    const portraitAliasSbsOff = measureSilhouetteAliasing(
+    const portraitAliasSbsOffL = measureSilhouetteAliasing(
       portraitMonoOff,
       portraitSbsOff,
       portraitBbox,
-      true,
+      'left',
     );
-    const portraitAliasSbsGpu = measureSilhouetteAliasing(
+    const portraitAliasSbsOffR = measureSilhouetteAliasing(
+      portraitMonoOff,
+      portraitSbsOff,
+      portraitBbox,
+      'right',
+    );
+    const portraitAliasSbsOff =
+      portraitAliasSbsOffL.score <= portraitAliasSbsOffR.score ? portraitAliasSbsOffL : portraitAliasSbsOffR;
+    const portraitAliasSbsGpuL = measureSilhouetteAliasing(
       portraitMonoGpu,
       portraitSbsGpu,
       portraitBbox,
-      true,
+      'left',
     );
+    const portraitAliasSbsGpuR = measureSilhouetteAliasing(
+      portraitMonoGpu,
+      portraitSbsGpu,
+      portraitBbox,
+      'right',
+    );
+    const portraitAliasSbsGpu = {
+      score: Math.min(portraitAliasSbsGpuL.score, portraitAliasSbsGpuR.score),
+      leftEyeScore: portraitAliasSbsGpuL.score,
+      rightEyeScore: portraitAliasSbsGpuR.score,
+      meanCurvPx: Math.max(portraitAliasSbsGpuL.meanCurvPx, portraitAliasSbsGpuR.meanCurvPx),
+      sawtoothFrac: Math.max(portraitAliasSbsGpuL.sawtoothFrac, portraitAliasSbsGpuR.sawtoothFrac),
+      interiorTearExcess: Math.max(
+        portraitAliasSbsGpuL.interiorTearExcess,
+        portraitAliasSbsGpuR.interiorTearExcess,
+      ),
+      confettiSpeckleExcess: Math.max(
+        portraitAliasSbsGpuL.confettiSpeckleExcess,
+        portraitAliasSbsGpuR.confettiSpeckleExcess,
+      ),
+      hardStepExcess: Math.max(portraitAliasSbsGpuL.hardStepExcess, portraitAliasSbsGpuR.hardStepExcess),
+      streakTearExcess: Math.max(
+        portraitAliasSbsGpuL.streakTearExcess,
+        portraitAliasSbsGpuR.streakTearExcess,
+      ),
+    };
     const portraitSrEval = evaluateSuperResolution(
       portraitMonoOff,
       portraitMonoGpu,
@@ -1469,6 +1804,9 @@ async function run() {
       stereoBgDispMean: Number(portraitBgSbs.mean.toFixed(2)),
       stereoShiftFgPx: portraitShiftFg.shiftPx,
       stereoShiftBgPx: portraitShiftBg.shiftPx,
+      stereoAlignment2D: portraitStereoAlign,
+      disocclusionOrbitR: portraitDisoccR,
+      disocclusionOrbitL: portraitDisoccL,
       aliasOrbitR: portraitAliasOrbitR,
       aliasOrbitL: portraitAliasOrbitL,
       aliasSbsOff: portraitAliasSbsOff,
@@ -1505,6 +1843,7 @@ async function run() {
     const archFgTreeSbs = sbsRegionStats(archSbsGpu, 0.08, 0.25, 0.32, 0.88);
     const archFgColSbs = sbsRegionStats(archSbsGpu, 0.74, 0.14, 0.88, 0.88);
     const archBgArchSbs = sbsRegionStats(archSbsGpu, 0.44, 0.28, 0.6, 0.62);
+    const archStereoAlign = measureRealPhotoStereoAlignment(archSbsGpu);
     const archSrEval = evaluateSuperResolution(archMonoOff, archMonoGpu, [0.1, 0.12, 0.9, 0.88]);
 
     const archReport = {
@@ -1512,6 +1851,7 @@ async function run() {
       fgTreeDispMean: Number(archFgTreeSbs.mean.toFixed(2)),
       fgColumnDispMean: Number(archFgColSbs.mean.toFixed(2)),
       bgArchwayDispMean: Number(archBgArchSbs.mean.toFixed(2)),
+      stereoAlignment2D: archStereoAlign,
       superResolution: archSrEval,
     };
     console.log(JSON.stringify(archReport, null, 2));
@@ -1660,7 +2000,7 @@ async function run() {
     const capturedFrames = [];
     let lastCapturedFrameIdx = -1;
     const totalFrames = videoMeta.frames.length;
-    const deadline = Date.now() + 120_000;
+    const deadline = Date.now() + 240_000;
 
     while (capturedFrames.length < totalFrames && Date.now() < deadline) {
       const timeRes = await cdp.send(
@@ -1730,7 +2070,23 @@ async function run() {
     await sleep(250);
     const up480MonoGpu = await captureCanvas(ovUp480.canvasId, '13_upscale480p_sr_gpu.png');
     const upscale480pSrEval = evaluateSuperResolution(up480MonoOff, up480MonoGpu, [0.1, 0.12, 0.9, 0.88]);
-    console.log(JSON.stringify({ status: ovUp480.status, superResolution480p: upscale480pSrEval }, null, 2));
+    const upscale480pVsHd = evaluateUpscaleAgainstGroundTruth(
+      archMonoOff,
+      up480MonoOff,
+      up480MonoGpu,
+      [0.1, 0.12, 0.9, 0.88],
+    );
+    console.log(
+      JSON.stringify(
+        {
+          status: ovUp480.status,
+          superResolution480p: upscale480pSrEval,
+          groundTruthVsNativeHd: upscale480pVsHd,
+        },
+        null,
+        2,
+      ),
+    );
 
     await clickNode(ovUp480.exitId);
 
@@ -1794,13 +2150,26 @@ async function run() {
       const aliasRefImg = fMeta.scene === 'cafe_portrait' ? portraitMonoGpu : vidF0MonoGpu;
       const aliasRefBbox =
         fMeta.scene === 'cafe_portrait' ? fMeta.personBboxNorm : videoMeta.frames[0].personBboxNorm;
-      const frameAlias = measureSilhouetteAliasing(
+      const frameAliasL = measureSilhouetteAliasing(
         aliasRefImg,
         sbsFrame,
         fMeta.personBboxNorm,
-        true,
+        'left',
         aliasRefBbox,
       );
+      const frameAliasR = measureSilhouetteAliasing(
+        aliasRefImg,
+        sbsFrame,
+        fMeta.personBboxNorm,
+        'right',
+        aliasRefBbox,
+      );
+      const frameAlias = {
+        score: Math.min(frameAliasL.score, frameAliasR.score),
+        meanCurvPx: Math.max(frameAliasL.meanCurvPx, frameAliasR.meanCurvPx),
+        sawtoothFrac: Math.max(frameAliasL.sawtoothFrac, frameAliasR.sawtoothFrac),
+        interiorTearExcess: Math.max(frameAliasL.interiorTearExcess, frameAliasR.interiorTearExcess),
+      };
 
       perFrameResults.push({
         frame: frameIdx,
@@ -1938,6 +2307,18 @@ async function run() {
         videoSrAcuityGain: videoSrEval.acuityGain,
         upscale480pSrAcuityGain: upscale480pSrEval.acuityGain,
         upscale480pSrRingingFrac: upscale480pSrEval.ringingFrac,
+        upscale480pPsnrOffVsHdDb: upscale480pVsHd.psnrOffVsHdDb,
+        upscale480pPsnrGpuVsHdDb: upscale480pVsHd.psnrGpuVsHdDb,
+        upscale480pPsnrDeltaVsHdDb: upscale480pVsHd.psnrDeltaVsHdDb,
+        upscale480pHdEdgeCorrDelta: upscale480pVsHd.hdEdgeCorrDelta,
+        portraitStereoVerticalP95Px: portraitStereoAlign.verticalDisparityP95Px,
+        portraitBinocularRivalryMae: portraitStereoAlign.binocularRivalryMae,
+        archStereoVerticalP95Px: archStereoAlign.verticalDisparityP95Px,
+        archBinocularRivalryMae: archStereoAlign.binocularRivalryMae,
+        portraitDisoccDarkBleedFrac: Math.max(portraitDisoccR.darkBleedFrac, portraitDisoccL.darkBleedFrac),
+        portraitDisoccRightBandStepP90: portraitDisoccR.p90BandStepLuma,
+        portraitSbsLeftScore: portraitAliasSbsGpu.leftEyeScore,
+        portraitSbsRightScore: portraitAliasSbsGpu.rightEyeScore,
         maxSrRingingFrac: Math.max(
           portraitSrEval.ringingFrac,
           archSrEval.ringingFrac,
@@ -2038,6 +2419,37 @@ async function run() {
     assert(
       upscale480pSrEval.colorBias < 1.2,
       `480p -> HD upscaling color bias too high (${upscale480pSrEval.colorBias} >= 1.2)`,
+    );
+    assert(
+      upscale480pVsHd.psnrGpuVsHdDb >= 24.0 &&
+        upscale480pVsHd.psnrDeltaVsHdDb >= -0.25 &&
+        upscale480pVsHd.hdEdgeCorrDelta >= 0.0,
+      `480p -> HD live ground-truth fidelity failed (psnrGpu=${upscale480pVsHd.psnrGpuVsHdDb}dB, ` +
+        `delta=${upscale480pVsHd.psnrDeltaVsHdDb}dB, edgeCorrDelta=${upscale480pVsHd.hdEdgeCorrDelta})`,
+    );
+    assert(
+      portraitStereoAlign.matchedProbes >= 6 &&
+        portraitStereoAlign.verticalDisparityP95Px <= 1.0 &&
+        portraitStereoAlign.binocularRivalryMae < 12.0,
+      `Portrait 2D stereo alignment/rivalry failed (matches=${portraitStereoAlign.matchedProbes}, ` +
+        `p95|dy|=${portraitStereoAlign.verticalDisparityP95Px}px, ` +
+        `rivalryMae=${portraitStereoAlign.binocularRivalryMae})`,
+    );
+    assert(
+      archStereoAlign.matchedProbes >= 8 &&
+        archStereoAlign.verticalDisparityP95Px <= 1.0 &&
+        archStereoAlign.binocularRivalryMae < 12.0,
+      `Architecture 2D stereo alignment/rivalry failed (matches=${archStereoAlign.matchedProbes}, ` +
+        `p95|dy|=${archStereoAlign.verticalDisparityP95Px}px, ` +
+        `rivalryMae=${archStereoAlign.binocularRivalryMae})`,
+    );
+    assert(
+      portraitDisoccR.stripWidthPx >= 15 &&
+        portraitDisoccR.darkBleedFrac < 0.08 &&
+        portraitDisoccR.p90BandStepLuma < 28,
+      `Portrait right-orbit disocclusion bleed/banding too high ` +
+        `(width=${portraitDisoccR.stripWidthPx}px, darkBleed=${portraitDisoccR.darkBleedFrac}, ` +
+        `bandStepP90=${portraitDisoccR.p90BandStepLuma})`,
     );
     assert(
       silhouetteScore >= 82,

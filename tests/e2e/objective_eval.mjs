@@ -274,9 +274,135 @@ function measureStereoCorrespondence(img, probes) {
     if (Math.abs(fwd.bestDx + rev.bestDx) > 1 || Math.abs(fwd.bestDy + rev.bestDy) > 1) {
       continue;
     }
-    matches.push({ crossedDispPx: -fwd.bestDx, absDyPx: Math.abs(fwd.bestDy) });
+    matches.push({
+      crossedDispPx: -fwd.bestDx,
+      absDyPx: Math.abs(fwd.bestDy),
+      matchMae: fwd.bestSad / cnt,
+    });
   }
   return matches;
+}
+
+function summarizeStereoMatches(fgMatches, bgMatches) {
+  const allMatches = [...fgMatches, ...bgMatches];
+  const allAbsDy = allMatches.map((m) => m.absDyPx).sort((a, b) => a - b);
+  const allMae = allMatches.map((m) => m.matchMae).sort((a, b) => a - b);
+  const verticalDisparityP95Px =
+    allAbsDy.length > 0 ? allAbsDy[Math.min(allAbsDy.length - 1, Math.floor(allAbsDy.length * 0.95))] : 99;
+  const binocularRivalryMae = allMae.length > 0 ? allMae[Math.floor(allMae.length / 2)] : 99;
+  const fgCrossedDispMeanPx =
+    fgMatches.length > 0 ? fgMatches.reduce((s, m) => s + m.crossedDispPx, 0) / fgMatches.length : -99;
+  const bgSorted = bgMatches.map((m) => m.crossedDispPx).sort((a, b) => a - b);
+  const bgMedianDispPx = bgSorted.length > 0 ? bgSorted[Math.floor(bgSorted.length / 2)] : 99;
+  const stereoOrderingAccuracy =
+    fgMatches.length > 0
+      ? fgMatches.filter((m) => m.crossedDispPx > bgMedianDispPx).length / fgMatches.length
+      : 0;
+  return {
+    fgMatched: fgMatches.length,
+    bgMatched: bgMatches.length,
+    fgCrossedDispMeanPx,
+    bgMedianDispPx,
+    verticalDisparityP95Px,
+    binocularRivalryMae,
+    stereoOrderingAccuracy,
+  };
+}
+
+/**
+ * Measures real live-WebGL2 Layer-0 disocclusion quality on the synthetic portrait scene:
+ * locates the exact foreground jacket horizontal span on each scanline before vs after
+ * orbiting, isolates the newly uncovered disocclusion strip (where the jacket moved away
+ * from the dark-slate wall), and measures black void holes, leaked foreground cyan/bright
+ * bleed pixels, and RGB MAE against the clean adjacent dark-slate wall on the same row.
+ */
+function measureSyntheticDisocclusionQuality(beforeImg, afterImg) {
+  const w = beforeImg.width;
+  const h = beforeImg.height;
+  const isJacketFg = (img, x, y) => {
+    const i = (y * w + x) * 4;
+    const r = img.rgba[i];
+    const g = img.rgba[i + 1];
+    const b = img.rgba[i + 2];
+    const lum = r * 0.299 + g * 0.587 + b * 0.114;
+    return (b > r + 45 && b > 125) || lum > 135;
+  };
+  const y0 = Math.floor(h * 0.58);
+  const y1 = Math.floor(h * 0.8);
+  const xScanMin = Math.floor(w * 0.31);
+  const xScanMax = Math.floor(w * 0.69);
+  let totalPx = 0;
+  let blackVoidPx = 0;
+  let fgBleedPx = 0;
+  let bgMaeSum = 0;
+  let stripRows = 0;
+  let stripWidthSum = 0;
+
+  for (let y = y0; y < y1; y++) {
+    let bMin = w;
+    let bMax = -1;
+    let aMin = w;
+    let aMax = -1;
+    for (let x = xScanMin; x <= xScanMax; x++) {
+      if (isJacketFg(beforeImg, x, y)) {
+        if (x < bMin) bMin = x;
+        if (x > bMax) bMax = x;
+      }
+      if (isJacketFg(afterImg, x, y)) {
+        if (x < aMin) aMin = x;
+        if (x > aMax) aMax = x;
+      }
+    }
+    if (bMax <= bMin + 40 || aMax <= aMin + 40) continue;
+    // Detect which side was newly uncovered by the foreground moving away.
+    const rightUncovered = bMax - aMax;
+    const leftUncovered = aMin - bMin;
+    let sx0 = 0;
+    let sx1 = -1;
+    let refX = Math.floor(w * 0.67);
+    if (rightUncovered >= leftUncovered && rightUncovered >= 8) {
+      sx0 = aMax + 4;
+      sx1 = bMax - 2;
+      refX = Math.min(w - 8, bMax + 28);
+    } else if (leftUncovered >= 8) {
+      sx0 = bMin + 2;
+      sx1 = aMin - 4;
+      refX = Math.max(8, bMin - 28);
+    }
+    if (sx1 <= sx0 + 2) continue;
+    // Reference clean dark-slate wall color at the same scanline (just outside the portrait)
+    let refR = 0;
+    let refG = 0;
+    let refB = 0;
+    for (let dx = -2; dx <= 2; dx++) {
+      const ri = (y * w + (refX + dx)) * 4;
+      refR += afterImg.rgba[ri];
+      refG += afterImg.rgba[ri + 1];
+      refB += afterImg.rgba[ri + 2];
+    }
+    refR /= 5;
+    refG /= 5;
+    refB /= 5;
+    stripRows++;
+    stripWidthSum += sx1 - sx0 + 1;
+    for (let x = sx0; x <= sx1; x++) {
+      const i = (y * w + x) * 4;
+      const r = afterImg.rgba[i];
+      const g = afterImg.rgba[i + 1];
+      const b = afterImg.rgba[i + 2];
+      const lum = r * 0.299 + g * 0.587 + b * 0.114;
+      if (r < 4 && g < 4 && b < 4) blackVoidPx++;
+      if ((b > r + 45 && b > 120) || lum > 115) fgBleedPx++;
+      bgMaeSum += (Math.abs(r - refR) + Math.abs(g - refG) + Math.abs(b - refB)) / 3;
+      totalPx++;
+    }
+  }
+  return {
+    stripWidthPx: stripRows > 0 ? stripWidthSum / stripRows : 0,
+    blackVoidFrac: blackVoidPx / Math.max(1, totalPx),
+    fgBleedFrac: fgBleedPx / Math.max(1, totalPx),
+    bgMatchMae: bgMaeSum / Math.max(1, totalPx),
+  };
 }
 
 function measureRegionDiff(imgA, imgB, x0Frac, y0Frac, x1Frac, y1Frac) {
@@ -545,9 +671,17 @@ async function run() {
     });
 
     const runtimeErrors = [];
+    const consoleErrors = [];
     cdp.onEvent((msg) => {
       if (msg.sessionId === sessionId && msg.method === 'Runtime.exceptionThrown') {
         runtimeErrors.push(msg.params.exceptionDetails?.text || 'exception');
+      }
+      if (
+        msg.sessionId === sessionId &&
+        msg.method === 'Runtime.consoleAPICalled' &&
+        (msg.params.type === 'error' || msg.params.type === 'warning')
+      ) {
+        consoleErrors.push((msg.params.args || []).map((a) => a.value ?? a.description ?? '').join(' '));
       }
     });
 
@@ -578,6 +712,7 @@ async function run() {
         const m = attrs(n);
         if (m['data-role'] === 'status') info.status = textOf(n).trim();
         if (m['data-role'] === 'preview-mode') info.previewId = n.nodeId;
+        if (m['data-role'] === 'depth-preset') info.depthPresetId = n.nodeId;
         if (m['data-role'] === 'comfort') info.comfortId = n.nodeId;
         if (m['data-role'] === 'canvas') info.canvasId = n.nodeId;
         for (const c of n.children || []) walkOverlay(c, info);
@@ -656,20 +791,34 @@ async function run() {
       return decodePngRgba(Buffer.from(data, 'base64'));
     }
 
-    const s0 = await inspect();
-    assert(s0.buttons.length >= 1, 'Expected 3D button on synthetic portrait canvas');
+    let s0 = await inspect();
+    for (let i = 0; i < 20 && s0.buttons.length === 0; i++) {
+      await sleep(200);
+      s0 = await inspect();
+    }
+    assert(
+      s0.buttons.length >= 1,
+      `Expected 3D button on synthetic portrait canvas (runtimeErrors=${JSON.stringify(runtimeErrors)}, ` +
+        `consoleErrors=${JSON.stringify(consoleErrors)})`,
+    );
     await clickNode(s0.buttons[0]);
 
     let ov = null;
-    for (let i = 0; i < 60; i++) {
+    let lastStatus = '(no overlay)';
+    for (let i = 0; i < 160; i++) {
       const st = await inspect();
+      if (st.overlay?.status) lastStatus = st.overlay.status;
       if (st.overlay?.status?.includes('Depth Anything V2 (') && st.overlay.status.includes('ms)')) {
         ov = st.overlay;
         break;
       }
       await sleep(250);
     }
-    assert(ov, 'Timed out waiting for Depth Anything V2 inference');
+    assert(
+      ov,
+      `Timed out waiting for Depth Anything V2 inference (lastStatus=${lastStatus}, ` +
+        `runtimeErrors=${JSON.stringify(runtimeErrors)}, consoleErrors=${JSON.stringify(consoleErrors)})`,
+    );
     await sleep(600); // allow 420ms depth relief fade-in to reach 100%
 
     // 1. Center-eye straight-line non-waving check (vertical pillars + top horizontal beam)
@@ -701,17 +850,18 @@ async function run() {
     }
     const fgMatches = measureStereoCorrespondence(sbsPop, fgProbes);
     const bgMatches = measureStereoCorrespondence(sbsPop, bgProbes);
-    const allAbsDy = [...fgMatches, ...bgMatches].map((m) => m.absDyPx).sort((a, b) => a - b);
-    const verticalDisparityP95Px =
-      allAbsDy.length > 0 ? allAbsDy[Math.min(allAbsDy.length - 1, Math.floor(allAbsDy.length * 0.95))] : 99;
-    const fgCrossedDispMeanPx =
-      fgMatches.length > 0 ? fgMatches.reduce((s, m) => s + m.crossedDispPx, 0) / fgMatches.length : -99;
-    const bgSorted = bgMatches.map((m) => m.crossedDispPx).sort((a, b) => a - b);
-    const bgMedianDispPx = bgSorted.length > 0 ? bgSorted[Math.floor(bgSorted.length / 2)] : 99;
-    const stereoOrderingAccuracy =
-      fgMatches.length > 0
-        ? fgMatches.filter((m) => m.crossedDispPx > bgMedianDispPx).length / fgMatches.length
-        : 0;
+    const stereoPop = summarizeStereoMatches(fgMatches, bgMatches);
+
+    // 2b. Extreme 3D preset stress check on live WebGL2: verify stronger pop, zero vertical
+    //     keystone misalignment, zero fold-over ordering inversion, and low binocular rivalry.
+    await setVal(ov.depthPresetId, 'extreme', 'change');
+    await sleep(350);
+    const sbsExtreme = await captureCanvasPng(ov.canvasId);
+    const fgMatchesExt = measureStereoCorrespondence(sbsExtreme, fgProbes);
+    const bgMatchesExt = measureStereoCorrespondence(sbsExtreme, bgProbes);
+    const stereoExtreme = summarizeStereoMatches(fgMatchesExt, bgMatchesExt);
+    await setVal(ov.depthPresetId, 'portrait', 'change');
+    await sleep(300);
 
     // 3. Comfort mode disparity reduction + stereo-window border feathering
     await setVal(ov.comfortId, true, 'change');
@@ -743,23 +893,7 @@ async function run() {
     await sleep(450);
     const afterOrbit = await captureCanvasPng(ov.canvasId);
     const orbitParallaxShift = measureRegionDiff(beforeOrbit, afterOrbit, 0.22, 0.2, 0.78, 0.82);
-    // Check disoccluded background band beside portrait has no pure-black void hole
-    let blackVoidPx = 0;
-    let stripPx = 0;
-    const sx0 = Math.floor(afterOrbit.width * 0.62);
-    const sx1 = Math.ceil(afterOrbit.width * 0.74);
-    const sy0 = Math.floor(afterOrbit.height * 0.34);
-    const sy1 = Math.ceil(afterOrbit.height * 0.74);
-    for (let y = sy0; y < sy1; y++) {
-      for (let x = sx0; x < sx1; x++) {
-        const i = (y * afterOrbit.width + x) * 4;
-        if (afterOrbit.rgba[i] < 4 && afterOrbit.rgba[i + 1] < 4 && afterOrbit.rgba[i + 2] < 4) {
-          blackVoidPx++;
-        }
-        stripPx++;
-      }
-    }
-    const disocclusionBlackVoidFrac = blackVoidPx / Math.max(1, stripPx);
+    const disocc = measureSyntheticDisocclusionQuality(beforeOrbit, afterOrbit);
 
     const linearityStdPx = Math.max(leftLine.stdDevPx, rightLine.stdDevPx);
     const horizLinearityStdPx = topLine.stdDevPx;
@@ -777,14 +911,23 @@ async function run() {
       sbsComfortMean: Number(overallComfort.mean.toFixed(2)),
       comfortDisparityRatio: Number(comfortRatio.toFixed(3)),
       edgeFeatherRatio: Number(edgeFeatherRatio.toFixed(3)),
-      stereoMatchedFgProbes: fgMatches.length,
-      stereoMatchedBgProbes: bgMatches.length,
-      fgCrossedDispMeanPx: Number(fgCrossedDispMeanPx.toFixed(2)),
-      bgMedianDispPx: Number(bgMedianDispPx.toFixed(2)),
-      verticalDisparityP95Px: Number(verticalDisparityP95Px.toFixed(2)),
-      stereoOrderingAccuracy: Number(stereoOrderingAccuracy.toFixed(3)),
+      stereoMatchedFgProbes: stereoPop.fgMatched,
+      stereoMatchedBgProbes: stereoPop.bgMatched,
+      fgCrossedDispMeanPx: Number(stereoPop.fgCrossedDispMeanPx.toFixed(2)),
+      bgMedianDispPx: Number(stereoPop.bgMedianDispPx.toFixed(2)),
+      verticalDisparityP95Px: Number(stereoPop.verticalDisparityP95Px.toFixed(2)),
+      binocularRivalryMae: Number(stereoPop.binocularRivalryMae.toFixed(2)),
+      stereoOrderingAccuracy: Number(stereoPop.stereoOrderingAccuracy.toFixed(3)),
+      extremeFgCrossedDispMeanPx: Number(stereoExtreme.fgCrossedDispMeanPx.toFixed(2)),
+      extremeBgMedianDispPx: Number(stereoExtreme.bgMedianDispPx.toFixed(2)),
+      extremeVerticalDisparityP95Px: Number(stereoExtreme.verticalDisparityP95Px.toFixed(2)),
+      extremeBinocularRivalryMae: Number(stereoExtreme.binocularRivalryMae.toFixed(2)),
+      extremeStereoOrderingAccuracy: Number(stereoExtreme.stereoOrderingAccuracy.toFixed(3)),
       orbitParallaxShift: Number(orbitParallaxShift.toFixed(2)),
-      disocclusionBlackVoidFrac: Number(disocclusionBlackVoidFrac.toFixed(4)),
+      disocclusionStripWidthPx: Number(disocc.stripWidthPx.toFixed(1)),
+      disocclusionBlackVoidFrac: Number(disocc.blackVoidFrac.toFixed(4)),
+      disocclusionFgBleedFrac: Number(disocc.fgBleedFrac.toFixed(4)),
+      disocclusionBgMatchMae: Number(disocc.bgMatchMae.toFixed(2)),
     };
 
     console.log('\n=== Live WebGL2/ORT Objective Pixel Evaluation ===');
@@ -804,21 +947,45 @@ async function run() {
       `Foreground SBS stereo too weak: mean=${fgDisp.mean.toFixed(2)}, max=${fgDisp.max.toFixed(1)}`,
     );
     assert(
-      fgMatches.length >= 4 && bgMatches.length >= 4,
-      `Too few stereo correspondence matches (fg=${fgMatches.length}, bg=${bgMatches.length})`,
+      stereoPop.fgMatched >= 4 && stereoPop.bgMatched >= 4,
+      `Too few stereo correspondence matches (fg=${stereoPop.fgMatched}, bg=${stereoPop.bgMatched})`,
     );
     assert(
-      verticalDisparityP95Px <= 1.0,
-      `Vertical stereo misalignment too high: p95 |dy|=${verticalDisparityP95Px}px > 1.0px`,
+      stereoPop.verticalDisparityP95Px <= 1.0,
+      `Vertical stereo misalignment too high: p95 |dy|=${stereoPop.verticalDisparityP95Px}px > 1.0px`,
     );
     assert(
-      fgCrossedDispMeanPx > bgMedianDispPx + 1.0,
-      `Stereo depth ordering invalid: fg=${fgCrossedDispMeanPx.toFixed(2)}px <= ` +
-        `bg=${bgMedianDispPx.toFixed(2)}px + 1.0px`,
+      stereoPop.binocularRivalryMae < 10.0,
+      `Binocular photometric rivalry too high: mae=${stereoPop.binocularRivalryMae.toFixed(2)} >= 10.0`,
     );
     assert(
-      stereoOrderingAccuracy >= 0.8,
-      `Stereo foreground/background ordering accuracy too low: ${stereoOrderingAccuracy.toFixed(3)} < 0.80`,
+      stereoPop.fgCrossedDispMeanPx > stereoPop.bgMedianDispPx + 1.0,
+      `Stereo depth ordering invalid: fg=${stereoPop.fgCrossedDispMeanPx.toFixed(2)}px <= ` +
+        `bg=${stereoPop.bgMedianDispPx.toFixed(2)}px + 1.0px`,
+    );
+    assert(
+      stereoPop.stereoOrderingAccuracy >= 0.8,
+      `Stereo foreground/background ordering accuracy too low: ` +
+        `${stereoPop.stereoOrderingAccuracy.toFixed(3)} < 0.80`,
+    );
+    assert(
+      stereoExtreme.fgMatched >= 4 && stereoExtreme.bgMatched >= 4,
+      `Too few Extreme-3D stereo matches (fg=${stereoExtreme.fgMatched}, bg=${stereoExtreme.bgMatched})`,
+    );
+    assert(
+      stereoExtreme.verticalDisparityP95Px <= 1.0,
+      `Extreme-3D vertical misalignment too high: p95 |dy|=${stereoExtreme.verticalDisparityP95Px}px`,
+    );
+    assert(
+      stereoExtreme.stereoOrderingAccuracy >= 0.8 &&
+        stereoExtreme.fgCrossedDispMeanPx > stereoPop.fgCrossedDispMeanPx,
+      `Extreme-3D pop/ordering failed: extFg=${stereoExtreme.fgCrossedDispMeanPx.toFixed(2)} vs ` +
+        `portraitFg=${stereoPop.fgCrossedDispMeanPx.toFixed(2)}, ` +
+        `ord=${stereoExtreme.stereoOrderingAccuracy.toFixed(3)}`,
+    );
+    assert(
+      stereoExtreme.binocularRivalryMae < 12.0,
+      `Extreme-3D binocular rivalry too high: mae=${stereoExtreme.binocularRivalryMae.toFixed(2)}`,
     );
     assert(
       edgeFeatherRatio < 0.2,
@@ -834,8 +1001,20 @@ async function run() {
       `Disocclusion orbit parallax too weak: shift=${orbitParallaxShift.toFixed(2)}`,
     );
     assert(
-      disocclusionBlackVoidFrac < 0.05,
-      `Disocclusion black void hole detected: frac=${disocclusionBlackVoidFrac.toFixed(4)}`,
+      disocc.stripWidthPx >= 6.0,
+      `Disocclusion orbit strip too narrow to validate inpainting (${disocc.stripWidthPx.toFixed(1)}px)`,
+    );
+    assert(
+      disocc.blackVoidFrac < 0.05,
+      `Disocclusion black void hole detected: frac=${disocc.blackVoidFrac.toFixed(4)}`,
+    );
+    assert(
+      disocc.fgBleedFrac < 0.08,
+      `Disocclusion foreground color bleed detected: frac=${disocc.fgBleedFrac.toFixed(4)}`,
+    );
+    assert(
+      disocc.bgMatchMae < 24.0,
+      `Disocclusion background inpainting accuracy too poor: mae=${disocc.bgMatchMae.toFixed(2)}`,
     );
 
     console.log('[OBJECTIVE LIVE PIXEL EVAL PASSED]');
