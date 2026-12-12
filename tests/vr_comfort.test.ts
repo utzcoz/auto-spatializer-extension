@@ -12,6 +12,7 @@ import {
   intersectRayWithAnchoredPanel,
   nextDepthPreset,
   nextSuperResolutionMode,
+  projectSpatialVertex,
 } from '../src/shared/vr_comfort';
 
 describe('computeAnchorFromViewerTransform', () => {
@@ -72,6 +73,8 @@ describe('applyVrComfortBounds', () => {
     expect(safe.convergence).toBe(0.6);
     expect(safe.curvature).toBe(0.3);
     expect(safe.popOutScale).toBeLessThan(1);
+    expect(safe.edgeFeather).toBe(0.14);
+    expect(safe.popOutBreakout).toBe(0);
 
     const full = applyVrComfortBounds({
       depthScale: 0.5,
@@ -82,7 +85,62 @@ describe('applyVrComfortBounds', () => {
     expect(full.depthScale).toBe(0.5);
     expect(full.convergence).toBe(0.35);
     expect(full.popOutScale).toBe(1);
-    expect(full.edgeFeather).toBeGreaterThanOrEqual(0.07);
+    expect(full.edgeFeather).toBe(0);
+    expect(full.popOutBreakout).toBeGreaterThanOrEqual(0.45);
+  });
+
+  it('produces frame-breaking pop-out ahead of border and rigid 6DoF parallax', () => {
+    const fgBorder = projectSpatialVertex({
+      u: 0.5,
+      v: 0.99,
+      rawDepth: 0.95,
+      screenWidth: 3.64,
+      screenHeight: 2.05,
+      screenDistance: 2.7,
+      depthScale: 0.66,
+      convergence: 0.445,
+      curvature: 0.0,
+      popOutScale: 1.0,
+      edgeFeather: 0.0,
+      popOutBreakout: 0.5,
+      depthContrast: 1.0,
+      headLocalPos: { x: 0, y: 0, z: 0 },
+    });
+    const fgMovedHead = projectSpatialVertex({
+      u: 0.5,
+      v: 0.99,
+      rawDepth: 0.95,
+      screenWidth: 3.64,
+      screenHeight: 2.05,
+      screenDistance: 2.7,
+      depthScale: 0.66,
+      convergence: 0.445,
+      curvature: 0.0,
+      popOutScale: 1.0,
+      edgeFeather: 0.0,
+      popOutBreakout: 0.5,
+      depthContrast: 1.0,
+      headLocalPos: { x: 0.25, y: 0.1, z: -0.15 },
+    });
+    const bgBorder = projectSpatialVertex({
+      u: 0.5,
+      v: 0.99,
+      rawDepth: 0.05,
+      screenWidth: 3.64,
+      screenHeight: 2.05,
+      screenDistance: 2.7,
+      depthScale: 0.66,
+      convergence: 0.445,
+      curvature: 0.0,
+      popOutScale: 1.0,
+      edgeFeather: 0.0,
+      popOutBreakout: 0.5,
+      depthContrast: 1.0,
+    });
+    const fgAng = Math.abs(fgBorder.y / fgBorder.z);
+    const bgAng = Math.abs(bgBorder.y / bgBorder.z);
+    expect(fgAng / bgAng).toBeGreaterThanOrEqual(1.25);
+    expect(fgMovedHead).toEqual(fgBorder);
   });
 });
 

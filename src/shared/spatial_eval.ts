@@ -68,6 +68,7 @@ export interface SpatializerEvaluationReport {
       faceRoundnessMeters: number;
       noseReliefMeters: number;
       edgePopViolationMeters: number;
+      frameBreakoutRatio: number;
       nearVergenceDeg: number;
       focalDiopterOffset: number;
       totalDepthSpanMeters: number;
@@ -82,7 +83,8 @@ export interface SpatializerEvaluationReport {
       twoLayerCliffStretchAlpha: number;
     }>;
     antiWavingAndTemporalStability: EvalCategoryResult<{
-      maxRayAngularErrorDeg: number;
+      maxHeadMorphErrorMeters: number;
+      rigidHeadParallaxDeg: number;
       staticBackgroundJitterU8: number;
       temporalGradientError: number;
       temporalAlignmentError: number;
@@ -230,6 +232,7 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
       curvature: b.curvature,
       popOutScale: b.popOutScale,
       edgeFeather: b.edgeFeather,
+      popOutBreakout: b.popOutBreakout,
       depthContrast: comfortMode ? Math.min(cfg.depthContrast, 1.1) : cfg.depthContrast,
     });
   };
@@ -242,14 +245,21 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   const fgComfort = projectAt(0.95, true);
   const bgComfort = projectAt(0.05, true);
 
-  // Stereo window violation probe along all 4 outer borders
+  // VR Comfort stereo window violation probe along all 4 outer borders
   const borderSamples = [
-    projectAt(0.95, false, 0.005, 0.5),
-    projectAt(0.95, false, 0.995, 0.5),
-    projectAt(0.95, false, 0.5, 0.005),
-    projectAt(0.95, false, 0.5, 0.995),
+    projectAt(0.95, true, 0.005, 0.5),
+    projectAt(0.95, true, 0.995, 0.5),
+    projectAt(0.95, true, 0.5, 0.005),
+    projectAt(0.95, true, 0.5, 0.995),
   ];
   const edgePopViolationMeters = Number(Math.max(0, ...borderSamples.map((s) => s.z - s.screenZ)).toFixed(4));
+
+  // Default pop-out frame break-out ratio: foreground angular boundary vs recessed background border
+  const fgEdge = projectAt(0.95, false, 0.5, 0.99);
+  const bgEdge = projectAt(0.05, false, 0.5, 0.99);
+  const frameBreakoutRatio = Number(
+    (Math.abs(fgEdge.y / fgEdge.z) / Math.max(1e-5, Math.abs(bgEdge.y / bgEdge.z))).toFixed(3),
+  );
 
   const screenZ = -dist;
   const popAheadOfScreenMeters = Number((fg.z - screenZ).toFixed(4));
@@ -336,9 +346,12 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   if (noseReliefMeters < 0.012) {
     issues.push(`Near peak is hard-clamped flat (z(1.0)-z(0.95) = ${noseReliefMeters.toFixed(3)}m < 0.012m)`);
   }
-  // 4. Stereo window violation check (< 1% of 2.7m distance = imperceptible)
+  // 4. VR Comfort stereo window safety + Default mode frame-breaking foreground pop-out
   if (edgePopViolationMeters > 0.025) {
     issues.push(`Stereo window edge violation (${edgePopViolationMeters.toFixed(3)}m ahead of frame border)`);
+  }
+  if (frameBreakoutRatio < 1.25) {
+    issues.push(`Frame-breaking foreground breakout ratio (${frameBreakoutRatio}) < 1.25x`);
   }
   // 5. Cinema FOV size & binocular fit (calm 68°x48° mid-theater scale inside lens sweet spot)
   if (screen16x9FovHDeg < 64 || screen16x9FovHDeg > 72) {
@@ -373,6 +386,7 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   if (backgroundBehindScreenMeters < 0.5) score -= 10;
   if (faceRoundnessMeters < 0.06 || noseReliefMeters < 0.012) score -= 25;
   if (edgePopViolationMeters > 0.025) score -= 20;
+  if (frameBreakoutRatio < 1.25) score -= 15;
   if (screen16x9FovHDeg < 64 || screen16x9FovHDeg > 72) score -= 20;
   if (screenPortraitFovVDeg > 52 || narrowHmdClampedFovHDeg > 66 || !hudClearsScreen) score -= 15;
   if (comfortDisparityRatio >= 0.6) score -= 15;
@@ -395,6 +409,7 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
       faceRoundnessMeters,
       noseReliefMeters,
       edgePopViolationMeters,
+      frameBreakoutRatio,
       nearVergenceDeg,
       focalDiopterOffset,
       totalDepthSpanMeters,
@@ -419,60 +434,104 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   const screenSize = computeComfortableScreenSize(16 / 9, dist);
   const cfg = getDepthPresetConfig(DEFAULT_SETTINGS.depthPreset);
 
-  // 1. Center-eye & 6DoF off-center head-motion ray angular deviation across UV grid & depth range (0..1)
+  // 1. Rigid world-anchored 6DoF mesh stability & genuine head-motion parallax across UV/depth
   const headPositions = [
     { x: 0, y: 0, z: 0 },
     { x: 0.25, y: 0.12, z: -0.15 },
     { x: -0.22, y: -0.08, z: 0.18 },
   ];
-  let maxRayAngularErrorDeg = 0;
+  const baseBounds = applyVrComfortBounds({
+    depthScale: DEFAULT_SETTINGS.depthScale,
+    convergence: DEFAULT_SETTINGS.convergence,
+    curvature: cfg.curvature,
+    comfortMode: DEFAULT_SETTINGS.comfortMode,
+  });
+  const baseEff = computeXrEffectiveDepthScale(
+    baseBounds.depthScale,
+    dist,
+    DEFAULT_SETTINGS.depthPreset,
+    DEFAULT_SETTINGS.comfortMode,
+  );
+  let maxHeadMorphErrorMeters = 0;
   for (const headLocalPos of headPositions) {
     for (const u of [0.15, 0.3, 0.5, 0.7, 0.85]) {
       for (const v of [0.2, 0.5, 0.8]) {
-        const flat = projectSpatialVertex({
-          u,
-          v,
-          rawDepth: DEFAULT_SETTINGS.convergence,
-          screenWidth: screenSize.width,
-          screenHeight: screenSize.height,
-          screenDistance: dist,
-          depthScale: 1.2,
-          convergence: DEFAULT_SETTINGS.convergence,
-          curvature: cfg.curvature,
-          popOutScale: 1.0,
-          edgeFeather: 0.03,
-          depthContrast: cfg.depthContrast,
-          headLocalPos,
-        });
-        const flatAx = Math.atan2(flat.x - headLocalPos.x, -(flat.z - headLocalPos.z));
-        const flatAy = Math.atan2(flat.y - headLocalPos.y, -(flat.z - headLocalPos.z));
         for (const d of [0.0, 0.25, 0.5, 0.75, 1.0]) {
-          const moved = projectSpatialVertex({
+          const centerVert = projectSpatialVertex({
             u,
             v,
             rawDepth: d,
             screenWidth: screenSize.width,
             screenHeight: screenSize.height,
             screenDistance: dist,
-            depthScale: 1.2,
-            convergence: DEFAULT_SETTINGS.convergence,
+            depthScale: baseEff,
+            convergence: baseBounds.convergence,
             curvature: cfg.curvature,
-            popOutScale: 1.0,
-            edgeFeather: 0.03,
+            popOutScale: baseBounds.popOutScale,
+            edgeFeather: baseBounds.edgeFeather,
+            popOutBreakout: baseBounds.popOutBreakout,
+            depthContrast: cfg.depthContrast,
+            headLocalPos: { x: 0, y: 0, z: 0 },
+          });
+          const movedVert = projectSpatialVertex({
+            u,
+            v,
+            rawDepth: d,
+            screenWidth: screenSize.width,
+            screenHeight: screenSize.height,
+            screenDistance: dist,
+            depthScale: baseEff,
+            convergence: baseBounds.convergence,
+            curvature: cfg.curvature,
+            popOutScale: baseBounds.popOutScale,
+            edgeFeather: baseBounds.edgeFeather,
+            popOutBreakout: baseBounds.popOutBreakout,
             depthContrast: cfg.depthContrast,
             headLocalPos,
           });
-          const errX =
-            (Math.abs(Math.atan2(moved.x - headLocalPos.x, -(moved.z - headLocalPos.z)) - flatAx) * 180) /
-            Math.PI;
-          const errY =
-            (Math.abs(Math.atan2(moved.y - headLocalPos.y, -(moved.z - headLocalPos.z)) - flatAy) * 180) /
-            Math.PI;
-          maxRayAngularErrorDeg = Math.max(maxRayAngularErrorDeg, errX, errY);
+          maxHeadMorphErrorMeters = Math.max(
+            maxHeadMorphErrorMeters,
+            Math.hypot(movedVert.x - centerVert.x, movedVert.y - centerVert.y, movedVert.z - centerVert.z),
+          );
         }
       }
     }
   }
+  const fgRig = projectSpatialVertex({
+    u: 0.5,
+    v: 0.45,
+    rawDepth: 0.95,
+    screenWidth: screenSize.width,
+    screenHeight: screenSize.height,
+    screenDistance: dist,
+    depthScale: baseEff,
+    convergence: baseBounds.convergence,
+    curvature: cfg.curvature,
+    popOutScale: baseBounds.popOutScale,
+    edgeFeather: baseBounds.edgeFeather,
+    popOutBreakout: baseBounds.popOutBreakout,
+    depthContrast: cfg.depthContrast,
+  });
+  const bgRig = projectSpatialVertex({
+    u: 0.5,
+    v: 0.45,
+    rawDepth: 0.05,
+    screenWidth: screenSize.width,
+    screenHeight: screenSize.height,
+    screenDistance: dist,
+    depthScale: baseEff,
+    convergence: baseBounds.convergence,
+    curvature: cfg.curvature,
+    popOutScale: baseBounds.popOutScale,
+    edgeFeather: baseBounds.edgeFeather,
+    popOutBreakout: baseBounds.popOutBreakout,
+    depthContrast: cfg.depthContrast,
+  });
+  const fgA0 = Math.atan2(fgRig.x, -fgRig.z);
+  const bgA0 = Math.atan2(bgRig.x, -bgRig.z);
+  const fgA1 = Math.atan2(fgRig.x - 0.15, -fgRig.z);
+  const bgA1 = Math.atan2(bgRig.x - 0.15, -bgRig.z);
+  const rigidHeadParallaxDeg = Number(((Math.abs(fgA1 - bgA1 - (fgA0 - bgA0)) * 180) / Math.PI).toFixed(3));
 
   // 2. Multi-frame synthetic video stability under affine jitter + patch noise
   const w = 28;
@@ -549,8 +608,11 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   const sceneCutFirstFrameConvergence = Number((cutRes.depthU8[2 * w + 2] / 255).toFixed(3));
 
   const issues: string[] = [];
-  if (maxRayAngularErrorDeg > 0.01) {
-    issues.push(`Monocular ray angular error (${maxRayAngularErrorDeg.toFixed(4)} deg) > 0.01 deg`);
+  if (maxHeadMorphErrorMeters > 0.0001) {
+    issues.push(`Mesh morphed under head translation (${maxHeadMorphErrorMeters.toFixed(5)} m > 0.0001 m)`);
+  }
+  if (rigidHeadParallaxDeg < 1.5) {
+    issues.push(`Rigid 6DoF head parallax (${rigidHeadParallaxDeg} deg) < 1.5 deg`);
   }
   if (staticBackgroundJitterU8 > 3.5) {
     issues.push(`Background temporal RMS jitter (${staticBackgroundJitterU8} u8) > 3.5`);
@@ -566,7 +628,8 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   }
 
   let score = 100;
-  score -= Math.min(40, maxRayAngularErrorDeg * 40);
+  if (maxHeadMorphErrorMeters > 0.0001) score -= 25;
+  if (rigidHeadParallaxDeg < 1.5) score -= 15;
   score -= Math.min(25, Math.max(0, staticBackgroundJitterU8 - 1.0) * 6);
   score -= Math.min(15, Math.max(0, temporalGradientError - 0.006) * 1500);
   if (silhouetteEdgeRetention < 0.72) score -= 20;
@@ -577,7 +640,8 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
     score: clampScore(score),
     passed: issues.length === 0,
     metrics: {
-      maxRayAngularErrorDeg: Number(maxRayAngularErrorDeg.toFixed(6)),
+      maxHeadMorphErrorMeters: Number(maxHeadMorphErrorMeters.toFixed(6)),
+      rigidHeadParallaxDeg,
       staticBackgroundJitterU8,
       temporalGradientError,
       temporalAlignmentError,
@@ -1811,10 +1875,9 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
       curvature: bounds.curvature,
       popOutScale: bounds.popOutScale,
       edgeFeather: bounds.edgeFeather,
+      popOutBreakout: bounds.popOutBreakout,
       depthContrast: cfg.depthContrast,
     });
-
-  // Sample exact pixels from the normalized medium-shot person frame + apply exact GPU JBU
   // perceptual local disparity contrast (Didyk SIGGRAPH 2011) on curved facial/body geometry:
   // Background wall (12,18), Shoulder (40,42), Chest (56,42), Cheek (47,18), Nose (56,18)
   const sampleLocalBoost = (px: number, py: number) => {

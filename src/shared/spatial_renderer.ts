@@ -34,7 +34,6 @@ import {
   nextSuperResolutionMode,
   nextVrEnvironmentMode,
   type VrAnchor,
-  worldToAnchorLocal,
   type XrControlId,
   type XrControlPanel,
 } from './vr_comfort';
@@ -1363,9 +1362,9 @@ uniform float uConvergence;
 uniform float uCurvature;
 uniform float uPopOutScale;
 uniform float uEdgeFeather;
+uniform float uPopOutBreakout;
 uniform float uDepthBlend;
 uniform float uDepthContrast;
-uniform vec3 uHeadLocalPos;
 
 out vec2 vTexUv;
 out vec2 vClampedUv;
@@ -1448,21 +1447,22 @@ void main() {
   float screenY = centeredY * uScreenSize.y - 0.04;
   float screenZ = uScreenZ + curveZ;
 
-  // 3. Floating stereo-window perimeter cushion (eliminates edge-occlusion dizziness):
-  //    - Positive pop-out smoothly tapers to 0 over outer uEdgeFeather (7.5% H, 6.4% V)
-  //      so foreground subjects never contradict the frame boundary while the central
-  //      85% x 87% keeps 100% stand-out relief.
-  //    - Recessed background behind the frame is optically natural (0.25x gentle cushion).
-  float fxPop = smoothstep(0.0, uEdgeFeather, aUv.x) *
-                smoothstep(0.0, uEdgeFeather, 1.0 - aUv.x);
-  float fyPop = smoothstep(0.0, uEdgeFeather, aUv.y) *
-                smoothstep(0.0, uEdgeFeather, 1.0 - aUv.y);
-  float edgePop = fxPop * fyPop;
-  float bgFeather = max(0.005, uEdgeFeather * 0.25);
-  float edgeBg = smoothstep(0.0, bgFeather, aUv.x) *
-                 smoothstep(0.0, bgFeather, 1.0 - aUv.x) *
-                 smoothstep(0.0, bgFeather, aUv.y) *
-                 smoothstep(0.0, bgFeather, 1.0 - aUv.y);
+  // 3. Stereo-window perimeter cushion (enabled in VR Comfort mode only):
+  //    Guarded on uEdgeFeather > 0.001 so GLSL ES 3.00 never hits smoothstep(0.0, 0.0, x) UB.
+  float edgePop = 1.0;
+  float edgeBg = 1.0;
+  if (uEdgeFeather > 0.001) {
+    float fxPop = smoothstep(0.0, uEdgeFeather, aUv.x) *
+                  smoothstep(0.0, uEdgeFeather, 1.0 - aUv.x);
+    float fyPop = smoothstep(0.0, uEdgeFeather, aUv.y) *
+                  smoothstep(0.0, uEdgeFeather, 1.0 - aUv.y);
+    edgePop = fxPop * fyPop;
+    float bgFeather = max(0.005, uEdgeFeather * 0.25);
+    edgeBg = smoothstep(0.0, bgFeather, aUv.x) *
+             smoothstep(0.0, bgFeather, 1.0 - aUv.x) *
+             smoothstep(0.0, bgFeather, aUv.y) *
+             smoothstep(0.0, bgFeather, 1.0 - aUv.y);
+  }
 
   // 4. Diopter-bounded smooth soft-knee (tanh) inverse-depth displacement:
   //    Clinical zero-dizziness stereo comfort zone (total vergence span <= 1.0°,
@@ -1493,19 +1493,15 @@ void main() {
     deltaInvZ = -maxRecessD * tanh(rawRecessD / maxRecessD) * edgeBg * uDepthBlend;
   }
 
-  // 5. Head-tracked cyclopean ray-aligned projection:
-  //    Projects displaced vertices along the ray from live 6DoF mid-eye position so head
-  //    translation produces zero rubber-sheet waving. Hard optical safety floor (>= 0.90m
-  //    from origin, >= 0.55m from eyes) prevents painful cross-eyed strain.
-  float headZ = clamp(uHeadLocalPos.z, screenZ + 0.55, 2.0);
-  vec3 headPos = vec3(uHeadLocalPos.x, uHeadLocalPos.y, headZ);
-  float relZ = min(-0.5, screenZ - headZ);
-
+  // 5. Rigid world-anchored hybrid perspective break-out projection:
+  //    Keeps displaced 3D geometry locked rigidly in anchor space for true 6DoF head
+  //    parallax while blending toward parallel extrusion (uPopOutBreakout) so foreground
+  //    subjects burst cleanly past the recessed straight rectangular background frame.
   float targetInvZ = clamp(baseInvZ + deltaInvZ, baseInvZ * 0.52, 1.0 / 0.90);
-  float zNew = min(headZ - 0.55, -1.0 / targetInvZ);
-  float rayScale = (zNew - headZ) / relZ;
-
-  vec3 localPos = headPos + (vec3(screenX, screenY, screenZ) - headPos) * rayScale;
+  float zNew = -1.0 / targetInvZ;
+  float rayScale = zNew / screenZ;
+  float effScale = mix(rayScale, 1.0, clamp(uPopOutBreakout, 0.0, 1.0));
+  vec3 localPos = vec3(screenX * effScale, screenY * effScale, zNew);
 
   vTexUv = uCropRect.xy + aUv * uCropRect.zw;
   vClampedUv = aUv;
@@ -2897,9 +2893,9 @@ export class SpatialRenderer {
   private readonly uCurvature: WebGLUniformLocation | null;
   private readonly uPopOutScale: WebGLUniformLocation | null;
   private readonly uEdgeFeather: WebGLUniformLocation | null;
+  private readonly uPopOutBreakout: WebGLUniformLocation | null;
   private readonly uDepthBlend: WebGLUniformLocation | null;
   private readonly uDepthContrast: WebGLUniformLocation | null;
-  private readonly uHeadLocalPos: WebGLUniformLocation | null;
   private readonly uColorTexel: WebGLUniformLocation | null;
   private readonly uSrSharpen: WebGLUniformLocation | null;
   private readonly uPortalFeather: WebGLUniformLocation | null;
@@ -3122,9 +3118,9 @@ export class SpatialRenderer {
     this.uCurvature = gl.getUniformLocation(this.screenProgram, 'uCurvature');
     this.uPopOutScale = gl.getUniformLocation(this.screenProgram, 'uPopOutScale');
     this.uEdgeFeather = gl.getUniformLocation(this.screenProgram, 'uEdgeFeather');
+    this.uPopOutBreakout = gl.getUniformLocation(this.screenProgram, 'uPopOutBreakout');
     this.uDepthBlend = gl.getUniformLocation(this.screenProgram, 'uDepthBlend');
     this.uDepthContrast = gl.getUniformLocation(this.screenProgram, 'uDepthContrast');
-    this.uHeadLocalPos = gl.getUniformLocation(this.screenProgram, 'uHeadLocalPos');
     this.uColorTexel = gl.getUniformLocation(this.screenProgram, 'uColorTexel');
     this.uSrSharpen = gl.getUniformLocation(this.screenProgram, 'uSrSharpen');
     this.uPortalFeather = gl.getUniformLocation(this.screenProgram, 'uPortalFeather');
@@ -5261,9 +5257,8 @@ export class SpatialRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
 
-    const headLocal = worldToAnchorLocal(pose.transform.position, this.xrAnchor);
     const xrFovBounds = extractXrBinocularFovTangents(pose.views.map((v) => v.projectionMatrix));
-    this.prepareScreenFrame(true, isArPassthrough, headLocal, xrFovBounds);
+    this.prepareScreenFrame(true, isArPassthrough, xrFovBounds);
     const showHud = this.hudVisible;
     if (showHud) {
       this.refreshDynamicPanelTextures();
@@ -5353,7 +5348,7 @@ export class SpatialRenderer {
     gl.enable(gl.DEPTH_TEST);
 
     this.lastDesktopFovBounds = this.computeDesktopFovBounds(w, h);
-    this.prepareScreenFrame(false, false, undefined, this.lastDesktopFovBounds);
+    this.prepareScreenFrame(false, false, this.lastDesktopFovBounds);
     if (this.onXrPoseUpdate) {
       const sinYaw = Math.sin(this.yaw);
       const cosYaw = Math.cos(this.yaw);
@@ -5780,7 +5775,6 @@ export class SpatialRenderer {
   private prepareScreenFrame(
     isXr: boolean,
     isArPassthrough: boolean,
-    headLocalPos?: { x: number; y: number; z: number },
     fovBounds?: FovTangentBounds | null,
   ): void {
     const gl = this.gl;
@@ -5796,7 +5790,9 @@ export class SpatialRenderer {
     const presetCfg = getDepthPresetConfig(this.depthPreset);
     const effectiveDepthScale = isXr
       ? computeXrEffectiveDepthScale(bounds.depthScale, distance, this.depthPreset, this.comfortMode)
-      : bounds.depthScale;
+      : this.comfortMode
+        ? bounds.depthScale * 0.65
+        : bounds.depthScale * 1.35;
     const convergence = bounds.convergence;
     const curvature = bounds.curvature;
     const popOutScale = bounds.popOutScale;
@@ -5848,14 +5844,9 @@ export class SpatialRenderer {
     gl.uniform1f(this.uCurvature, curvature);
     gl.uniform1f(this.uPopOutScale, popOutScale);
     gl.uniform1f(this.uEdgeFeather, bounds.edgeFeather);
+    gl.uniform1f(this.uPopOutBreakout, bounds.popOutBreakout);
     gl.uniform1f(this.uDepthBlend, depthBlend);
     gl.uniform1f(this.uDepthContrast, depthContrast);
-    gl.uniform3f(
-      this.uHeadLocalPos,
-      headLocalPos ? headLocalPos.x : 0,
-      headLocalPos ? headLocalPos.y : 0,
-      headLocalPos ? headLocalPos.z : 0,
-    );
     if (this.srUpscaleActive) {
       gl.uniform2f(this.uColorTexel, 1 / this.srUpscaleW, 1 / this.srUpscaleH);
     } else {
@@ -5875,8 +5866,8 @@ export class SpatialRenderer {
               : 0.42
           : 0.25;
     gl.uniform1f(this.uSrSharpen, srSharpen);
-    // Smooth 5.5% (6.5% comfort mode) Soft Spatial Portal border aligned with edgeFeather.
-    gl.uniform1f(this.uPortalFeather, this.comfortMode ? 0.065 : 0.055);
+    // Crisp rectangular frame border in break-out modes; smooth 6.5% portal vignette in VR Comfort.
+    gl.uniform1f(this.uPortalFeather, this.comfortMode ? 0.065 : 0.004);
     gl.uniform3f(this.uScreenBackdrop, BACKDROP_RGB[0], BACKDROP_RGB[1], BACKDROP_RGB[2]);
     gl.uniform1f(this.uArPassthrough, isArPassthrough ? 1 : 0);
   }

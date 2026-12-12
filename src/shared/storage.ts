@@ -8,7 +8,7 @@ import {
 } from './model_cache';
 import type { DepthModelId, ExtensionSettings, SrModelId } from './types';
 
-export const CURRENT_SETTINGS_VERSION = 15;
+export const CURRENT_SETTINGS_VERSION = 16;
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: CURRENT_SETTINGS_VERSION,
@@ -20,8 +20,8 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   superResolution: 'gpu',
   vrEnvironment: 'ambient',
   screenDistance: 2.7,
-  depthScale: 0.28,
-  curvature: 0.04,
+  depthScale: 0.29,
+  curvature: 0.0,
   convergence: 0.445,
   videoResolution: 'quality',
   previewMode: 'parallax',
@@ -70,14 +70,14 @@ export async function getSettings(): Promise<ExtensionSettings> {
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;
   }
-  // v9..v14 -> v15: calibrate portrait default to distortion-free projective-linear FOCUS: POP
-  // (convergence 0.44, depthScale 0.27, curvature 0.04) with zero ballooning or border crease.
+  // v9..v15 -> v16: calibrate portrait default to flat-frame pop-out breakout
+  // (depthScale 0.29, curvature 0.0, convergence 0.445) with zero border funnel bend.
   if (
     savedVer < CURRENT_SETTINGS_VERSION ||
     safeDepthModel !== merged.depthModel ||
     safeSrModel !== merged.srModel
   ) {
-    const upgradePortraitDepth = savedVer < 15 && merged.depthPreset === 'portrait' && !merged.comfortMode;
+    const upgradePortraitDepth = savedVer < 16 && merged.depthPreset === 'portrait' && !merged.comfortMode;
     const migrated: ExtensionSettings = {
       ...merged,
       settingsVersion: CURRENT_SETTINGS_VERSION,

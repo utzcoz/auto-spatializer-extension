@@ -24,6 +24,7 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(stereo.metrics.faceRoundnessMeters).toBeGreaterThanOrEqual(0.06);
     expect(stereo.metrics.noseReliefMeters).toBeGreaterThanOrEqual(0.012);
     expect(stereo.metrics.edgePopViolationMeters).toBeLessThanOrEqual(0.025);
+    expect(stereo.metrics.frameBreakoutRatio).toBeGreaterThanOrEqual(1.25);
     expect(stereo.metrics.twoLayerSmoothFaceAlpha).toBeGreaterThanOrEqual(0.99);
     expect(stereo.metrics.twoLayerCliffStretchAlpha).toBeLessThanOrEqual(0.01);
     expect(stereo.metrics.screen16x9FovHDeg).toBeGreaterThanOrEqual(64);
@@ -32,10 +33,11 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(stereo.metrics.narrowHmdClampedFovHDeg).toBeLessThanOrEqual(66);
     expect(stereo.metrics.hudClearsScreen).toBe(true);
 
-    // 2. Zero monocular waving & high temporal stability (including Video Depth Anything TGM/TAE)
+    // 2. Rigid 6DoF world-anchored parallax & high temporal stability
     const antiWave = report.categories.antiWavingAndTemporalStability;
     expect(antiWave.passed).toBe(true);
-    expect(antiWave.metrics.maxRayAngularErrorDeg).toBeLessThan(0.001);
+    expect(antiWave.metrics.maxHeadMorphErrorMeters).toBeLessThanOrEqual(0.0001);
+    expect(antiWave.metrics.rigidHeadParallaxDeg).toBeGreaterThanOrEqual(1.5);
     expect(antiWave.metrics.staticBackgroundJitterU8).toBeLessThan(1.5);
     expect(antiWave.metrics.temporalGradientError).toBeLessThan(0.003);
     expect(antiWave.metrics.temporalAlignmentError).toBeLessThan(0.006);

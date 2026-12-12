@@ -34,6 +34,7 @@ export interface ComfortBoundsOutput {
   curvature: number;
   popOutScale: number;
   edgeFeather: number;
+  popOutBreakout: number;
 }
 
 export interface DepthPresetConfig {
@@ -74,7 +75,7 @@ export const DEPTH_PRESETS: Record<DepthPreset, DepthPresetConfig> = {
     shortLabel: 'CINEMA',
     depthScale: 0.22,
     convergence: 0.58,
-    curvature: 0.1,
+    curvature: 0.04,
     comfortMode: false,
     xrDepthBoost: 1.55,
     depthContrast: 1.1,
@@ -83,11 +84,11 @@ export const DEPTH_PRESETS: Record<DepthPreset, DepthPresetConfig> = {
     id: 'portrait',
     label: 'People / Portrait',
     shortLabel: 'PEOPLE',
-    depthScale: 0.28,
+    depthScale: 0.29,
     convergence: 0.445,
-    curvature: 0.04,
+    curvature: 0.0,
     comfortMode: false,
-    xrDepthBoost: 1.66,
+    xrDepthBoost: 1.68,
     depthContrast: 1.0,
   },
   popout: {
@@ -96,7 +97,7 @@ export const DEPTH_PRESETS: Record<DepthPreset, DepthPresetConfig> = {
     shortLabel: 'POP-OUT',
     depthScale: 0.36,
     convergence: 0.46,
-    curvature: 0.1,
+    curvature: 0.0,
     comfortMode: false,
     xrDepthBoost: 2.05,
     depthContrast: 1.18,
@@ -107,7 +108,7 @@ export const DEPTH_PRESETS: Record<DepthPreset, DepthPresetConfig> = {
     shortLabel: 'EXTREME',
     depthScale: 0.44,
     convergence: 0.4,
-    curvature: 0.08,
+    curvature: 0.0,
     comfortMode: false,
     xrDepthBoost: 2.3,
     depthContrast: 1.22,
@@ -578,16 +579,18 @@ export function applyVrComfortBounds(params: {
       curvature: Number(clamp(params.curvature, 0.0, 0.3).toFixed(3)),
       popOutScale: 0.55,
       edgeFeather: 0.14,
+      popOutBreakout: 0.0,
     };
   }
   return {
     depthScale: Number(clamp(params.depthScale, 0.05, 0.55).toFixed(3)),
-    // Floor convergence at 0.22 so background scenery never pops wholly forward in front of
-    // the stereo window; edgeFeather=0.135 gives a smooth, crease-free border taper.
+    // Floor convergence at 0.22 so background scenery stays recessed behind the crisp
+    // rectangular frame while foreground subjects break cleanly out ahead of the border.
     convergence: Number(clamp(params.convergence, 0.22, 0.85).toFixed(3)),
     curvature: Number(clamp(params.curvature, 0.0, 0.45).toFixed(3)),
     popOutScale: 1.0,
-    edgeFeather: 0.135,
+    edgeFeather: 0.0,
+    popOutBreakout: 0.5,
   };
 }
 
@@ -622,6 +625,7 @@ export function projectSpatialVertex(params: {
   curvature: number;
   popOutScale: number;
   edgeFeather: number;
+  popOutBreakout?: number;
   depthContrast: number;
   depthBlend?: number;
   headLocalPos?: Vec3Like;
@@ -642,22 +646,23 @@ export function projectSpatialVertex(params: {
   const screenY = centeredY * params.screenHeight - 0.04;
   const screenZ = -params.screenDistance + curveZ;
 
-  // 3. Floating stereo-window perimeter cushion:
-  //    - Positive (pop-out) displacement tapers smoothly to 0 across the outer edgeFeather
-  //      (7.5% horizontal, 6.4% vertical) so subjects touching the frame edge never cause
-  //      contradictory occlusion / stereo-window dizziness, while the central ~85%x87%
-  //      keeps 100% full stand-out relief.
-  //    - Recessed background behind the frame is optically natural and only needs a gentle
-  //      0.25x corner cushion.
-  const fxPop = smoothstep(0, params.edgeFeather, params.u) * smoothstep(0, params.edgeFeather, 1 - params.u);
-  const fyPop = smoothstep(0, params.edgeFeather, params.v) * smoothstep(0, params.edgeFeather, 1 - params.v);
-  const edgePop = fxPop * fyPop;
-  const bgFeather = Math.max(0.005, params.edgeFeather * 0.25);
-  const edgeBg =
-    smoothstep(0, bgFeather, params.u) *
-    smoothstep(0, bgFeather, 1 - params.u) *
-    smoothstep(0, bgFeather, params.v) *
-    smoothstep(0, bgFeather, 1 - params.v);
+  // 3. Stereo-window perimeter cushion (enabled in VR Comfort mode only):
+  //    Guarded on edgeFeather > 0.001 to match GLSL ES 3.00 smoothstep safety.
+  let edgePop = 1;
+  let edgeBg = 1;
+  if (params.edgeFeather > 0.001) {
+    const fxPop =
+      smoothstep(0, params.edgeFeather, params.u) * smoothstep(0, params.edgeFeather, 1 - params.u);
+    const fyPop =
+      smoothstep(0, params.edgeFeather, params.v) * smoothstep(0, params.edgeFeather, 1 - params.v);
+    edgePop = fxPop * fyPop;
+    const bgFeather = Math.max(0.005, params.edgeFeather * 0.25);
+    edgeBg =
+      smoothstep(0, bgFeather, params.u) *
+      smoothstep(0, bgFeather, 1 - params.u) *
+      smoothstep(0, bgFeather, params.v) *
+      smoothstep(0, bgFeather, 1 - params.v);
+  }
 
   // 4. Diopter-bounded smooth soft-knee (tanh) inverse-depth displacement:
   //    Clinical zero-dizziness stereo comfort zone (total vergence span <= 1.0°,
@@ -689,20 +694,18 @@ export function projectSpatialVertex(params: {
     deltaInvZ = -maxRecessD * Math.tanh(rawRecessD / maxRecessD) * edgeBg * depthBlend;
   }
 
-  // 5. Head-tracked cyclopean ray-aligned projection:
-  //    Hard optical safety bounds keep geometry >= 0.90m from origin and >= 0.55m from the
-  //    live 6DoF head, eliminating cross-eyed strain and monocular rubber-sheet waving.
-  const headX = params.headLocalPos?.x ?? 0;
-  const headY = params.headLocalPos?.y ?? 0;
-  const headZ = clamp(params.headLocalPos?.z ?? 0, screenZ + 0.55, 2.0);
-  const relZ = Math.min(-0.5, screenZ - headZ);
-
+  // 5. Rigid world-anchored hybrid perspective break-out projection:
+  //    Keeps displaced 3D geometry locked rigidly in anchor space (preserving genuine 6DoF
+  //    head-motion parallax) while blending toward parallel extrusion (`popOutBreakout`)
+  //    so foreground subjects burst cleanly past the recessed rectangular frame border.
   const targetInvZ = clamp(baseInvZ + deltaInvZ, baseInvZ * 0.52, 1.0 / 0.9);
-  const zNew = Math.min(headZ - 0.55, -1.0 / targetInvZ);
-  const rayScale = (zNew - headZ) / relZ;
+  const zNew = -1.0 / targetInvZ;
+  const rayScale = zNew / screenZ;
+  const breakout = clamp(params.popOutBreakout ?? 0, 0, 1);
+  const effScale = rayScale + (1 - rayScale) * breakout;
   return {
-    x: headX + (screenX - headX) * rayScale,
-    y: headY + (screenY - headY) * rayScale,
+    x: screenX * effScale,
+    y: screenY * effScale,
     z: zNew,
     screenZ,
     rayScale,

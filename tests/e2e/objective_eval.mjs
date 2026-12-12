@@ -501,17 +501,17 @@ async function run() {
     await sleep(350);
     const sbsPop = await captureCanvasPng(ov.canvasId);
     const fgDisp = sbsDisparity(sbsPop, 0.36, 0.24, 0.64, 0.78);
-    const edgeDisp = sbsDisparity(sbsPop, 0.01, 0.24, 0.05, 0.78);
     const overallPop = sbsDisparity(sbsPop, 0.14, 0.18, 0.86, 0.82);
 
-    // 3. Comfort mode disparity reduction
+    // 3. Comfort mode disparity reduction + stereo-window border feathering
     await setVal(ov.comfortId, true, 'change');
     await sleep(350);
     const sbsComfort = await captureCanvasPng(ov.canvasId);
+    const comfortEdgeDisp = sbsDisparity(sbsComfort, 0.01, 0.24, 0.05, 0.78);
     const overallComfort = sbsDisparity(sbsComfort, 0.14, 0.18, 0.86, 0.82);
 
     const linearityStdPx = Math.max(leftLine.stdDevPx, rightLine.stdDevPx);
-    const edgeFeatherRatio = edgeDisp.mean / Math.max(0.01, overallPop.mean);
+    const edgeFeatherRatio = comfortEdgeDisp.mean / Math.max(0.01, overallPop.mean);
     const comfortRatio = overallComfort.mean / Math.max(0.01, overallPop.mean);
 
     const summary = {
