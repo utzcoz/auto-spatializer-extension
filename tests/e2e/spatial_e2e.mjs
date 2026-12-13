@@ -357,6 +357,7 @@ function buildWebXrMockScript(supportedModes) {
             targetRayMode: 'tracked-pointer',
             targetRaySpace: { kind: 'ray' },
             gamepad: {
+              mapping: 'xr-standard',
               buttons: [
                 { pressed: false, value: 0 },
                 { pressed: false, value: 0 },
@@ -515,6 +516,13 @@ function buildWebXrMockScript(supportedModes) {
       if (!btn) return false;
       btn.pressed = Boolean(pressed);
       btn.value = Number(value);
+      return true;
+    };
+
+    state.setAxes = (axes) => {
+      const s = state.sessions.at(-1);
+      if (!s || s.ended || !s.inputSources[0]?.gamepad) return false;
+      s.inputSources[0].gamepad.axes = Array.from(axes, Number);
       return true;
     };
 
@@ -1149,7 +1157,7 @@ async function run() {
       assert.equal(xrStats.result.value.eyes, xrStats.result.value.frames * 2);
 
       // Ensure HUD is awake (in case CPU load exceeded the 3s auto-hide timer), then trigger
-      // RECENTER panel hit via tracked controller ray (-0.53, 0.9066, -1.68).
+      // RECENTER panel hit via tracked controller ray (-0.53, 0.7722, -1.68).
       await cdp.send(
         'Runtime.evaluate',
         {
@@ -1157,7 +1165,7 @@ async function run() {
           expression: `(() => {
             const st = window.__XR_TEST_STATE__;
             st.fireSqueezeStart();
-            st.fireSelectAt(-0.53, 0.9066, -1.68);
+            st.fireSelectAt(-0.53, 0.7722, -1.68);
             return st.framesRendered;
           })()`,
           returnByValue: true,
@@ -1201,7 +1209,7 @@ async function run() {
         'Runtime.evaluate',
         {
           contextId: extCtxId,
-          expression: 'window.__XR_TEST_STATE__.fireSelectAt(0.53, 0.9066, -1.68)',
+          expression: 'window.__XR_TEST_STATE__.fireSelectAt(0.53, 0.7722, -1.68)',
         },
         pageSession,
       );
@@ -1217,7 +1225,7 @@ async function run() {
       const lz = -1.68;
       const exitX = (lx * Math.cos(yaw) + lz * Math.sin(yaw)).toFixed(4);
       const exitZ = (-lx * Math.sin(yaw) + lz * Math.cos(yaw)).toFixed(4);
-      const exitExpr = `window.__XR_TEST_STATE__.fireSelectAt(${exitX}, 0.9066, ${exitZ})`;
+      const exitExpr = `window.__XR_TEST_STATE__.fireSelectAt(${exitX}, 0.7722, ${exitZ})`;
       await cdp.send('Runtime.evaluate', { contextId: extCtxId, expression: exitExpr }, pageSession);
       await sleep(450);
       assert.equal(
@@ -1550,9 +1558,9 @@ async function run() {
     console.log('  [PASS] 5A Season 1 video entered immersive-vr');
 
     // 5B: Video-Mode Controller & OpenXR Runtime Recenter Regression Suite
-    // Default video distance=2.7m -> absZ=2.2m, scale=2.2/1.68=1.309524, dockTopY=-0.836
+    // Default video distance=2.7m -> absZ=2.2m, scale=2.2/1.68=1.309524, dockTopY=-1.012
     const vidScale = 2.2 / 1.68;
-    const vidDockTopY = -2.2 * 0.38;
+    const vidDockTopY = -2.2 * 0.46;
     const vidPlayPauseY = 1.65 + (vidDockTopY - 0.222 * vidScale);
     const vidRecenterX = 0.67 * vidScale;
     const vidRecenterY = 1.65 + (vidDockTopY - 0.362 * vidScale);
@@ -1743,9 +1751,81 @@ async function run() {
     );
     await waitXrFrames(2);
     await assertAnchorMovedTo(-0.65, 0.55, '5B-4 trackpad deliberate click after thumb rest');
+
+    // 5B-5: Controller thumbstick left/right rewinds (-10s) and fast-forwards (+10s) playback.
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: s1ExtCtxId,
+        expression: `(() => {
+          const v = document.getElementById('season-video');
+          let fakeTime = 30;
+          Object.defineProperty(v, 'duration', { configurable: true, get: () => 120 });
+          Object.defineProperty(v, 'currentTime', {
+            configurable: true,
+            get: () => fakeTime,
+            set: (val) => { fakeTime = Number(val); },
+          });
+          window.__XR_TEST_STATE__.setAxes([0, 0, 0.85, 0]);
+        })()`,
+      },
+      pageSession,
+    );
+    await waitXrFrames(2);
+    const afterFwdTime = (
+      await cdp.send(
+        'Runtime.evaluate',
+        {
+          contextId: s1ExtCtxId,
+          expression: 'document.getElementById("season-video").currentTime',
+          returnByValue: true,
+        },
+        pageSession,
+      )
+    ).result.value;
+    assert.equal(afterFwdTime, 40, '5B-5 thumbstick right must fast-forward +10s');
+
+    await cdp.send(
+      'Runtime.evaluate',
+      { contextId: s1ExtCtxId, expression: 'window.__XR_TEST_STATE__.setAxes([0, 0, 0, 0]);' },
+      pageSession,
+    );
+    await waitXrFrames(2);
+    await cdp.send(
+      'Runtime.evaluate',
+      { contextId: s1ExtCtxId, expression: 'window.__XR_TEST_STATE__.setAxes([0, 0, -0.85, 0]);' },
+      pageSession,
+    );
+    await waitXrFrames(2);
+    const afterRewTime = (
+      await cdp.send(
+        'Runtime.evaluate',
+        {
+          contextId: s1ExtCtxId,
+          expression: 'document.getElementById("season-video").currentTime',
+          returnByValue: true,
+        },
+        pageSession,
+      )
+    ).result.value;
+    assert.equal(afterRewTime, 30, '5B-5 thumbstick left must rewind -10s');
+
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: s1ExtCtxId,
+        expression: `(() => {
+          const v = document.getElementById('season-video');
+          window.__XR_TEST_STATE__.setAxes([0, 0, 0, 0]);
+          delete v.duration;
+          delete v.currentTime;
+        })()`,
+      },
+      pageSession,
+    );
     console.log(
-      '  [PASS] 5B Video-mode controller & runtime recenter regressions verified ' +
-        '(grip+recoil CENTER, origin-snap, delayed blur, trackpad non-latch)',
+      '  [PASS] 5B Video-mode controller & runtime recenter + thumbstick seek verified ' +
+        '(grip+recoil CENTER, origin-snap, delayed blur, trackpad non-latch, stick +/-10s)',
     );
 
     // Record XRSession.end() calls in same-origin sessionStorage so we can verify after navigation.

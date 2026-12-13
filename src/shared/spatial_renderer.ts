@@ -45,6 +45,61 @@ import {
 
 export const XR_HUD_AUTO_HIDE_MS = 3000;
 
+export const XR_STICK_SEEK_CONSTANTS = {
+  /** Horizontal stick deflection |x| required to engage a rewind/fast-forward seek step. */
+  engageThreshold: 0.6,
+  /** Hysteresis release cutoff |x| < releaseThreshold to re-arm single-flick seeking cleanly. */
+  releaseThreshold: 0.3,
+  /** Minimum |x|/|y| ratio so vertical thumbstick deflections never trigger horizontal seeking. */
+  horizontalDominanceRatio: 1.4,
+  /** Seek jump in seconds per left (-10s) or right (+10s) thumbstick step; matches HUD buttons. */
+  stepSeconds: 10,
+  /** Hold duration (ms) before a sustained stick deflection begins auto-repeating seek steps. */
+  initialRepeatDelayMs: 420,
+  /** Repeat cadence (ms) while holding the thumbstick left or right continuously. */
+  repeatIntervalMs: 220,
+} as const;
+
+/**
+ * Extracts horizontal thumbstick direction (`-1` rewind, `+1` fast-forward, `0` neutral)
+ * with hysteresis and vertical-axis rejection. Prefers xr-standard primary thumbstick axes
+ * `[2, 3]` over touchpad `[0, 1]` when 4 axes are present, falling back to `[0, 1]` on
+ * non-xr-standard gamepads when `[2, 3]` are idle.
+ */
+function readHorizontalStickSeekDir(gp: Gamepad, prevDir: -1 | 0 | 1): -1 | 0 | 1 {
+  const S = XR_STICK_SEEK_CONSTANTS;
+  const axes = gp.axes ?? [];
+  let x = 0;
+  let y = 0;
+  if (axes.length >= 4) {
+    const sx = axes[2] ?? 0;
+    const sy = axes[3] ?? 0;
+    if (Math.abs(sx) > 1e-3 || Math.abs(sy) > 1e-3 || (gp.mapping as string) === 'xr-standard') {
+      x = sx;
+      y = sy;
+    } else {
+      x = axes[0] ?? 0;
+      y = axes[1] ?? 0;
+    }
+  } else if (axes.length >= 2) {
+    x = axes[0] ?? 0;
+    y = axes[1] ?? 0;
+  } else {
+    return 0;
+  }
+  const absX = Math.abs(x);
+  const absY = Math.abs(y);
+  if (absX < absY * S.horizontalDominanceRatio) {
+    return 0;
+  }
+  const dir: -1 | 0 | 1 = x > 0 ? 1 : x < 0 ? -1 : 0;
+  if (dir === 0) {
+    return 0;
+  }
+  const threshold = dir === prevDir ? S.releaseThreshold : S.engageThreshold;
+  return absX >= threshold ? dir : 0;
+}
+
 export const THERMAL_ADAPTATION_CONFIG = {
   /** Initial XR warmup frames ignored so cold shader/texture uploads never trigger false downgrades. */
   warmupFrames: 5,
@@ -3792,6 +3847,7 @@ export class SpatialRenderer {
     { panel: XrControlPanel; u: number; atMs: number }
   >();
   private readonly prevGamepadButtons = new WeakMap<XRInputSource, boolean[]>();
+  private stickSeekState = new WeakMap<XRInputSource, { dir: -1 | 0 | 1; nextRepeatMs: number }>();
   private videoHudState: XrVideoHudState = {
     hasVideo: false,
     paused: true,
@@ -5118,6 +5174,7 @@ export class SpatialRenderer {
     this.xrAnchorWasDefaultZero = false;
     this.xrFramesPresented = 0;
     this.lastHoverControl = null;
+    this.stickSeekState = new WeakMap();
     this.xrWasBlurred = false;
     this.xrBlurReturnUntilMs = 0;
     this.xrBlurReturnFramesLeft = 0;
@@ -5733,13 +5790,13 @@ export class SpatialRenderer {
         this.onVideoAction?.({ type: 'prev' });
         return;
       case 'video-back':
-        this.onVideoAction?.({ type: 'seek-delta', deltaSeconds: -10 });
+        this.onVideoAction?.({ type: 'seek-delta', deltaSeconds: -XR_STICK_SEEK_CONSTANTS.stepSeconds });
         return;
       case 'video-play-pause':
         this.onVideoAction?.({ type: 'play-pause' });
         return;
       case 'video-fwd':
-        this.onVideoAction?.({ type: 'seek-delta', deltaSeconds: 10 });
+        this.onVideoAction?.({ type: 'seek-delta', deltaSeconds: XR_STICK_SEEK_CONSTANTS.stepSeconds });
         return;
       case 'video-next':
         this.onVideoAction?.({ type: 'next' });
@@ -5851,7 +5908,7 @@ export class SpatialRenderer {
     this.executePanelAction(panelHit.panel, panelHit.u);
   }
 
-  private updateControllerInteractions(frame: XRFrame): void {
+  private updateControllerInteractions(frame: XRFrame, frameTimeMs = performance.now()): void {
     this.hoverControlId = null;
     this.seekHoverFrac = null;
     this.hoverHitLocal = null;
@@ -5867,6 +5924,7 @@ export class SpatialRenderer {
     let hoveredDockArea = false;
     let pendingGamepadClick: { panel: XrControlPanel; u: number } | null = null;
     let pendingRecenter = false;
+    let pendingStickSeekDir: -1 | 0 | 1 = 0;
     const panels = this.getActiveXrPanels();
 
     if (sources) {
@@ -5876,6 +5934,7 @@ export class SpatialRenderer {
         let sourcePrimaryActive = false;
         let sourcePrimaryReleased = false;
         let sourceFaceButtonPressed = false;
+        let sourceThumbstickHeld = false;
         let sourceThumbstickPressed = false;
         const gp = source.gamepad;
         if (gp) {
@@ -5904,8 +5963,13 @@ export class SpatialRenderer {
                 sourcePrimaryReleased = true;
               }
             }
-            if ((i === 2 || i === 3) && active && !wasActive) {
-              sourceThumbstickPressed = true;
+            if (i === 2 || i === 3) {
+              if (active) {
+                sourceThumbstickHeld = true;
+              }
+              if (active && !wasActive) {
+                sourceThumbstickPressed = true;
+              }
             }
             if ((i === 4 || i === 5) && active && !wasActive) {
               sourceFaceButtonPressed = true;
@@ -5918,6 +5982,32 @@ export class SpatialRenderer {
               sourceButtonActive = true;
               sourceButtonRisingEdge = true;
               break;
+            }
+          }
+          const prevStick = this.stickSeekState.get(source) ?? { dir: 0 as const, nextRepeatMs: 0 };
+          const stickDir: -1 | 0 | 1 =
+            this.videoHudState.hasVideo && !sourceThumbstickHeld && !sourceThumbstickPressed
+              ? readHorizontalStickSeekDir(gp, prevStick.dir)
+              : 0;
+          if (stickDir === 0) {
+            if (prevStick.dir !== 0) {
+              this.stickSeekState.set(source, { dir: 0, nextRepeatMs: 0 });
+            }
+          } else if (stickDir !== prevStick.dir) {
+            this.stickSeekState.set(source, {
+              dir: stickDir,
+              nextRepeatMs: frameTimeMs + XR_STICK_SEEK_CONSTANTS.initialRepeatDelayMs,
+            });
+            if (pendingStickSeekDir === 0) {
+              pendingStickSeekDir = stickDir;
+            }
+          } else if (frameTimeMs >= prevStick.nextRepeatMs) {
+            this.stickSeekState.set(source, {
+              dir: stickDir,
+              nextRepeatMs: frameTimeMs + XR_STICK_SEEK_CONSTANTS.repeatIntervalMs,
+            });
+            if (pendingStickSeekDir === 0) {
+              pendingStickSeekDir = stickDir;
             }
           }
         }
@@ -6020,6 +6110,15 @@ export class SpatialRenderer {
     if (pendingGamepadClick) {
       this.hudLastInteractionMs = now;
       this.executePanelAction(pendingGamepadClick.panel, pendingGamepadClick.u);
+      return;
+    }
+    if (pendingStickSeekDir !== 0) {
+      this.hudVisible = true;
+      this.hudLastInteractionMs = now;
+      this.onVideoAction?.({
+        type: 'seek-delta',
+        deltaSeconds: pendingStickSeekDir * XR_STICK_SEEK_CONSTANTS.stepSeconds,
+      });
       return;
     }
 
@@ -6146,7 +6245,7 @@ export class SpatialRenderer {
       this.xrAnchorWasDefaultZero = isZeroIdentityPose;
     }
 
-    this.updateControllerInteractions(frame);
+    this.updateControllerInteractions(frame, frameTimeMs);
     // Re-anchor immediately on the same frame if controller RECENTER / thumbstick click
     // cleared `this.xrAnchor`, preventing a null-anchor crash and keeping the screen centered.
     if (!this.xrAnchor) {

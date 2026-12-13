@@ -9,6 +9,8 @@ import {
   fitButtonLayout,
   SpatialRenderer,
   XR_HUD_AUTO_HIDE_MS,
+  XR_STICK_SEEK_CONSTANTS,
+  type XrVideoAction,
 } from '../src/shared/spatial_renderer';
 import { buildXrControlPanels } from '../src/shared/vr_comfort';
 
@@ -2094,5 +2096,228 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(lo480.renderer.getActiveRenderState().preferDepth8).toBe(true);
     expect(lo480.renderer.getActiveRenderState().activeXrViewportScale).toBe(0.75);
     lo480.renderer.dispose();
+  });
+
+  it('seeks video via controller stick left/right with repeat and hysteresis', async () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    let xrRaf: ((t: number, f: unknown) => void) | null = null;
+    const thumbBtn = { pressed: false, value: 0 };
+    const gamepad: {
+      mapping: string;
+      buttons: Array<{ pressed: boolean; value: number }>;
+      axes: number[];
+    } = {
+      mapping: 'xr-standard',
+      buttons: [
+        { pressed: false, value: 0 },
+        { pressed: false, value: 0 },
+        { pressed: false, value: 0 },
+        thumbBtn,
+      ],
+      axes: [0, 0, 0, 0],
+    };
+    const fakeSession = {
+      visibilityState: 'visible',
+      renderState: { baseLayer: null as unknown },
+      inputSources: [{ targetRayMode: 'tracked-pointer', targetRaySpace: {}, gamepad }],
+      updateRenderState: async (s: { baseLayer: unknown }) => {
+        fakeSession.renderState.baseLayer = s.baseLayer;
+      },
+      requestReferenceSpace: async () => ({ addEventListener: () => {} }),
+      addEventListener: () => {},
+      requestAnimationFrame: (cb: (t: number, f: unknown) => void) => {
+        xrRaf = cb;
+        return 1;
+      },
+      end: async () => {},
+    };
+    class FakeLayer {
+      public readonly framebuffer = { id: 'xr-fb-stick-seek' };
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.0;
+      }
+      getViewport() {
+        return { x: 0, y: 0, width: 1024, height: 1024 };
+      }
+    }
+    setGlobal('XRWebGLLayer', FakeLayer);
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/145.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async () => true,
+        requestSession: async () => fakeSession,
+      },
+    });
+
+    const poses: Array<{ screenWorldPos: { x: number; y: number; z: number } }> = [];
+    const actions: XrVideoAction[] = [];
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.34,
+      curvature: 0.1,
+      convergence: 0.44,
+      screenDistance: 2.8,
+      onXrPoseUpdate: (p) => poses.push(p),
+      onVideoAction: (a) => actions.push(a),
+    });
+    renderer.updateVideoHudState({
+      hasVideo: true,
+      paused: false,
+      currentTime: 30,
+      duration: 120,
+      canSeek: true,
+    });
+    await renderer.enterXr('immersive-vr');
+
+    const headFwd = { x: 0, y: 0, z: 0, w: 1 };
+    const headRight90 = { x: 0, y: -Math.SQRT1_2, z: 0, w: Math.SQRT1_2 };
+    const makeFrame = (headQuat = headFwd) => ({
+      getViewerPose: () => ({
+        transform: { position: { x: 0, y: 1.6, z: 0 }, orientation: headQuat },
+        views: [
+          {
+            eye: 'left',
+            projectionMatrix: new Float32Array(16),
+            transform: {
+              position: { x: 0, y: 1.6, z: 0 },
+              orientation: headQuat,
+              inverse: { matrix: new Float32Array(16) },
+            },
+          },
+        ],
+      }),
+      getPose: () => null,
+    });
+
+    let fakeNow = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    try {
+      // Cold frame establishes anchor; advance past HUD auto-hide so HUD starts hidden.
+      xrRaf!(fakeNow, makeFrame());
+      fakeNow += XR_HUD_AUTO_HIDE_MS + 100;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toEqual([]);
+
+      // 1. xr-standard thumbstick right emits +10s immediately, even while HUD was hidden.
+      gamepad.axes = [0, 0, 0.85, 0];
+      fakeNow += 16;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toEqual([{ type: 'seek-delta', deltaSeconds: XR_STICK_SEEK_CONSTANTS.stepSeconds }]);
+
+      // 2. Sustained hold must NOT repeat before initialRepeatDelayMs (420ms),
+      //    then auto-repeats once >= 420ms and again after repeatIntervalMs (220ms).
+      fakeNow += 250;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toHaveLength(1);
+      fakeNow += 200;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toHaveLength(2);
+      fakeNow += 230;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toHaveLength(3);
+
+      // 3. Hysteresis: lowering from 0.85 -> 0.40 stays latched without re-firing;
+      //    returning below releaseThreshold (<0.30) re-arms next flick.
+      gamepad.axes = [0, 0, 0.4, 0];
+      fakeNow += 50;
+      xrRaf!(fakeNow, makeFrame());
+      gamepad.axes = [0, 0, 0.85, 0];
+      fakeNow += 50;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toHaveLength(3);
+      gamepad.axes = [0, 0, 0.1, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+      gamepad.axes = [0, 0, 0.85, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toHaveLength(4);
+
+      // Center stick before next check.
+      gamepad.axes = [0, 0, 0, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+
+      // 4. Thumbstick left emits -10s immediately.
+      gamepad.axes = [0, 0, -0.85, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions.at(-1)).toEqual({
+        type: 'seek-delta',
+        deltaSeconds: -XR_STICK_SEEK_CONSTANTS.stepSeconds,
+      });
+      gamepad.axes = [0, 0, 0, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+
+      // 5. Vertical and diagonal deflections must NOT trigger horizontal seeks.
+      const beforeGuardCount = actions.length;
+      gamepad.axes = [0, 0, 0.65, 0.7];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+      gamepad.axes = [0, 0, 0, -0.9];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toHaveLength(beforeGuardCount);
+
+      // 6. xr-standard touchpad axes [0.9, 0, 0, 0] must NOT seek; 2-axis gamepad [0.85, 0] DOES seek.
+      gamepad.axes = [0.9, 0, 0, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toHaveLength(beforeGuardCount);
+
+      gamepad.axes = [0.85, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+      expect(actions).toHaveLength(beforeGuardCount + 1);
+      expect(actions.at(-1)).toEqual({ type: 'seek-delta', deltaSeconds: 10 });
+      gamepad.axes = [0, 0, 0, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame());
+
+      // 7. Thumbstick click while tilted right recenters instead of seeking.
+      const countBeforeClick = actions.length;
+      gamepad.axes = [0, 0, 0.85, 0];
+      thumbBtn.pressed = true;
+      thumbBtn.value = 1.0;
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame(headRight90));
+      expect(actions).toHaveLength(countBeforeClick);
+      expect(poses.at(-1)!.screenWorldPos.x).toBeGreaterThan(2.0);
+      thumbBtn.pressed = false;
+      thumbBtn.value = 0;
+      gamepad.axes = [0, 0, 0, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame(headRight90));
+
+      // 8. Image mode (hasVideo: false) must never emit seek actions from stick deflections.
+      renderer.updateVideoHudState({
+        hasVideo: false,
+        paused: true,
+        currentTime: 0,
+        duration: 0,
+        canSeek: false,
+      });
+      gamepad.axes = [0, 0, 0.85, 0];
+      fakeNow += 20;
+      xrRaf!(fakeNow, makeFrame(headRight90));
+      expect(actions).toHaveLength(countBeforeClick);
+    } finally {
+      nowSpy.mockRestore();
+    }
+    renderer.dispose();
   });
 });
