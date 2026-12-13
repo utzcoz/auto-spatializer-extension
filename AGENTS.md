@@ -28,3 +28,4 @@
   - `npm run build`
   - Relevant live Chrome suites (`npm run test:eval`, `npm run test:eval:videos`, `npm run test:e2e`)
 - Never push git commits or tags unless explicitly asked, and never add `Co-Authored-By` trailers to commit messages.
+- Keep every line of every git commit message (subject and body) at most 110 characters.
