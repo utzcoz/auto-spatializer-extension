@@ -1399,10 +1399,10 @@ async function run() {
     );
     assert(
       upscale480pVsHd.psnrGpuVsHdDb >= 24.0 &&
-        upscale480pVsHd.psnrDeltaVsHdDb >= -0.25 &&
-        upscale480pVsHd.hdEdgeCorrDelta >= 0.0 &&
+        upscale480pVsHd.psnrDeltaVsHdDb >= 0.005 &&
+        upscale480pVsHd.hdEdgeCorrDelta >= 0.0015 &&
         upscale480pVsHd.ssimGpuVsHd >= 0.85 &&
-        upscale480pVsHd.ssimDeltaVsHd >= -0.01,
+        upscale480pVsHd.ssimDeltaVsHd >= 0.001,
       `480p -> HD live ground-truth fidelity failed (psnrGpu=${upscale480pVsHd.psnrGpuVsHdDb}dB, ` +
         `delta=${upscale480pVsHd.psnrDeltaVsHdDb}dB, ssimGpu=${upscale480pVsHd.ssimGpuVsHd}, ` +
         `edgeCorrDelta=${upscale480pVsHd.hdEdgeCorrDelta})`,

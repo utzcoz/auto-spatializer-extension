@@ -39,9 +39,11 @@ import {
   JBU_GUIDED_CONSTANTS,
   SILHOUETTE_FRAG_CONSTANTS,
   SPATIAL_BG_INPAINT_FRAG_SOURCE,
+  SPATIAL_EASU_FRAG_SOURCE,
   SPATIAL_JBU_GUIDED_FRAG_SOURCE,
   SPATIAL_SCREEN_FRAG_SOURCE,
   SPATIAL_SCREEN_VERT_SOURCE,
+  SR_UPSCALER_CONSTANTS,
   shouldAcceptCliffNeighbor,
   simulateBgInpaint2Pass,
   simulateJbuGuidedDepth,
@@ -156,6 +158,10 @@ export interface SpatializerEvaluationReport {
     videoUpscalingQuality: EvalCategoryResult<{
       psnr720DeltaDb: number;
       psnr1080DeltaDb: number;
+      ssim1080Delta: number;
+      diagEdgePsnrDeltaDb: number;
+      compressedPsnr1080DeltaDb: number;
+      flatNoiseAmplRatio: number;
       acuityGain1080: number;
       mtfGain1080: number;
       effectivePpdRatio: number;
@@ -165,6 +171,7 @@ export interface SpatializerEvaluationReport {
       lowEndSinglePassPsnrDeltaDb: number;
       lowEndSinglePassAcuityGain: number;
       lowEndSinglePassRingingFrac: number;
+      srShaderParity: boolean;
     }>;
     lowEndDevicePerformance: EvalCategoryResult<{
       cpuPipelineMs252: number;
@@ -1831,12 +1838,181 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
   const lowEndSinglePassAcuityGain = Number((lowGradSum / Math.max(1e-3, gradBaseSum)).toFixed(4));
   const lowEndSinglePassRingingFrac = Number((lowOvershoot / Math.max(1, pxCount)).toFixed(5));
 
+  // 4) Perceptual windowed SSIM (8x8 stride-4) delta against 1080p ground truth
+  const measureRgbSsim = (bufA: Uint8Array, bufB: Uint8Array, w: number, h: number): number => {
+    const win = 8;
+    const step = 4;
+    const winN = win * win;
+    const c1 = 6.5025;
+    const c2 = 58.5225;
+    let sum = 0;
+    let cnt = 0;
+    for (let by = 2; by <= h - 2 - win; by += step) {
+      for (let bx = 2; bx <= w - 2 - win; bx += step) {
+        let sA = 0;
+        let sB = 0;
+        let sAA = 0;
+        let sBB = 0;
+        let sAB = 0;
+        for (let dy = 0; dy < win; dy++) {
+          for (let dx = 0; dx < win; dx++) {
+            const la = lumaOf(bufA, w, bx + dx, by + dy);
+            const lb = lumaOf(bufB, w, bx + dx, by + dy);
+            sA += la;
+            sB += lb;
+            sAA += la * la;
+            sBB += lb * lb;
+            sAB += la * lb;
+          }
+        }
+        const mA = sA / winN;
+        const mB = sB / winN;
+        const vA = Math.max(0, sAA / winN - mA * mA);
+        const vB = Math.max(0, sBB / winN - mB * mB);
+        const cv = sAB / winN - mA * mB;
+        sum += ((2 * mA * mB + c1) * (2 * cv + c2)) / ((mA * mA + mB * mB + c1) * (vA + vB + c2));
+        cnt++;
+      }
+    }
+    return cnt > 0 ? sum / cnt : 1;
+  };
+  const ssim1080Delta = Number(
+    (
+      measureRgbSsim(sr1080, gt1080, gt1080W, gt1080H) - measureRgbSsim(base1080, gt1080, gt1080W, gt1080H)
+    ).toFixed(5),
+  );
+
+  // 5) Diagonal silhouette staircasing & edge fidelity PSNR delta along y*0.52 contours
+  let diagMseBase = 0;
+  let diagMseSr = 0;
+  let diagChCount = 0;
+  for (let y = 14; y < 96; y++) {
+    for (let x = 2; x < gt1080W - 2; x++) {
+      const d = x - (38 + y * 0.52);
+      if (Math.abs(d) <= 6 || Math.abs(d - 64) <= 6) {
+        const i = (y * gt1080W + x) * 3;
+        for (let ch = 0; ch < 3; ch++) {
+          const eB = base1080[i + ch] - gt1080[i + ch];
+          const eS = sr1080[i + ch] - gt1080[i + ch];
+          diagMseBase += eB * eB;
+          diagMseSr += eS * eS;
+          diagChCount++;
+        }
+      }
+    }
+  }
+  const mseToPsnr = (mseSum: number, n: number): number => {
+    const mse = mseSum / Math.max(1, n);
+    return mse <= 1e-6 ? 60 : 10 * Math.log10((255 * 255) / mse);
+  };
+  const diagEdgePsnrDeltaDb = Number(
+    (mseToPsnr(diagMseSr, diagChCount) - mseToPsnr(diagMseBase, diagChCount)).toFixed(3),
+  );
+
+  // 6) Compressed/noisy 480p -> 1080p robustness (4x4 AC quantization + deterministic H.264 mosquito noise)
+  const src480Compressed = new Uint8Array(src480.length);
+  const bxCount = Math.ceil(src480W / 4);
+  const byCount = Math.ceil(src480H / 4);
+  const blockMean = new Float32Array(bxCount * byCount * 3);
+  const blockCnt = new Uint16Array(bxCount * byCount);
+  for (let y = 0; y < src480H; y++) {
+    for (let x = 0; x < src480W; x++) {
+      const bIdx = (y >> 2) * bxCount + (x >> 2);
+      const si = (y * src480W + x) * 3;
+      blockMean[bIdx * 3] += src480[si];
+      blockMean[bIdx * 3 + 1] += src480[si + 1];
+      blockMean[bIdx * 3 + 2] += src480[si + 2];
+      blockCnt[bIdx]++;
+    }
+  }
+  const qStep = 8;
+  for (let y = 0; y < src480H; y++) {
+    for (let x = 0; x < src480W; x++) {
+      const bIdx = (y >> 2) * bxCount + (x >> 2);
+      const cnt = Math.max(1, blockCnt[bIdx]);
+      const si = (y * src480W + x) * 3;
+      const hash = ((x * 73856093) ^ (y * 19349663) ^ 0x5bd1e995) >>> 0;
+      const lumaNoise = (((hash & 0xff) / 255) * 2 - 1) * 3.5;
+      for (let ch = 0; ch < 3; ch++) {
+        const dc = blockMean[bIdx * 3 + ch] / cnt;
+        const ac = src480[si + ch] - dc;
+        const qAc = Math.round(ac / qStep) * qStep;
+        const val = dc + qAc * 0.9 + lumaNoise;
+        src480Compressed[si + ch] = Math.max(0, Math.min(255, Math.round(val)));
+      }
+    }
+  }
+  const base1080Comp = applyGpuEasuRcasFilter(src480Compressed, src480W, src480H, gt1080W, gt1080H, 0);
+  const sr1080Comp = applyGpuFsr2PassFilter(src480Compressed, src480W, src480H, gt1080W, gt1080H, 0.5);
+  const compressedPsnr1080DeltaDb = Number(
+    (rgbPsnr(sr1080Comp, gt1080) - rgbPsnr(base1080Comp, gt1080)).toFixed(3),
+  );
+  let flatErrBase = 0;
+  let flatErrSr = 0;
+  let flatN = 0;
+  for (let y = 42; y < 92; y++) {
+    for (let x = 6; x <= 30; x++) {
+      const lGt = lumaOf(gt1080, gt1080W, x, y);
+      flatErrBase += Math.abs(lumaOf(base1080Comp, gt1080W, x, y) - lGt);
+      flatErrSr += Math.abs(lumaOf(sr1080Comp, gt1080W, x, y) - lGt);
+      flatN++;
+    }
+  }
+  const flatNoiseAmplRatio = Number((flatErrSr / Math.max(1e-3, flatErrBase + flatN * 1e-4)).toFixed(4));
+
+  // 7) Verify EASU & SCREEN_FRAG GLSL shader constants match SR_UPSCALER_CONSTANTS
+  const U = SR_UPSCALER_CONSTANTS;
+  const srShaderParity =
+    [
+      U.pass1KeysAlpha.toFixed(2),
+      U.pass1NoiseSpanLo.toFixed(3),
+      U.pass1NoiseSpanHi.toFixed(3),
+      U.pass1NoiseDevMin.toFixed(2),
+      U.pass1MidDevMax.toFixed(2),
+    ].every((tok) => SPATIAL_EASU_FRAG_SOURCE.includes(tok)) &&
+    [
+      U.rcasLobeMin.toFixed(2),
+      U.rcasStrengthGain.toFixed(2),
+      U.rcasNoiseSpanLo.toFixed(3),
+      U.rcasNoiseSpanHi.toFixed(3),
+      U.rcasNoiseDepthBypassLo.toFixed(2),
+      U.rcasNoiseDepthBypassHi.toFixed(2),
+      U.rcasEdgeAttenMin.toFixed(2),
+      U.rcasEdgeGradHi.toFixed(2),
+      U.rcasEdgeGradLo.toFixed(2),
+      U.mipBiasUpscaled.toFixed(2),
+      U.upscaleMipThreshold.toFixed(2),
+      U.lowEndDirectMipBias.toFixed(2),
+      U.fastSrStepScale.toFixed(2),
+      U.fastSrLobeScale.toFixed(2),
+      U.fastSrLobeMax.toFixed(2),
+      U.fastSrEdgeAttenMin.toFixed(2),
+      U.tanUpscaleLo.toFixed(2),
+      U.tanUpscaleHi.toFixed(2),
+      U.tanEdgeFloor.toFixed(2),
+      U.tanEdgeCeil.toFixed(2),
+      U.tanStepScale.toFixed(2),
+      U.tanDirBlend.toFixed(2),
+    ].every((tok) => SPATIAL_SCREEN_FRAG_SOURCE.includes(tok));
+
   const issues: string[] = [];
   if (psnr720DeltaDb < -0.25) {
     issues.push(`480p->720p PSNR regressed by ${psnr720DeltaDb} dB (< -0.25 dB)`);
   }
   if (psnr1080DeltaDb < -0.25) {
     issues.push(`480p->1080p PSNR regressed by ${psnr1080DeltaDb} dB (< -0.25 dB)`);
+  }
+  if (ssim1080Delta < 0.002) {
+    issues.push(`480p->1080p SSIM delta (${ssim1080Delta}) < 0.002`);
+  }
+  if (diagEdgePsnrDeltaDb < 0.4) {
+    issues.push(`Diagonal silhouette edge PSNR delta (${diagEdgePsnrDeltaDb} dB) < 0.4 dB`);
+  }
+  if (compressedPsnr1080DeltaDb < 0.25) {
+    issues.push(`Compressed 480p->1080p PSNR delta (${compressedPsnr1080DeltaDb} dB) < 0.25 dB`);
+  }
+  if (flatNoiseAmplRatio > 1.12) {
+    issues.push(`Flat compressed-area noise amplification (${flatNoiseAmplRatio}x) > 1.12x`);
   }
   if (acuityGain1080 < 1.04 || acuityGain1080 > 1.55) {
     issues.push(`480p->1080p acuity gain (${acuityGain1080}x) outside [1.04, 1.55]`);
@@ -1867,10 +2043,17 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
       `Low-end single-pass SGSR ringing (${(lowEndSinglePassRingingFrac * 100).toFixed(2)}%) > 0.2%`,
     );
   }
+  if (!srShaderParity) {
+    issues.push('EASU/SCREEN_FRAG GLSL upscaler constants drifted from SR_UPSCALER_CONSTANTS');
+  }
 
   let score = 100;
   if (psnr720DeltaDb < -0.1) score -= Math.min(20, (-psnr720DeltaDb - 0.1) * 40);
   if (psnr1080DeltaDb < -0.1) score -= Math.min(20, (-psnr1080DeltaDb - 0.1) * 40);
+  if (ssim1080Delta < 0.002) score -= Math.min(12, (0.002 - ssim1080Delta) * 2000);
+  if (diagEdgePsnrDeltaDb < 0.4) score -= Math.min(12, (0.4 - diagEdgePsnrDeltaDb) * 20);
+  if (compressedPsnr1080DeltaDb < 0.25) score -= Math.min(12, (0.25 - compressedPsnr1080DeltaDb) * 25);
+  if (flatNoiseAmplRatio > 1.12) score -= Math.min(15, (flatNoiseAmplRatio - 1.12) * 80);
   if (acuityGain1080 < 1.04) score -= Math.min(30, (1.04 - acuityGain1080) * 500);
   if (acuityGain1080 > 1.55) score -= Math.min(25, (acuityGain1080 - 1.55) * 80);
   if (mtfGain1080 < 1.02) score -= Math.min(15, (1.02 - mtfGain1080) * 200);
@@ -1881,13 +2064,18 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
   if (lowEndSinglePassPsnrDeltaDb < 0.1) score -= 12;
   if (lowEndSinglePassAcuityGain < 1.04) score -= 10;
   score -= Math.min(15, lowEndSinglePassRingingFrac * 5000);
+  if (!srShaderParity) score -= 20;
 
   const headroomScore = clampScore(
-    headroomRamp(psnr1080DeltaDb, 0.0, 2.5) * 0.2 +
-      headroomRamp(effectivePpdRatio, 0.65, 0.98) * 0.25 +
-      headroomRamp(temporalShimmerRatio, 1.45, 1.0) * 0.25 +
-      headroomRamp(ringingOvershootFrac, 0.005, 0.0) * 0.15 +
-      headroomRamp(lowEndSinglePassPsnrDeltaDb, 0.1, 1.5) * 0.15,
+    headroomRamp(psnr1080DeltaDb, 0.0, 2.5) * 0.14 +
+      headroomRamp(ssim1080Delta, 0.002, 0.024) * 0.12 +
+      headroomRamp(compressedPsnr1080DeltaDb, 0.25, 1.5) * 0.14 +
+      headroomRamp(diagEdgePsnrDeltaDb, 0.4, 2.5) * 0.12 +
+      headroomRamp(effectivePpdRatio, 0.65, 0.98) * 0.14 +
+      headroomRamp(temporalShimmerRatio, 1.45, 0.96) * 0.12 +
+      headroomRamp(flatNoiseAmplRatio, 1.12, 0.92) * 0.08 +
+      headroomRamp(ringingOvershootFrac, 0.005, 0.0) * 0.06 +
+      headroomRamp(lowEndSinglePassPsnrDeltaDb, 0.1, 1.5) * 0.08,
   );
 
   return {
@@ -1898,6 +2086,10 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
     metrics: {
       psnr720DeltaDb,
       psnr1080DeltaDb,
+      ssim1080Delta,
+      diagEdgePsnrDeltaDb,
+      compressedPsnr1080DeltaDb,
+      flatNoiseAmplRatio,
       acuityGain1080,
       mtfGain1080,
       effectivePpdRatio,
@@ -1907,6 +2099,7 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
       lowEndSinglePassPsnrDeltaDb,
       lowEndSinglePassAcuityGain,
       lowEndSinglePassRingingFrac,
+      srShaderParity,
     },
     issues,
   };

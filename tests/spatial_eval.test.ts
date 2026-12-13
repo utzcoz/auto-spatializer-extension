@@ -95,14 +95,19 @@ describe('Objective Spatializer Evaluation System', () => {
     // 8. 480p -> 720p/1080p upscaling quality, strict anti-ringing & low-end SGSR fidelity
     const up = report.categories.videoUpscalingQuality;
     expect(up.passed).toBe(true);
-    expect(up.metrics.psnr720DeltaDb).toBeGreaterThanOrEqual(-0.25);
-    expect(up.metrics.psnr1080DeltaDb).toBeGreaterThanOrEqual(-0.25);
+    expect(up.metrics.psnr720DeltaDb).toBeGreaterThanOrEqual(1.2);
+    expect(up.metrics.psnr1080DeltaDb).toBeGreaterThanOrEqual(1.2);
+    expect(up.metrics.ssim1080Delta).toBeGreaterThanOrEqual(0.01);
+    expect(up.metrics.diagEdgePsnrDeltaDb).toBeGreaterThanOrEqual(2.0);
+    expect(up.metrics.compressedPsnr1080DeltaDb).toBeGreaterThanOrEqual(1.0);
+    expect(up.metrics.flatNoiseAmplRatio).toBeLessThanOrEqual(1.08);
     expect(up.metrics.acuityGain1080).toBeGreaterThanOrEqual(1.04);
-    expect(up.metrics.ringingOvershootFrac).toBeLessThanOrEqual(0.005);
+    expect(up.metrics.ringingOvershootFrac).toBeLessThanOrEqual(0.001);
     expect(up.metrics.colorBiasU8).toBeLessThanOrEqual(0.8);
-    expect(up.metrics.lowEndSinglePassPsnrDeltaDb).toBeGreaterThanOrEqual(0.3);
+    expect(up.metrics.lowEndSinglePassPsnrDeltaDb).toBeGreaterThanOrEqual(0.8);
     expect(up.metrics.lowEndSinglePassAcuityGain).toBeGreaterThanOrEqual(1.04);
     expect(up.metrics.lowEndSinglePassRingingFrac).toBeLessThanOrEqual(0.002);
+    expect(up.metrics.srShaderParity).toBe(true);
 
     // 9. Low-end device CPU, memory & tile-GPU real-time budget
     const lowEnd = report.categories.lowEndDevicePerformance;
