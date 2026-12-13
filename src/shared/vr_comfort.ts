@@ -49,21 +49,152 @@ export interface DepthPresetConfig {
 }
 
 export const SPATIAL_PROJECTION_CONSTANTS = {
+  /** Max screen-edge parabolic bend in meters at curvature=1; higher wraps corners deeper toward viewer. */
   curveMaxBendMeters: 0.95,
+  /** Downward vertical screen offset in meters; aligns seated horizon slightly below optical center. */
   eyeDropMeters: 0.04,
+  /** Minimum edgeFeather activating border vignette; matches GLSL smoothstep guard. */
   edgeFeatherGuard: 0.001,
+  /** Background recession feather width as fraction of edgeFeather; narrower than foreground pop feather. */
   bgFeatherScale: 0.25,
+  /** Minimum background border feather UV fraction when edgeFeather > edgeFeatherGuard. */
   bgFeatherMin: 0.005,
+  /** Linear diopter slope multiplier; scales relief together with DEPTH_PRESETS.xrDepthBoost before tanh. */
   linearGain: 1.44,
+  /** Attenuated linear slope behind convergence plane in comfort mode; limits deep-room recess pull. */
   comfortBgGain: 0.65,
+  /** Soft-knee tanh foreground pop ceiling (diopters) in standard XR modes; paired with linearGain. */
   maxPopDiopters: 0.95,
+  /** Soft-knee tanh foreground pop ceiling (diopters) when comfortMode is enabled. */
   comfortMaxPopDiopters: 0.08,
+  /** Soft-knee tanh background recess ceiling (diopters) in standard XR modes. */
   maxRecessDiopters: 0.15,
+  /** Soft-knee tanh background recess ceiling (diopters) in comfort mode. */
   comfortMaxRecessDiopters: 0.075,
+  /** Fraction of baseInvZ bounding background recess delta; paired with minInvZFrac. */
   maxRecessInvZFrac: 0.46,
+  /** Minimum fraction of baseInvZ after recess clamping; paired with maxRecessInvZFrac. */
   minInvZFrac: 0.46,
+  /** Hard minimum foreground Z distance (meters) from eye; prevents near-clipping / extreme vergence. */
   minDepthMeters: 0.9,
+  /** Upper clamp on monotonic cubic S-curve contrast; must stay <= 1.45 so slope 3 - 2*c stays positive. */
   maxDepthContrast: 1.4,
+} as const;
+
+export const FOCUS_CATEGORY_THRESHOLDS = {
+  /** Max convergence classified as 'pop' (plane behind midground subjects for foreground stand-out). */
+  popMaxConvergence: 0.45,
+  /** Max convergence classified as 'mid'; higher values fall into 'deep' diorama framing. */
+  midMaxConvergence: 0.6,
+} as const;
+
+export const XR_DEPTH_SCALE_BOUNDS = {
+  /** Minimum clamped screen viewing distance (m) for XR depth scaling; paired with maxDistanceMeters. */
+  minDistanceMeters: 1.1,
+  /** Maximum clamped screen viewing distance (m) for XR depth scaling. */
+  maxDistanceMeters: 6.0,
+  /** Reference focal distance (m) where distanceFactor equals 1.0 to keep diopter depth invariant. */
+  focalRefDistanceMeters: 2.0,
+  /** Floor on distanceFactor so close virtual screens keep noticeable volume. */
+  minDistanceFactor: 0.7,
+  /** Ceiling on distanceFactor so distant screens do not exceed binocular disparity comfort. */
+  maxDistanceFactor: 2.5,
+  /** Ceiling on preset xrDepthBoost when comfortMode is true; throttles aggressive pop presets. */
+  comfortMaxXrBoost: 1.15,
+  /** Max effectiveDepthScale relative to viewing distance; keeps nearest pop safely ahead of eye. */
+  maxDepthToDistanceRatio: 0.85,
+} as const;
+
+export const SCREEN_FOV_MARGINS = {
+  /** Minimum plausible eye half-FOV tangent when parsing WebXR projection matrices. */
+  minValidEyeTan: 0.25,
+  /** Lower/upper clamps on extracted symmetric binocular horizontal/vertical half-FOV tangents. */
+  minTanClampH: 0.45,
+  minTanClampV: 0.4,
+  maxTanClamp: 2.0,
+  /** Horizontal overlap safety fill (leaves 6% margin vs headset binocular overlap edge). */
+  horizontalOverlapFill: 0.94,
+  /** Vertical overlap safety fill (reserves 16% height below screen so XR_HUD_LAYOUT dock never overlaps). */
+  verticalOverlapFill: 0.84,
+  /** Aspect ratio safety bounds for computeComfortableScreenSize. */
+  minAspect: 0.25,
+  maxAspect: 4.0,
+} as const;
+
+export const VR_COMFORT_CLAMPS = {
+  /** Comfort-mode clamps: narrower depthScale, deeper convergence, softer popOut and border feather. */
+  comfort: {
+    minDepthScale: 0.06,
+    maxDepthScale: 0.3,
+    minConvergence: 0.6,
+    maxConvergence: 0.85,
+    minCurvature: 0.0,
+    maxCurvature: 0.3,
+    popOutScale: 0.55,
+    edgeFeather: 0.14,
+  },
+  /** Standard-mode clamps: pop-out convergence down to 0.22 with crisp unfeathered edges. */
+  standard: {
+    minDepthScale: 0.05,
+    maxDepthScale: 0.55,
+    minConvergence: 0.22,
+    maxConvergence: 0.85,
+    minCurvature: 0.0,
+    maxCurvature: 0.45,
+    popOutScale: 1.0,
+    edgeFeather: 0.0,
+  },
+  /** Threshold on popOutScale distinguishing comfort mode (< 0.8) from standard mode in projection math. */
+  comfortPopOutThreshold: 0.8,
+  /** Minimum absScreenZ (m) preventing divide-by-zero in baseInvZ / depthRatio. */
+  minAbsScreenZ: 0.5,
+} as const;
+
+export const XR_RAYCAST_CONSTANTS = {
+  /** Minimum |localDz| before ray is treated as parallel to panel plane. */
+  parallelEps: 1e-4,
+  /** Maximum valid raycast hit distance (m). */
+  maxRayDistanceMeters: 12,
+  /** Strict normalized half-extent inside panel bounds; hits inside beat neighboring margin hits. */
+  strictHalfExtent: 0.5,
+  /** Relaxed X/Y half-extents for easier VR controller/hand aiming around button edges. */
+  relaxedHalfExtentX: 0.53,
+  relaxedHalfExtentY: 0.56,
+  /** Hit-distance delta (m) within which two HUD panels count as coplanar for center-distance tiebreak. */
+  coplanarToleranceMeters: 0.002,
+} as const;
+
+export const XR_HUD_LAYOUT = {
+  /** HUD Z distance as fraction of screen distance; pulls controls slightly closer for comfortable aiming. */
+  distanceFraction: 0.84,
+  minDistanceMeters: 1.15,
+  maxDistanceMeters: 2.2,
+  /** Reference HUD distance (m) at which normalized layout dimensions equal 1:1 meters. */
+  refDistanceMeters: 1.68,
+  /** Vertical downward tangent for dock top edge; clears 54-deg cinema screen under verticalOverlapFill. */
+  dockTopTan: 0.46,
+  /** Backdrop plane Z offset behind buttons (m) to prevent depth-buffer z-fighting. */
+  dockBgZOffsetMeters: 0.014,
+  image: {
+    dockHeight: 0.36,
+    dockWidth: 1.7,
+    row1Offset: 0.105,
+    row2Offset: 0.258,
+    row1Height: 0.128,
+    row2Height: 0.106,
+  },
+  video: {
+    dockHeight: 0.455,
+    dockWidth: 2.2,
+    seekOffset: 0.088,
+    transportOffset: 0.222,
+    toolsOffset: 0.362,
+    seekWidth: 2.0,
+    seekHeight: 0.098,
+    transportHeight: 0.114,
+    playPauseHeight: 0.122,
+    toolsHeight: 0.106,
+  },
 } as const;
 
 export const DEPTH_PRESET_ORDER: readonly DepthPreset[] = [
@@ -154,10 +285,10 @@ export type FocusCategory = 'pop' | 'mid' | 'deep';
  * - `'deep'` (`> 0.60`): window-framed diorama pushing most of the scene behind the screen.
  */
 export function classifyFocusCategory(convergence: number): FocusCategory {
-  if (convergence <= 0.45) {
+  if (convergence <= FOCUS_CATEGORY_THRESHOLDS.popMaxConvergence) {
     return 'pop';
   }
-  if (convergence <= 0.6) {
+  if (convergence <= FOCUS_CATEGORY_THRESHOLDS.midMaxConvergence) {
     return 'mid';
   }
   return 'deep';
@@ -181,14 +312,15 @@ export function computeXrEffectiveDepthScale(
   preset: DepthPreset,
   comfortMode: boolean,
 ): number {
+  const B = XR_DEPTH_SCALE_BOUNDS;
   const cfg = getDepthPresetConfig(preset);
-  const safeDist = clamp(distanceMeters, 1.1, 6.0);
+  const safeDist = clamp(distanceMeters, B.minDistanceMeters, B.maxDistanceMeters);
   // Scale linearly with viewing distance around the 2.0m optical focal plane so the
   // dimensionless depthRatio (effectiveDepth / distance) stays diopter-invariant.
-  const distanceFactor = clamp(safeDist / 2.0, 0.7, 2.5);
-  const boost = comfortMode ? Math.min(cfg.xrDepthBoost, 1.15) : cfg.xrDepthBoost;
+  const distanceFactor = clamp(safeDist / B.focalRefDistanceMeters, B.minDistanceFactor, B.maxDistanceFactor);
+  const boost = comfortMode ? Math.min(cfg.xrDepthBoost, B.comfortMaxXrBoost) : cfg.xrDepthBoost;
   const effective = baseDepthScale * distanceFactor * boost;
-  return Number(Math.min(safeDist * 0.85, effective).toFixed(4));
+  return Number(Math.min(safeDist * B.maxDepthToDistanceRatio, effective).toFixed(4));
 }
 
 export type XrControlId =
@@ -213,28 +345,27 @@ export interface XrControlPanel extends LocalPanelBounds {
 }
 
 export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean): XrControlPanel[] {
-  // Position HUD dock at 84% of screen distance (1.15m..2.2m) and elevate its top edge
-  // moderately closer to the center of user FOV (-20.8° downward gaze vs previous -27.5°,
-  // sitting neatly along the soft lower portal edge of the 16:9 screen without blocking video).
-  const absZ = clamp(distanceMeters * 0.84, 1.15, 2.2);
+  const L = XR_HUD_LAYOUT;
+  // Position HUD dock at 84% of screen distance and below -dockTopTan * absZ so controls
+  // cleanly clear the 78x54 deg cinema screen while remaining inside the lower lens sweet spot.
+  const absZ = clamp(distanceMeters * L.distanceFraction, L.minDistanceMeters, L.maxDistanceMeters);
   const z = -Number(absZ.toFixed(4));
-  const scale = absZ / 1.68;
+  const scale = absZ / L.refDistanceMeters;
   const r = (v: number) => Number(v.toFixed(4));
-  // Dock top edge at -0.46 * absZ cleanly clears the enlarged 78°x54° cinema screen bottom
-  // edge while staying legible inside the lower lens sweet spot.
-  const dockTopY = -absZ * 0.46;
+  const dockTopY = -absZ * L.dockTopTan;
 
   if (!hasVideo) {
-    const dockH = 0.36 * scale;
-    const row1Y = dockTopY - 0.105 * scale;
-    const row2Y = dockTopY - 0.258 * scale;
+    const img = L.image;
+    const dockH = img.dockHeight * scale;
+    const row1Y = dockTopY - img.row1Offset * scale;
+    const row2Y = dockTopY - img.row2Offset * scale;
     return [
       {
         id: 'dock-bg',
         x: 0,
         y: r(dockTopY - dockH * 0.5),
-        z: r(z - 0.014),
-        width: r(1.7 * scale),
+        z: r(z - L.dockBgZOffsetMeters),
+        width: r(img.dockWidth * scale),
         height: r(dockH),
       },
       {
@@ -243,7 +374,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row1Y),
         z,
         width: r(0.44 * scale),
-        height: r(0.128 * scale),
+        height: r(img.row1Height * scale),
       },
       {
         id: 'env-mode',
@@ -251,7 +382,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row1Y),
         z,
         width: r(0.5 * scale),
-        height: r(0.128 * scale),
+        height: r(img.row1Height * scale),
       },
       {
         id: 'exit',
@@ -259,7 +390,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row1Y),
         z,
         width: r(0.44 * scale),
-        height: r(0.128 * scale),
+        height: r(img.row1Height * scale),
       },
       {
         id: 'sr-mode',
@@ -267,7 +398,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row2Y),
         z,
         width: r(0.28 * scale),
-        height: r(0.106 * scale),
+        height: r(img.row2Height * scale),
       },
       {
         id: 'depth-preset',
@@ -275,7 +406,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row2Y),
         z,
         width: r(0.34 * scale),
-        height: r(0.106 * scale),
+        height: r(img.row2Height * scale),
       },
       {
         id: 'depth-minus',
@@ -283,7 +414,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row2Y),
         z,
         width: r(0.16 * scale),
-        height: r(0.106 * scale),
+        height: r(img.row2Height * scale),
       },
       {
         id: 'depth-plus',
@@ -291,7 +422,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row2Y),
         z,
         width: r(0.16 * scale),
-        height: r(0.106 * scale),
+        height: r(img.row2Height * scale),
       },
       {
         id: 'depth-focus',
@@ -299,32 +430,40 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
         y: r(row2Y),
         z,
         width: r(0.28 * scale),
-        height: r(0.106 * scale),
+        height: r(img.row2Height * scale),
       },
     ];
   }
 
-  const dockH = 0.455 * scale;
-  const seekY = dockTopY - 0.088 * scale;
-  const transportY = dockTopY - 0.222 * scale;
-  const toolsY = dockTopY - 0.362 * scale;
+  const vid = L.video;
+  const dockH = vid.dockHeight * scale;
+  const seekY = dockTopY - vid.seekOffset * scale;
+  const transportY = dockTopY - vid.transportOffset * scale;
+  const toolsY = dockTopY - vid.toolsOffset * scale;
   return [
     {
       id: 'dock-bg',
       x: 0,
       y: r(dockTopY - dockH * 0.5),
-      z: r(z - 0.014),
-      width: r(2.2 * scale),
+      z: r(z - L.dockBgZOffsetMeters),
+      width: r(vid.dockWidth * scale),
       height: r(dockH),
     },
-    { id: 'video-seek', x: 0, y: r(seekY), z, width: r(2.0 * scale), height: r(0.098 * scale) },
+    {
+      id: 'video-seek',
+      x: 0,
+      y: r(seekY),
+      z,
+      width: r(vid.seekWidth * scale),
+      height: r(vid.seekHeight * scale),
+    },
     {
       id: 'video-prev',
       x: r(-0.63 * scale),
       y: r(transportY),
       z,
       width: r(0.24 * scale),
-      height: r(0.114 * scale),
+      height: r(vid.transportHeight * scale),
     },
     {
       id: 'video-back',
@@ -332,7 +471,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(transportY),
       z,
       width: r(0.22 * scale),
-      height: r(0.114 * scale),
+      height: r(vid.transportHeight * scale),
     },
     {
       id: 'video-play-pause',
@@ -340,7 +479,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(transportY),
       z,
       width: r(0.38 * scale),
-      height: r(0.122 * scale),
+      height: r(vid.playPauseHeight * scale),
     },
     {
       id: 'video-fwd',
@@ -348,7 +487,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(transportY),
       z,
       width: r(0.22 * scale),
-      height: r(0.114 * scale),
+      height: r(vid.transportHeight * scale),
     },
     {
       id: 'video-next',
@@ -356,7 +495,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(transportY),
       z,
       width: r(0.24 * scale),
-      height: r(0.114 * scale),
+      height: r(vid.transportHeight * scale),
     },
     {
       id: 'sr-mode',
@@ -364,7 +503,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.24 * scale),
-      height: r(0.106 * scale),
+      height: r(vid.toolsHeight * scale),
     },
     {
       id: 'env-mode',
@@ -372,7 +511,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.3 * scale),
-      height: r(0.106 * scale),
+      height: r(vid.toolsHeight * scale),
     },
     {
       id: 'depth-preset',
@@ -380,7 +519,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.3 * scale),
-      height: r(0.106 * scale),
+      height: r(vid.toolsHeight * scale),
     },
     {
       id: 'depth-minus',
@@ -388,7 +527,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.145 * scale),
-      height: r(0.106 * scale),
+      height: r(vid.toolsHeight * scale),
     },
     {
       id: 'depth-plus',
@@ -396,7 +535,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.145 * scale),
-      height: r(0.106 * scale),
+      height: r(vid.toolsHeight * scale),
     },
     {
       id: 'depth-focus',
@@ -404,7 +543,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.28 * scale),
-      height: r(0.106 * scale),
+      height: r(vid.toolsHeight * scale),
     },
     {
       id: 'recenter',
@@ -412,7 +551,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.22 * scale),
-      height: r(0.106 * scale),
+      height: r(vid.toolsHeight * scale),
     },
     {
       id: 'exit',
@@ -420,7 +559,7 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
       y: r(toolsY),
       z,
       width: r(0.2 * scale),
-      height: r(0.106 * scale),
+      height: r(vid.toolsHeight * scale),
     },
   ];
 }
@@ -493,11 +632,11 @@ export interface FovTangentBounds {
   tanHalfV: number;
 }
 
-// VR cinema angular envelope constants (relaxed middle-of-theater seating at 2.7m):
-// - 74° horizontal FOV (tan(37°) = 0.75355): grand cinema scale (~4.07m x 2.29m at 2.7m
-//   for 16:9) that feels spacious and uncrowded without pressing the surface into your face.
-// - 52° vertical FOV (tan(26°) = 0.48773): keeps 4:3, 1:1, and 9:16 portrait videos tall
-//   and cinematic while leaving generous vertical clearance above the HUD dock.
+// VR cinema angular envelope constants (calibrated IMAX-style immersion at 2.7m):
+// - 78° horizontal FOV (tan(39°) = 0.80978): commanding ~4.37m x 2.46m 16:9 canvas at 2.7m
+//   while remaining inside the binocular overlap envelope under SCREEN_FOV_MARGINS.
+// - 54° vertical FOV (tan(27°) = 0.50953): keeps 4:3, 1:1, and portrait videos tall while
+//   leaving clearance above XR_HUD_LAYOUT.dockTopTan (-0.46).
 export const DEFAULT_CINEMA_FOV_H_DEG = 78;
 export const DEFAULT_CINEMA_FOV_V_DEG = 54;
 const DEFAULT_MAX_TAN_HALF_H = Math.tan(((DEFAULT_CINEMA_FOV_H_DEG / 2) * Math.PI) / 180);
@@ -535,20 +674,22 @@ export function extractXrBinocularFovTangents(
             ? tanL
             : Math.min(tanL, tanR)
         : Math.min(tanL, tanR);
-    if (Number.isFinite(eyeBinocH) && eyeBinocH > 0.25) {
+    const M = SCREEN_FOV_MARGINS;
+    if (Number.isFinite(eyeBinocH) && eyeBinocH > M.minValidEyeTan) {
       tanHalfH = Math.min(tanHalfH, eyeBinocH);
     }
     const eyeV = Math.min(tanU, tanD);
-    if (Number.isFinite(eyeV) && eyeV > 0.25) {
+    if (Number.isFinite(eyeV) && eyeV > M.minValidEyeTan) {
       tanHalfV = Math.min(tanHalfV, eyeV);
     }
   }
   if (!Number.isFinite(tanHalfH) || !Number.isFinite(tanHalfV)) {
     return null;
   }
+  const M = SCREEN_FOV_MARGINS;
   return {
-    tanHalfH: clamp(tanHalfH, 0.45, 2.0),
-    tanHalfV: clamp(tanHalfV, 0.4, 2.0),
+    tanHalfH: clamp(tanHalfH, M.minTanClampH, M.maxTanClamp),
+    tanHalfV: clamp(tanHalfV, M.minTanClampV, M.maxTanClamp),
   };
 }
 
@@ -557,16 +698,16 @@ export function computeComfortableScreenSize(
   distanceMeters: number,
   fovBounds?: FovTangentBounds | null,
 ): { width: number; height: number } {
-  const safeDist = clamp(distanceMeters, 1.1, 6.0);
-  const safeAspect = clamp(aspect, 0.25, 4.0);
-  // Reserve 6% horizontal binocular margin (0.94x) and 16% vertical margin (0.84x, leaving
-  // space for the bottom HUD dock) so wide HMDs get the full 82°x58° theater while narrow
-  // HMDs stay strictly inside binocular overlap without clipping.
+  const D = XR_DEPTH_SCALE_BOUNDS;
+  const M = SCREEN_FOV_MARGINS;
+  const safeDist = clamp(distanceMeters, D.minDistanceMeters, D.maxDistanceMeters);
+  const safeAspect = clamp(aspect, M.minAspect, M.maxAspect);
+  // Reserve 6% horizontal binocular margin and 16% vertical margin for XR_HUD_LAYOUT dock clearance.
   const maxTanH = fovBounds
-    ? Math.min(DEFAULT_MAX_TAN_HALF_H, fovBounds.tanHalfH * 0.94)
+    ? Math.min(DEFAULT_MAX_TAN_HALF_H, fovBounds.tanHalfH * M.horizontalOverlapFill)
     : DEFAULT_MAX_TAN_HALF_H;
   const maxTanV = fovBounds
-    ? Math.min(DEFAULT_MAX_TAN_HALF_V, fovBounds.tanHalfV * 0.84)
+    ? Math.min(DEFAULT_MAX_TAN_HALF_V, fovBounds.tanHalfV * M.verticalOverlapFill)
     : DEFAULT_MAX_TAN_HALF_V;
   const maxWidth = 2 * safeDist * maxTanH;
   const maxHeight = 2 * safeDist * maxTanV;
@@ -589,23 +730,13 @@ export function applyVrComfortBounds(params: {
   curvature: number;
   comfortMode: boolean;
 }): ComfortBoundsOutput {
-  if (params.comfortMode) {
-    return {
-      depthScale: Number(clamp(params.depthScale, 0.06, 0.3).toFixed(3)),
-      convergence: Number(clamp(params.convergence, 0.6, 0.85).toFixed(3)),
-      curvature: Number(clamp(params.curvature, 0.0, 0.3).toFixed(3)),
-      popOutScale: 0.55,
-      edgeFeather: 0.14,
-    };
-  }
+  const C = params.comfortMode ? VR_COMFORT_CLAMPS.comfort : VR_COMFORT_CLAMPS.standard;
   return {
-    depthScale: Number(clamp(params.depthScale, 0.05, 0.55).toFixed(3)),
-    // Floor convergence at 0.22 so background scenery stays recessed behind the crisp
-    // rectangular frame while foreground subjects stand vividly forward in 3D space.
-    convergence: Number(clamp(params.convergence, 0.22, 0.85).toFixed(3)),
-    curvature: Number(clamp(params.curvature, 0.0, 0.45).toFixed(3)),
-    popOutScale: 1.0,
-    edgeFeather: 0.0,
+    depthScale: Number(clamp(params.depthScale, C.minDepthScale, C.maxDepthScale).toFixed(3)),
+    convergence: Number(clamp(params.convergence, C.minConvergence, C.maxConvergence).toFixed(3)),
+    curvature: Number(clamp(params.curvature, C.minCurvature, C.maxCurvature).toFixed(3)),
+    popOutScale: C.popOutScale,
+    edgeFeather: C.edgeFeather,
   };
 }
 
@@ -679,10 +810,10 @@ export function projectSpatialVertex(params: {
   }
 
   // 4. Diopter-bounded C1-continuous projective-linear inverse-depth displacement.
-  const absScreenZ = Math.max(0.5, -screenZ);
+  const absScreenZ = Math.max(VR_COMFORT_CLAMPS.minAbsScreenZ, -screenZ);
   const baseInvZ = 1.0 / absScreenZ;
   const depthRatio = Math.max(0, params.depthScale / absScreenZ);
-  const isComfort = params.popOutScale < 0.8;
+  const isComfort = params.popOutScale < VR_COMFORT_CLAMPS.comfortPopOutThreshold;
   const dSigned = shapedDepth - params.convergence;
   const depthBlend = params.depthBlend ?? 1.0;
 
@@ -747,22 +878,23 @@ export function intersectRayWithAnchoredPanel(
   const localDy = rayDir.y;
   const localDz = -rayDir.x * s + rayDir.z * c;
 
-  if (Math.abs(localDz) < 1e-4) {
+  const R = XR_RAYCAST_CONSTANTS;
+  if (Math.abs(localDz) < R.parallelEps) {
     return { hit: false, t: Infinity, u: 0.5, v: 0.5, rawU: 0.5, rawV: 0.5 };
   }
   const t = (panelLocal.z - localOz) / localDz;
-  if (t <= 0 || t > 12) {
+  if (t <= 0 || t > R.maxRayDistanceMeters) {
     return { hit: false, t: Infinity, u: 0.5, v: 0.5, rawU: 0.5, rawV: 0.5 };
   }
   const hitX = localOx + t * localDx;
   const hitY = localOy + t * localDy;
-  const halfX = strictBounds ? 0.5 : 0.53;
-  const halfY = strictBounds ? 0.5 : 0.56;
+  const halfX = strictBounds ? R.strictHalfExtent : R.relaxedHalfExtentX;
+  const halfY = strictBounds ? R.strictHalfExtent : R.relaxedHalfExtentY;
   const hit =
     Math.abs(hitX - panelLocal.x) <= panelLocal.width * halfX &&
     Math.abs(hitY - panelLocal.y) <= panelLocal.height * halfY;
-  const rawU = (hitX - panelLocal.x) / Math.max(1e-4, panelLocal.width) + 0.5;
-  const rawV = 0.5 - (hitY - panelLocal.y) / Math.max(1e-4, panelLocal.height);
+  const rawU = (hitX - panelLocal.x) / Math.max(R.parallelEps, panelLocal.width) + 0.5;
+  const rawV = 0.5 - (hitY - panelLocal.y) / Math.max(R.parallelEps, panelLocal.height);
   const u = clamp(rawU, 0, 1);
   const v = clamp(rawV, 0, 1);
   return { hit, t, u, v, rawU, rawV };
@@ -806,7 +938,7 @@ export function findBestXrControlPanelHit(
       best = { panel, t: hit.t, u: hit.u, v: hit.v, strictInside, centerDist };
       continue;
     }
-    const coplanar = Math.abs(hit.t - best.t) <= 0.002;
+    const coplanar = Math.abs(hit.t - best.t) <= XR_RAYCAST_CONSTANTS.coplanarToleranceMeters;
     const isBetter = coplanar
       ? (strictInside && !best.strictInside) ||
         (strictInside === best.strictInside && centerDist < best.centerDist)
