@@ -53,16 +53,16 @@ export const RENDER_TIER_PRESETS: Record<
     initialDepthMaxDim: number;
   }
 > = {
-  /** Low-end tier: 256x144 RGBA8 fast JBU, 1-pass inpaint, direct SR, no optical flow (~0.18 MB). */
+  /** Low-end tier: 224x126 RGBA8 fast JBU, 1-pass inpaint, direct SR, no optical flow (~0.13 MB). */
   low: {
-    meshCols: 80,
-    meshRows: 45,
-    guidedFboW: 256,
-    guidedFboH: 144,
+    meshCols: 64,
+    meshRows: 36,
+    guidedFboW: 224,
+    guidedFboH: 126,
     guidedFormat: 'rgba8',
     jbuFastMode: true,
-    inpaintFboW: 128,
-    inpaintFboH: 72,
+    inpaintFboW: 112,
+    inpaintFboH: 63,
     inpaintPasses: 1,
     enableOpticalFlow: false,
     srPasses: 1,
@@ -73,22 +73,22 @@ export const RENDER_TIER_PRESETS: Record<
     layer0FastPath: true,
     layer1FastSr: true,
     layer1SrTaps: 1,
-    xrViewportScale: 0.75,
+    xrViewportScale: 0.68,
     desktopMaxDpr: 1.0,
-    jbuCrossfadeStepThresh: 0.035,
+    jbuCrossfadeStepThresh: 0.05,
     preferDepth8: true,
-    initialDepthMaxDim: 168,
+    initialDepthMaxDim: 154,
   },
-  /** Balanced mid-tier: 512x288 RGBA8 JBU, 256x144 1-pass inpaint, 3-tap SR, flow (~0.84 MB). */
+  /** Balanced mid-tier: 384x216 RGBA8 JBU, 192x108 1-pass inpaint, direct SR, flow (~0.54 MB). */
   balanced: {
-    meshCols: 128,
-    meshRows: 72,
-    guidedFboW: 512,
-    guidedFboH: 288,
+    meshCols: 96,
+    meshRows: 54,
+    guidedFboW: 384,
+    guidedFboH: 216,
     guidedFormat: 'rgba8',
     jbuFastMode: true,
-    inpaintFboW: 256,
-    inpaintFboH: 144,
+    inpaintFboW: 192,
+    inpaintFboH: 108,
     inpaintPasses: 1,
     enableOpticalFlow: true,
     srPasses: 1,
@@ -98,12 +98,12 @@ export const RENDER_TIER_PRESETS: Record<
     rgssTaps: 4,
     layer0FastPath: true,
     layer1FastSr: true,
-    layer1SrTaps: 3,
-    xrViewportScale: 0.9,
+    layer1SrTaps: 1,
+    xrViewportScale: 0.78,
     desktopMaxDpr: 1.5,
     jbuCrossfadeStepThresh: 0.02,
     preferDepth8: false,
-    initialDepthMaxDim: 210,
+    initialDepthMaxDim: 182,
   },
   /** High-tier desktop VR: 1024x576 RGBA16F JBU, 1080p EASU SR, 2-pass Layer 1, 8-tap RGSS. */
   high: {

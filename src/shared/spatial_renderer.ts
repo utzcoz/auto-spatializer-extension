@@ -117,6 +117,10 @@ export const THERMAL_ADAPTATION_CONFIG = {
   severeThermalViewportScale: 0.85,
   /** Minimum depth crossfade delta triggering BG_INPAINT refresh when color/depth didn't change. */
   inpaintCrossfadeStepThresh: 0.14,
+  /** Coarser crossfade step threshold on low tier so slow depth ramps skip redundant inpaint passes. */
+  lowTierInpaintCrossfadeStepThresh: 0.25,
+  /** Update stride for 2.2s EMA ambient mood FBO on low tier (30Hz vs 90Hz). */
+  lowTierAmbientUpdateStride: 3,
 } as const;
 
 export const DESKTOP_VIEW_CONFIG = {
@@ -6582,11 +6586,15 @@ export class SpatialRenderer {
     gl.uniform1f(this.uJbuFastMode, this.activeJbuFastMode ? 1.0 : 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+    const inpaintStep =
+      this.activeTier === 'low'
+        ? THERMAL_ADAPTATION_CONFIG.lowTierInpaintCrossfadeStepThresh
+        : THERMAL_ADAPTATION_CONFIG.inpaintCrossfadeStepThresh;
     const needInpaint =
       this.activeTier === 'high' ||
       this.inpaintColorDirty ||
       cropChanged ||
-      Math.abs(depthLerp - this.lastInpaintLerp) >= THERMAL_ADAPTATION_CONFIG.inpaintCrossfadeStepThresh ||
+      Math.abs(depthLerp - this.lastInpaintLerp) >= inpaintStep ||
       (depthLerp >= 0.999 && this.lastInpaintLerp < 0.999);
     if (needInpaint) {
       this.inpaintColorDirty = false;
@@ -6640,6 +6648,14 @@ export class SpatialRenderer {
    */
   private updateAmbientEnvironmentBuffer(): void {
     if (this.vrEnvironment !== 'ambient' || this.envAmbActiveFrames <= 0) {
+      return;
+    }
+    if (
+      this.activeTier === 'low' &&
+      !this.envAmbSnapNext &&
+      this.envAmbActiveFrames % THERMAL_ADAPTATION_CONFIG.lowTierAmbientUpdateStride !== 0
+    ) {
+      this.envAmbActiveFrames--;
       return;
     }
     const now = performance.now();

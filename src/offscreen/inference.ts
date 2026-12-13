@@ -71,15 +71,15 @@ import type {
 const INFERENCE_RESOLUTION_CONFIG = {
   /** ViT patch size multiple (Depth Anything V2/V3 use 14x14 tokens); dimensions round to 14x. */
   patchMultiple: 14,
-  /** WebGPU video long-edge start/bounds: 252px initial (3.1x fewer tokens than 336px), scales 154..336. */
+  /** WebGPU video long-edge start/bounds: 252px initial (3.1x fewer tokens than 336px), scales 140..336. */
   webgpuVideoInitialMaxDim: 252,
-  webgpuVideoMinMaxDim: 154,
+  webgpuVideoMinMaxDim: 140,
   webgpuVideoMaxMaxDim: 336,
   /** Step size when WebGPU video adaptive latency upgrades or downgrades resolution. */
   webgpuVideoStepPx: 28,
-  /** WASM video long-edge start/bounds: 196px initial, scales 140..224 across CPU budget headroom. */
+  /** WASM video long-edge start/bounds: 196px initial, scales 126..224 across CPU budget headroom. */
   wasmVideoInitialMaxDim: 196,
-  wasmVideoMinMaxDim: 140,
+  wasmVideoMinMaxDim: 126,
   wasmVideoMaxMaxDim: 224,
   /** Step size when WASM CPU adaptive latency adjusts resolution. */
   wasmVideoStepPx: 14,
@@ -122,6 +122,10 @@ const DEPTH_INFERENCE_PIPELINE_CONFIG = {
   multiFrameDisableAvgMs: 78,
   multiFrameEnableSingleMaxMs: 42,
   multiFrameEnableStreakReq: 4,
+  /** Near-static frame-skip thresholds: skip redundant ViT pass when settled RGB barely changed. */
+  staticSkipMaxMeanDiff: 0.003,
+  staticSkipPrevSettledMaxMeanDiff: 0.03,
+  maxConsecutiveStaticSkips: 8,
 } as const;
 
 ort.env.wasm.wasmPaths = chrome.runtime.getURL('ort/');
@@ -176,6 +180,16 @@ const multiFrameStates = new Map<string, MultiFrameVideoState>();
 const sessionDepthScratch = new Map<
   string,
   { pixelCount: number; u8: Uint8Array; u16: Uint8Array; smoothed: Float32Array; rgb: Uint8Array }
+>();
+const lastVideoFrameMeta = new Map<
+  string,
+  {
+    width: number;
+    height: number;
+    backend: 'webgpu' | 'wasm';
+    settled: boolean;
+    consecutiveSkips: number;
+  }
 >();
 const inFlightSessions = new Set<string>();
 const MAX_STATIC_DEPTH_CACHE_ENTRIES = 32;
@@ -572,6 +586,32 @@ async function runDepthInference(
         isVideo && prevState?.rgb && prevState.rgb.length === pixelCount * 3
           ? computeRgbSceneStats(curRgb, prevState.rgb)
           : { meanDiff: 0, changedFrac: 0 };
+      const P = DEPTH_INFERENCE_PIPELINE_CONFIG;
+      const prevMeta = isVideo ? lastVideoFrameMeta.get(sessionId) : undefined;
+      if (
+        isVideo &&
+        prevState &&
+        prevMeta &&
+        prevMeta.settled &&
+        prevMeta.width === width &&
+        prevMeta.height === height &&
+        prevMeta.consecutiveSkips < P.maxConsecutiveStaticSkips &&
+        rgbStats.meanDiff <= P.staticSkipMaxMeanDiff &&
+        rgbStats.changedFrac === 0
+      ) {
+        prevMeta.consecutiveSkips++;
+        traceEnd(decodeSpan);
+        return {
+          requestId,
+          sessionId,
+          width,
+          height,
+          depthBase64: '',
+          inferenceMs: 0,
+          backend: prevMeta.backend,
+          unchanged: true,
+        };
+      }
       const activeBounds = detectLetterboxBounds(curRgb, width, height);
       const spec = getDepthModelSpec(effectiveModelId);
       const activeW = activeBounds.right - activeBounds.left;
@@ -581,7 +621,6 @@ async function runDepthInference(
         : { width, height };
       const inferW = spec.fixedInputSize ?? activeDims.width;
       const inferH = spec.fixedInputSize ?? activeDims.height;
-      const P = DEPTH_INFERENCE_PIPELINE_CONFIG;
       let inferRgb: Uint8Array | null = null;
       let inferRgba: Uint8ClampedArray | null = null;
       let fusedRawRgbSharpen = false;
@@ -870,6 +909,13 @@ async function runDepthInference(
         sceneCut = norm.sceneCut;
         if (isVideo) {
           temporalStates.set(sessionId, norm.nextState);
+          lastVideoFrameMeta.set(sessionId, {
+            width,
+            height,
+            backend: activeBackend,
+            settled: !sceneCut && rgbStats.meanDiff <= P.staticSkipPrevSettledMaxMeanDiff,
+            consecutiveSkips: 0,
+          });
           if (spec.inputRank === 5 && activeBackend === 'webgpu') {
             let mf = multiFrameStates.get(sessionId);
             if (!mf || mf.width !== width || mf.height !== height || mf.nchw.length !== needed) {
@@ -1526,6 +1572,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     loadedSrKey = null;
     temporalStates.clear();
     sessionDepthScratch.clear();
+    lastVideoFrameMeta.clear();
     multiFrameStates.clear();
     staticDepthCache.clear();
     staticSrCache.clear();
@@ -1541,6 +1588,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const sid = String(message.sessionId ?? '');
     temporalStates.delete(sid);
     sessionDepthScratch.delete(sid);
+    lastVideoFrameMeta.delete(sid);
     multiFrameStates.delete(sid);
     sendResponse({ ok: true });
     return false;

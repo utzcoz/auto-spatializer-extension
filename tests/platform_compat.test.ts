@@ -53,9 +53,9 @@ describe('computeSafeXrScaleFactor & computeOptimalMeshGrid', () => {
     expect(computeSafeXrScaleFactor(2.0, 'linux', 2048)).toBe(1.0);
     expect(computeSafeXrScaleFactor(undefined, 'windows')).toBe(1.0);
 
-    expect(computeOptimalMeshGrid('android', 8)).toEqual({ cols: 80, rows: 45 });
-    expect(computeOptimalMeshGrid('linux', 4)).toEqual({ cols: 80, rows: 45 });
-    expect(computeOptimalMeshGrid('linux', 8, 4096)).toEqual({ cols: 80, rows: 45 });
+    expect(computeOptimalMeshGrid('android', 8)).toEqual({ cols: 64, rows: 36 });
+    expect(computeOptimalMeshGrid('linux', 4)).toEqual({ cols: 64, rows: 36 });
+    expect(computeOptimalMeshGrid('linux', 8, 4096)).toEqual({ cols: 64, rows: 36 });
     expect(computeOptimalMeshGrid('windows', 12, 8192)).toEqual({ cols: 192, rows: 108 });
   });
 });
@@ -80,17 +80,17 @@ describe('computeAdaptiveRenderTier & estimateRenderTierRoofline', () => {
       maxTextureSize: 8192,
     });
     expect(balanced.tier).toBe('balanced');
-    expect(balanced.meshCols).toBe(128);
-    expect(balanced.guidedFboW).toBe(512);
+    expect(balanced.meshCols).toBe(96);
+    expect(balanced.guidedFboW).toBe(384);
     expect(balanced.guidedFormat).toBe('rgba8');
-    expect(balanced.inpaintFboW).toBe(256);
+    expect(balanced.inpaintFboW).toBe(192);
     expect(balanced.inpaintPasses).toBe(1);
     expect(balanced.enableOpticalFlow).toBe(true);
     expect(balanced.srPasses).toBe(1);
     expect(balanced.layer1Passes).toBe(1);
     expect(balanced.layer0FastPath).toBe(true);
-    expect(balanced.layer1SrTaps).toBe(3);
-    expect(balanced.xrViewportScale).toBe(0.9);
+    expect(balanced.layer1SrTaps).toBe(1);
+    expect(balanced.xrViewportScale).toBe(0.78);
 
     const mildThermal = computeAdaptiveRenderTier({
       platform: 'linux',
@@ -107,20 +107,20 @@ describe('computeAdaptiveRenderTier & estimateRenderTierRoofline', () => {
       maxTextureSize: 4096,
     });
     expect(low.tier).toBe('low');
-    expect(low.meshCols).toBe(80);
+    expect(low.meshCols).toBe(64);
     expect(low.srPasses).toBe(1);
     expect(low.layer1Passes).toBe(1);
     expect(low.rgssTaps).toBe(4);
-    expect(low.guidedFboW).toBe(256);
+    expect(low.guidedFboW).toBe(224);
     expect(low.guidedFormat).toBe('rgba8');
     expect(low.jbuFastMode).toBe(true);
-    expect(low.inpaintFboW).toBe(128);
+    expect(low.inpaintFboW).toBe(112);
     expect(low.inpaintPasses).toBe(1);
     expect(low.enableOpticalFlow).toBe(false);
     expect(low.layer0FastPath).toBe(true);
     expect(low.layer1FastSr).toBe(true);
     expect(low.layer1SrTaps).toBe(1);
-    expect(low.xrViewportScale).toBe(0.75);
+    expect(low.xrViewportScale).toBe(0.68);
     expect(low.preferDepth8).toBe(true);
 
     const thermal = computeAdaptiveRenderTier({
@@ -135,13 +135,13 @@ describe('computeAdaptiveRenderTier & estimateRenderTierRoofline', () => {
     const highRoof = estimateRenderTierRoofline(high);
     const balancedRoof = estimateRenderTierRoofline(balanced);
     const lowRoof = estimateRenderTierRoofline(low);
-    expect(lowRoof.offscreenVramMb).toBeLessThan(highRoof.offscreenVramMb / 50);
-    expect(balancedRoof.offscreenVramMb).toBeLessThan(highRoof.offscreenVramMb / 12);
+    expect(lowRoof.offscreenVramMb).toBeLessThan(highRoof.offscreenVramMb / 80);
+    expect(balancedRoof.offscreenVramMb).toBeLessThan(highRoof.offscreenVramMb / 20);
     expect(
       highRoof.estimatedTexFetchesPerFrameM / lowRoof.estimatedTexFetchesPerFrameM,
-    ).toBeGreaterThanOrEqual(10);
+    ).toBeGreaterThanOrEqual(15);
     expect(
       highRoof.estimatedTexFetchesPerFrameM / balancedRoof.estimatedTexFetchesPerFrameM,
-    ).toBeGreaterThanOrEqual(4.5);
+    ).toBeGreaterThanOrEqual(10);
   });
 });

@@ -53,6 +53,9 @@ const OVERLAY_TIMING_CONFIG = {
   videoBreatherMinMs: 8,
   videoBreatherMaxMs: 24,
   videoBreatherInferenceRatio: 0.18,
+  /** Tier-specific minimum intervals between video depth inferences (~15Hz low, ~24Hz balanced). */
+  lowTierMinGapMs: 66,
+  balancedTierMinGapMs: 42,
   /** Minimum delay before retrying deferred paused/queued video depth inference when not inFlight. */
   pendingPumpMinWaitMs: 4,
   /** Polling cadence and max ticks when watching for replacement <video> elements after NEXT/PREV. */
@@ -1422,11 +1425,18 @@ export class SpatialOverlay {
       return;
     }
     const T = OVERLAY_TIMING_CONFIG;
+    const renderState = this.renderer.getActiveRenderState();
+    const tierMinGapMs =
+      renderState.activeTier === 'low'
+        ? T.lowTierMinGapMs
+        : renderState.activeTier === 'balanced'
+          ? T.balancedTierMinGapMs
+          : T.videoBreatherMinMs;
     const now = performance.now();
     // Enforce a short post-completion GPU breather (~1-2 WebXR frames) so WebGPU inference
     // never starves the 90Hz WebXR compositor while keeping live depth updates snappy.
     const minGapMs = Math.max(
-      T.videoBreatherMinMs,
+      tierMinGapMs,
       Math.min(T.videoBreatherMaxMs, Math.round(this.lastDepthInferenceMs * T.videoBreatherInferenceRatio)),
     );
     const elapsedSinceDone =
@@ -1435,7 +1445,6 @@ export class SpatialOverlay {
       this.clearPendingDepthPump();
       this.lastDepthSentAt = now;
       const userMaxDim = VIDEO_RESOLUTION_MAX_DIM[this.settings.videoResolution];
-      const renderState = this.renderer.getActiveRenderState();
       const maxDim =
         renderState.activeTier !== 'high' ? Math.min(userMaxDim, renderState.initialDepthMaxDim) : userMaxDim;
       void this.runSingleDepthStep(maxDim, true);
@@ -1934,6 +1943,15 @@ export class SpatialOverlay {
       }
       if (result.error) {
         this.statusPill.textContent = `Depth error: ${result.error}`;
+        return;
+      }
+      if (result.unchanged) {
+        this.hasDepthResult = true;
+        this.lastDepthInferenceMs = 0;
+        this.stopStatusPolling();
+        const backendLabel = result.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+        const modelFamily = getDepthModelSpec(this.settings.depthModel).familyLabel;
+        this.statusPill.textContent = `${modelFamily} (${backendLabel} · 0ms)`;
         return;
       }
 

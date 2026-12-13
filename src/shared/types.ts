@@ -100,6 +100,8 @@ export interface DepthEstimateResult {
   inferenceMs: number;
   backend: 'webgpu' | 'wasm';
   dropped?: boolean;
+  /** True when near-static video RGB skipped redundant depth inference on settled frames. */
+  unchanged?: boolean;
   error?: string;
 }
 

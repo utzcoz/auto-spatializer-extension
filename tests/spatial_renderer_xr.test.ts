@@ -2060,8 +2060,8 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(bal480.metrics.easu).toBe(0);
     expect(bal480.metrics.inpaint).toBe(1);
     expect(bal480.metrics.screen).toBe(4);
-    expect(bal480.gl.floatsByProgram.get('screen')?.uLowEndSr).toBe(1);
-    expect(bal480.renderer.getActiveRenderState().activeXrViewportScale).toBe(0.9);
+    expect(bal480.gl.floatsByProgram.get('screen')?.uLowEndSr).toBe(2);
+    expect(bal480.renderer.getActiveRenderState().activeXrViewportScale).toBe(0.78);
     // Crossfade inpaint throttling on balanced tier: small tick refreshes JBU while skipping inpaint.
     let fakeNow = 1000;
     const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
@@ -2094,7 +2094,14 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(lo480.gl.floatsByProgram.get('screen')?.uLowEndSr).toBe(2);
     expect(lo480.renderer.getActiveRenderState().activeEnableOpticalFlow).toBe(false);
     expect(lo480.renderer.getActiveRenderState().preferDepth8).toBe(true);
-    expect(lo480.renderer.getActiveRenderState().activeXrViewportScale).toBe(0.75);
+    expect(lo480.renderer.getActiveRenderState().activeXrViewportScale).toBe(0.68);
+    // Verify low-tier ambient mood throttling skips intermediate envAmb FBO draws across consecutive frames.
+    lo480.renderer.updateColorTexture({ width: 854, height: 480 } as unknown as HTMLCanvasElement, 854, 480);
+    lo480.gl.drawCalls = [];
+    lo480.xrRaf(51, lo480.frame);
+    lo480.xrRaf(62, lo480.frame);
+    lo480.xrRaf(73, lo480.frame);
+    expect(lo480.gl.drawCalls.filter((c) => c.program === 'envAmb').length).toBeLessThan(3);
     lo480.renderer.dispose();
   });
 

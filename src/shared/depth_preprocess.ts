@@ -19,6 +19,8 @@ let frameScratch = new Float32Array(0);
 let panPrevScratch = new Float32Array(0);
 let sharpenRowPrev = new Uint8Array(0);
 let sharpenRowCur = new Uint8Array(0);
+let sharpenRowPrevU32 = new Uint32Array(0);
+let sharpenRowCurU32 = new Uint32Array(0);
 let disparityScratch = new Float32Array(0);
 let rawDepthScratch = new Float32Array(0);
 let subtitleRowYScratch = new Int32Array(0);
@@ -732,22 +734,128 @@ export function preSharpenRgbaInPlace(
   if (rgba.length < needed) {
     return;
   }
+  const k = Math.min(0.45, strength);
+  const kInt = Math.round(k * 256);
+  // Zero-copy Uint8Array view avoids Uint8ClampedArray clamp checks on already-bounded [lo, hi] writes.
+  const pix =
+    rgba instanceof Uint8ClampedArray ? new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength) : rgba;
+
+  // Aligned little-endian 32-bit word path: 1 word load + shift/mask instead of 3 byte loads.
+  if (IS_LITTLE_ENDIAN && (pix.byteOffset & 3) === 0) {
+    const words = new Uint32Array(pix.buffer, pix.byteOffset, count);
+    if (sharpenRowPrevU32.length < width) {
+      sharpenRowPrevU32 = new Uint32Array(width);
+      sharpenRowCurU32 = new Uint32Array(width);
+    }
+    let prevW = sharpenRowPrevU32;
+    let curW = sharpenRowCurU32;
+    prevW.set(words.subarray(0, width));
+    const endX = width - 1;
+    for (let y = 1; y < height - 1; y++) {
+      const rowOff = y * width;
+      const nextOff = rowOff + width;
+      curW.set(words.subarray(rowOff, nextOff));
+      const px0 = curW[0];
+      let pxC = curW[1];
+      let rL = px0 & 255;
+      let gL = (px0 >>> 8) & 255;
+      let bL = (px0 >>> 16) & 255;
+      let rC = pxC & 255;
+      let gC = (pxC >>> 8) & 255;
+      let bC = (pxC >>> 16) & 255;
+      for (let x = 1; x < endX; x++) {
+        const pxR = curW[x + 1];
+        const pxU = prevW[x];
+        const pxD = words[nextOff + x];
+        const rR = pxR & 255;
+        const rU = pxU & 255;
+        const rD = pxD & 255;
+        const gR = (pxR >>> 8) & 255;
+        const gU = (pxU >>> 8) & 255;
+        const gD = (pxD >>> 8) & 255;
+        const bR = (pxR >>> 16) & 255;
+        const bU = (pxU >>> 16) & 255;
+        const bD = (pxD >>> 16) & 255;
+        let rO = rC;
+        let gO = gC;
+        let bO = bC;
+
+        let diff = (rC << 2) - (rL + rR + rU + rD);
+        if (diff > 0) {
+          const s = rC + ((diff * kInt + 512) >> 10);
+          let hi = rC > rL ? rC : rL;
+          if (rR > hi) hi = rR;
+          if (rU > hi) hi = rU;
+          if (rD > hi) hi = rD;
+          rO = s > hi ? hi : s;
+        } else if (diff < 0) {
+          const s = rC + ((diff * kInt + 512) >> 10);
+          let lo = rC < rL ? rC : rL;
+          if (rR < lo) lo = rR;
+          if (rU < lo) lo = rU;
+          if (rD < lo) lo = rD;
+          rO = s < lo ? lo : s;
+        }
+
+        diff = (gC << 2) - (gL + gR + gU + gD);
+        if (diff > 0) {
+          const s = gC + ((diff * kInt + 512) >> 10);
+          let hi = gC > gL ? gC : gL;
+          if (gR > hi) hi = gR;
+          if (gU > hi) hi = gU;
+          if (gD > hi) hi = gD;
+          gO = s > hi ? hi : s;
+        } else if (diff < 0) {
+          const s = gC + ((diff * kInt + 512) >> 10);
+          let lo = gC < gL ? gC : gL;
+          if (gR < lo) lo = gR;
+          if (gU < lo) lo = gU;
+          if (gD < lo) lo = gD;
+          gO = s < lo ? lo : s;
+        }
+
+        diff = (bC << 2) - (bL + bR + bU + bD);
+        if (diff > 0) {
+          const s = bC + ((diff * kInt + 512) >> 10);
+          let hi = bC > bL ? bC : bL;
+          if (bR > hi) hi = bR;
+          if (bU > hi) hi = bU;
+          if (bD > hi) hi = bD;
+          bO = s > hi ? hi : s;
+        } else if (diff < 0) {
+          const s = bC + ((diff * kInt + 512) >> 10);
+          let lo = bC < bL ? bC : bL;
+          if (bR < lo) lo = bR;
+          if (bU < lo) lo = bU;
+          if (bD < lo) lo = bD;
+          bO = s < lo ? lo : s;
+        }
+
+        words[rowOff + x] = rO | (gO << 8) | (bO << 16) | (pxC & 0xff000000);
+        pxC = pxR;
+        rL = rC;
+        rC = rR;
+        gL = gC;
+        gC = gR;
+        bL = bC;
+        bC = bR;
+      }
+      const tmp = prevW;
+      prevW = curW;
+      curW = tmp;
+    }
+    return;
+  }
+
   const rowStride = width * 4;
   if (sharpenRowPrev.length < rowStride) {
     sharpenRowPrev = new Uint8Array(rowStride);
     sharpenRowCur = new Uint8Array(rowStride);
   }
-  // Zero-copy Uint8Array view avoids Uint8ClampedArray clamp checks on already-bounded [lo, hi] writes.
-  const pix =
-    rgba instanceof Uint8ClampedArray ? new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength) : rgba;
   let prevRow = sharpenRowPrev;
   let curRow = sharpenRowCur;
   // L1-cache-resident 2-row pointer-swapped rolling buffer (1 memcpy/row, ~2 KB footprint).
   prevRow.set(pix.subarray(0, rowStride));
-  // Pure 32-bit Smi integer fixed-point sharpening (zero float conversions per pixel):
-  // s = vC + (((vC << 2) - (vL + vR + vU + vD)) * kInt >> 10), where kInt = round(k * 256).
-  const k = Math.min(0.45, strength);
-  const kInt = Math.round(k * 256);
   const endX = (width - 1) * 4;
 
   for (let y = 1; y < height - 1; y++) {

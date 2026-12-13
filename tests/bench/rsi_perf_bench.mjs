@@ -106,50 +106,107 @@ async function main() {
   let st336 = null;
   const resizedRgb = new Uint8Array(252 * 140 * 3);
 
+  const rgb154 = new Uint8Array(154 * 84 * 3);
+  const depth154 = makeDepth(154, 84);
+  const depthU8_154 = new Uint8Array(154 * 84);
+  const depth16_154 = new Uint8Array(154 * 84 * 2);
+  const smooth154 = new Float32Array(154 * 84);
+  let st154 = null;
+
+  const rgb182 = new Uint8Array(182 * 98 * 3);
+  const depth182 = makeDepth(182, 98);
+  const depthU8_182 = new Uint8Array(182 * 98);
+  const depth16_182 = new Uint8Array(182 * 98 * 2);
+  const smooth182 = new Float32Array(182 * 98);
+  let st182 = null;
+
   const sr480 = new Uint8Array(85 * 48 * 3);
   for (let i = 0; i < sr480.length; i++) sr480[i] = (i * 29) & 0xff;
 
+  const tExt = bench('extractRgbU8 (252x140)', 8, 40, () => mod.extractRgbU8(rgba252, 252, 140, rgb252));
+  const tSharp = bench('preSharpenRgbaInPlace (252x140)', 8, 40, () =>
+    mod.preSharpenRgbaInPlace(rgba252, 252, 140, 0.25),
+  );
+  const tNchw = bench('rgbaToNchwFloat32 (252x140)', 8, 40, () =>
+    mod.rgbaToNchwFloat32(rgba252, 252, 140, nchw252),
+  );
+  const tNormLow = bench('normalizeDepthMap low (154x84)', 6, 35, () => {
+    const r = mod.normalizeDepthMap(depth154, 154, 84, st154, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb: rgb154,
+      outDepthU8: depthU8_154,
+      outDepth16: depth16_154,
+      outSmoothed: smooth154,
+      outRgb: rgb154,
+    });
+    st154 = r.nextState;
+  });
+  const tNormBal = bench('normalizeDepthMap balanced (182x98)', 6, 35, () => {
+    const r = mod.normalizeDepthMap(depth182, 182, 98, st182, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb: rgb182,
+      outDepthU8: depthU8_182,
+      outDepth16: depth16_182,
+      outSmoothed: smooth182,
+      outRgb: rgb182,
+    });
+    st182 = r.nextState;
+  });
+  const tNorm252 = bench('normalizeDepthMap full (252x140)', 6, 30, () => {
+    const r = mod.normalizeDepthMap(depth252, 252, 140, st252, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb: rgb252,
+      outDepthU8: depthU8_252,
+      outDepth16: depth16_252,
+      outSmoothed: smooth252,
+      outRgb: rgb252,
+    });
+    st252 = r.nextState;
+  });
+  const tNorm336 = bench('normalizeDepthMap full (336x196)', 6, 25, () => {
+    mod.extractRgbU8(rgba336, 336, 196, rgb336);
+    const r = mod.normalizeDepthMap(depth336, 336, 196, st336, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb: rgb336,
+      outDepthU8: depthU8_336,
+      outDepth16: depth16_336,
+      outSmoothed: smooth336,
+      outRgb: rgb336,
+    });
+    st336 = r.nextState;
+  });
+  const tResize = bench('resizeRgbU8 (336x196 -> 252x140)', 6, 35, () =>
+    mod.resizeRgbU8(rgb336, 336, 196, 252, 140, resizedRgb),
+  );
+  const tUnpack = bench('unpackDepth16ToFloat32 (252x140)', 8, 40, () =>
+    mod.unpackDepth16ToFloat32(depth16_252, unpack252),
+  );
+  const tFsr = bench('applyGpuFsr2PassFilter (85x48 -> 192x108)', 4, 15, () =>
+    mod.applyGpuFsr2PassFilter(sr480, 85, 48, 192, 108, 0.5),
+  );
+  const tSgsr = bench('applyLowEndSinglePassSgsrFilter (85x48 -> 192x108)', 4, 15, () =>
+    mod.applyLowEndSinglePassSgsrFilter(sr480, 85, 48, 192, 108, 0.48),
+  );
   const timings = [
-    bench('extractRgbU8 (252x140)', 8, 40, () => mod.extractRgbU8(rgba252, 252, 140, rgb252)),
-    bench('preSharpenRgbaInPlace (252x140)', 8, 40, () => mod.preSharpenRgbaInPlace(rgba252, 252, 140, 0.25)),
-    bench('rgbaToNchwFloat32 (252x140)', 8, 40, () => mod.rgbaToNchwFloat32(rgba252, 252, 140, nchw252)),
-    bench('normalizeDepthMap full (252x140)', 6, 30, () => {
-      const r = mod.normalizeDepthMap(depth252, 252, 140, st252, 0.24, {
-        enhanceSubjects: true,
-        motionAdaptive: true,
-        spatialSmooth: true,
-        rgb: rgb252,
-        outDepthU8: depthU8_252,
-        outDepth16: depth16_252,
-        outSmoothed: smooth252,
-      });
-      st252 = r.nextState;
-    }),
-    bench('normalizeDepthMap full (336x196)', 6, 25, () => {
-      mod.extractRgbU8(rgba336, 336, 196, rgb336);
-      const r = mod.normalizeDepthMap(depth336, 336, 196, st336, 0.24, {
-        enhanceSubjects: true,
-        motionAdaptive: true,
-        spatialSmooth: true,
-        rgb: rgb336,
-        outDepthU8: depthU8_336,
-        outDepth16: depth16_336,
-        outSmoothed: smooth336,
-      });
-      st336 = r.nextState;
-    }),
-    bench('resizeRgbU8 (336x196 -> 252x140)', 6, 35, () =>
-      mod.resizeRgbU8(rgb336, 336, 196, 252, 140, resizedRgb),
-    ),
-    bench('unpackDepth16ToFloat32 (252x140)', 8, 40, () =>
-      mod.unpackDepth16ToFloat32(depth16_252, unpack252),
-    ),
-    bench('applyGpuFsr2PassFilter (85x48 -> 192x108)', 4, 15, () =>
-      mod.applyGpuFsr2PassFilter(sr480, 85, 48, 192, 108, 0.5),
-    ),
-    bench('applyLowEndSinglePassSgsrFilter (85x48 -> 192x108)', 4, 15, () =>
-      mod.applyLowEndSinglePassSgsrFilter(sr480, 85, 48, 192, 108, 0.48),
-    ),
+    tExt,
+    tSharp,
+    tNchw,
+    tNormLow,
+    tNormBal,
+    tNorm252,
+    tNorm336,
+    tResize,
+    tUnpack,
+    tFsr,
+    tSgsr,
   ];
 
   console.log('\n=== CPU Hot-Path Micro-Benchmarks ===');
@@ -172,22 +229,25 @@ async function main() {
   console.log('\n=== Tile-GPU Analytical Roofline (per 90Hz stereo frame) ===');
   console.table(rooflines);
 
+  const highFetches = rooflines.high.estimatedTexFetchesPerFrameM;
   const summary = {
     overallScore: report.overallScore,
     grade: report.grade,
     passed: report.passed,
     scores: Object.fromEntries(Object.entries(report.categories).map(([k, v]) => [k, v.score])),
     cpuTotal252Ms: Number(
-      (
-        timings[0].medianMs +
-        timings[1].medianMs +
-        timings[2].medianMs +
-        timings[3].medianMs +
-        timings[6].medianMs
-      ).toFixed(3),
+      (tExt.medianMs + tSharp.medianMs + tNchw.medianMs + tNorm252.medianMs + tUnpack.medianMs).toFixed(3),
+    ),
+    lowEndNormMs: tNormLow.medianMs,
+    balancedNormMs: tNormBal.medianMs,
+    balancedVramMb: rooflines.balanced.offscreenVramMb,
+    balancedTexFetchesM: rooflines.balanced.estimatedTexFetchesPerFrameM,
+    balancedTexFetchSavingsRatio: Number(
+      (highFetches / rooflines.balanced.estimatedTexFetchesPerFrameM).toFixed(2),
     ),
     lowEndVramMb: rooflines.low.offscreenVramMb,
     lowEndTexFetchesM: rooflines.low.estimatedTexFetchesPerFrameM,
+    lowEndTexFetchSavingsRatio: Number((highFetches / rooflines.low.estimatedTexFetchesPerFrameM).toFixed(2)),
   };
   console.log('\nRSI_SUMMARY:', JSON.stringify(summary));
 }

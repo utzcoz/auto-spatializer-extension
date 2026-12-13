@@ -513,13 +513,15 @@ async function init(): Promise<void> {
             clearInterval(statusPollTimer);
             statusPollTimer = null;
           }
-          renderer?.updateDepthMap(
-            base64ToUint8(result.depth16Base64 ?? result.depthBase64),
-            result.width,
-            result.height,
-            computeAdaptiveVideoTransitionMs(result.inferenceMs, result.sceneCut),
-            { sceneCut: result.sceneCut, commitRefSnapshot: true },
-          );
+          if (!result.unchanged) {
+            renderer?.updateDepthMap(
+              base64ToUint8(result.depth16Base64 ?? result.depthBase64),
+              result.width,
+              result.height,
+              computeAdaptiveVideoTransitionMs(result.inferenceMs, result.sceneCut),
+              { sceneCut: result.sceneCut, commitRefSnapshot: true },
+            );
+          }
           const backend = result.backend === 'webgpu' ? 'WebGPU' : 'WASM';
           const mfTag = result.multiFrame ? ' · 2F' : '';
           const modelFamily = getDepthModelSpec(settings.depthModel).familyLabel;
