@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/shared/spatial_eval';
-import { computeLayer1VertexDepth } from '../src/shared/spatial_renderer';
+import { computeLayer1VertexDepth, simulateBgInpaint2Pass } from '../src/shared/spatial_renderer';
 
 describe('Objective Spatializer Evaluation System', () => {
   it('passes all 12 quantitative quality & performance gates with overall score >= 95', () => {
@@ -30,6 +30,10 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(stereo.metrics.stereoBorderOverhangDeg).toBeGreaterThanOrEqual(0.5);
     expect(stereo.metrics.twoLayerSmoothFaceAlpha).toBeGreaterThanOrEqual(0.99);
     expect(stereo.metrics.twoLayerCliffStretchAlpha).toBeLessThanOrEqual(0.01);
+    expect(stereo.metrics.swayDisoccWidthFrac).toBeLessThanOrEqual(0.065);
+    expect(stereo.metrics.inpaintReachSafetyRatio).toBeGreaterThanOrEqual(1.5);
+    expect(stereo.metrics.panumFusionMarginDeg).toBeGreaterThanOrEqual(0.2);
+    expect(stereo.metrics.depthNoiseAmpArcmin).toBeLessThanOrEqual(3.5);
     expect(stereo.metrics.screen16x9FovHDeg).toBeGreaterThanOrEqual(74);
     expect(stereo.metrics.screen16x9FovHDeg).toBeLessThanOrEqual(82);
     expect(stereo.metrics.screenPortraitFovVDeg).toBeLessThanOrEqual(56);
@@ -91,6 +95,9 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(aa.metrics.inpaintBgMaeU8).toBeLessThanOrEqual(5.0);
     expect(aa.metrics.inpaintSeamU8).toBeLessThanOrEqual(4.0);
     expect(aa.metrics.inpaintOnionBandingStepU8).toBeLessThanOrEqual(4.0);
+    expect(aa.metrics.nested3PlaneMidFillMaeU8).toBeLessThanOrEqual(8.0);
+    expect(aa.metrics.nested3PlaneFgBleedFrac).toBeLessThanOrEqual(0.01);
+    expect(aa.metrics.nested3PlaneMidCliffAlpha).toBeLessThanOrEqual(0.01);
 
     // 8. 480p -> 720p/1080p upscaling quality, strict anti-ringing & low-end SGSR fidelity
     const up = report.categories.videoUpscalingQuality;
@@ -135,6 +142,10 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(people.metrics.figureGroundSeparationArcmin).toBeGreaterThanOrEqual(18.0);
     expect(people.metrics.perceptualBoostPlanarLeak).toBeLessThanOrEqual(0.001);
     expect(people.metrics.autoTunerPreservesPopFocus).toBe(true);
+    expect(people.metrics.propSkyPersonPopMeters).toBeGreaterThanOrEqual(0.65);
+    expect(people.metrics.propSkySubjectUtilization).toBeGreaterThanOrEqual(0.65);
+    expect(people.metrics.propPeakAheadOfPersonMeters).toBeGreaterThanOrEqual(0.12);
+    expect(people.metrics.propInternalReliefMeters).toBeGreaterThanOrEqual(0.015);
 
     // 11. Geometric distortion & stereo projective linearity
     const geom = report.categories.geometricDistortionFidelity;
@@ -192,5 +203,49 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(midgroundCliff.isRealFg).toBe(false);
     expect(midgroundCliff.cliffLift).toBe(1);
     expect(midgroundCliff.rawDepth).toBeCloseTo(0.8, 4);
+  });
+
+  it('rejects outerRimHalo bokeh fringes as background inpaint donors while filling behind them', () => {
+    const w = 48;
+    const h = 32;
+    const rgb = new Float32Array(w * h * 3);
+    const guidedR = new Float32Array(w * h);
+    const guidedB = new Float32Array(w * h);
+    const guidedA = new Float32Array(w * h);
+    const guidedG = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        const inY = y >= 4 && y <= 27;
+        const isFg = inY && x >= 12 && x <= 31;
+        const isOuterHalo = inY && ((x >= 10 && x <= 11) || (x >= 32 && x <= 33));
+        guidedR[idx] = isFg ? 0.9 : 0.15;
+        guidedB[idx] = 0.15;
+        guidedG[idx] = isFg && (x === 12 || x === 31) ? 0.75 : 0.0;
+        guidedA[idx] = isFg ? 1.0 : isOuterHalo ? 0.96 : 0.0;
+        const c = isFg || isOuterHalo ? [230, 50, 40] : [40, 150, 180];
+        rgb[idx * 3] = c[0];
+        rgb[idx * 3 + 1] = c[1];
+        rgb[idx * 3 + 2] = c[2];
+      }
+    }
+    const out = simulateBgInpaint2Pass(rgb, guidedR, guidedB, guidedA, w, h, guidedG);
+    let bleedPx = 0;
+    let maxR = 0;
+    let minB = 255;
+    let total = 0;
+    for (let y = 8; y <= 23; y++) {
+      for (let x = 15; x <= 28; x++) {
+        const i = (y * w + x) * 4;
+        maxR = Math.max(maxR, out[i]);
+        minB = Math.min(minB, out[i + 2]);
+        if (out[i] > out[i + 2]) bleedPx++;
+        total++;
+      }
+    }
+    expect(total).toBeGreaterThan(0);
+    expect(bleedPx).toBe(0);
+    expect(maxR).toBeLessThan(60);
+    expect(minB).toBeGreaterThan(160);
   });
 });

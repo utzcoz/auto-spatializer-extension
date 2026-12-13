@@ -50,6 +50,8 @@ for (let i = 0; i < EXP_NEG_LUT_SIZE; i++) {
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 let lastShapeLutMed = Number.NaN;
 let lastShapeLutIqr = Number.NaN;
+let lastShapeLutPropExcess = Number.NaN;
+let lastShapeLutPropKnee = Number.NaN;
 let shapeLutWarm = false;
 
 export const BASE64_CODING_CONSTANTS = {
@@ -168,15 +170,28 @@ export const GLOBAL_PAN_ESTIMATE_CONSTANTS = {
 export const DEPTH_NORM_QUANTILES = {
   /** Target strided depth samples used for per-frame robust min/max and IQR normalization. */
   sampleTarget: 1024,
-  /** Background floor quantile (2%), Tukey-fenced near ceiling (98% / 99.8%), and IQR descriptors. */
+  /** Background floor quantile (2%), upper-body quantile (93%), Tukey fence (98%/99.8%), IQR. */
   loQuantile: 0.02,
   p25Quantile: 0.25,
   medQuantile: 0.5,
   p75Quantile: 0.75,
+  p93Quantile: 0.93,
   p98Quantile: 0.98,
   p998TailFrac: 0.002,
   /** Caps isolated 2%-tail spikes to p98 + 0.22*(p98 - curLo) while keeping faces/noses intact. */
   tukeyUpperHeadroomFrac: 0.22,
+  /** Smoothly compresses small-area foreground prop outliers when (p98-p93)/(p93-lo) exceeds lo..hi. */
+  propTailRatioLo: 0.34,
+  propTailRatioHi: 0.46,
+  /** Requires a real subject plateau ((p75 - med)/range >= lo..hi) so small solo subjects aren't gated. */
+  propSubjectPlateauLo: 0.36,
+  propSubjectPlateauHi: 0.42,
+  /** Target normalized depth ceiling reserved for main subjects, keeping [0.76..1.0] for prop relief. */
+  propTargetBodyTop: 0.76,
+  /** Hyperbolic soft-knee width ensuring smooth positive slope into saturated foreground props. */
+  propSoftKneeEps: 0.26,
+  propKneeMin: 0.48,
+  propKneeMax: 0.84,
   /** Clamps for normalized median and IQR passed into SUBJECT_SHAPE_LUT_CONSTANTS. */
   medNormMin: 0.2,
   medNormMax: 0.8,
@@ -1077,6 +1092,8 @@ export interface TemporalDepthState {
   hi?: number;
   medNorm?: number;
   iqrNorm?: number;
+  propExcess?: number;
+  propKnee?: number;
   floorZ?: number;
   subtitleDepth?: number;
   luma?: Uint8Array;
@@ -2144,17 +2161,37 @@ export function estimateGlobalPanShift(
   return { dx: 0, dy: 0 };
 }
 
-function ensureSubjectShapeLut(activeMedNorm: number, activeIqrNorm: number): void {
+function ensureSubjectShapeLut(
+  activeMedNorm: number,
+  activeIqrNorm: number,
+  activePropExcess = 0,
+  activePropKnee: number = DEPTH_NORM_QUANTILES.propKneeMax,
+): void {
   if (
     shapeLutWarm &&
     Math.abs(activeMedNorm - lastShapeLutMed) < 1e-4 &&
-    Math.abs(activeIqrNorm - lastShapeLutIqr) < 1e-4
+    Math.abs(activeIqrNorm - lastShapeLutIqr) < 1e-4 &&
+    Math.abs(activePropExcess - lastShapeLutPropExcess) < 1e-4 &&
+    Math.abs(activePropKnee - lastShapeLutPropKnee) < 1e-4
   ) {
     return;
   }
   lastShapeLutMed = activeMedNorm;
   lastShapeLutIqr = activeIqrNorm;
+  lastShapeLutPropExcess = activePropExcess;
+  lastShapeLutPropKnee = activePropKnee;
   shapeLutWarm = true;
+  const Q = DEPTH_NORM_QUANTILES;
+  const usePropKnee = activePropExcess > 1e-4 && activePropKnee < Q.propTargetBodyTop - 1e-3;
+  const propGain = usePropKnee
+    ? (activePropKnee + (Q.propTargetBodyTop - activePropKnee) * activePropExcess) /
+      Math.max(Q.propKneeMin, activePropKnee)
+    : 1;
+  const propEps = Q.propSoftKneeEps;
+  const evalRawKnee = (t: number): number => 0.5 * (propGain * t + 1 - Math.hypot(propGain * t - 1, propEps));
+  const knee0 = usePropKnee ? evalRawKnee(0) : 0;
+  const knee1 = usePropKnee ? evalRawKnee(1) : 1;
+  const invKneeSpan = usePropKnee && knee1 > knee0 + 1e-6 ? 1 / (knee1 - knee0) : 1;
   const S = SUBJECT_SHAPE_LUT_CONSTANTS;
   const lutScale = SHAPE_LUT_SIZE - 1;
   const invLutMax = 1 / lutScale;
@@ -2172,7 +2209,8 @@ function ensureSubjectShapeLut(activeMedNorm: number, activeIqrNorm: number): vo
   shapeLut[0] = 0;
   shapeLut[lutScale] = 1;
   for (let k = 1; k < lutScale; k++) {
-    const x = k * invLutMax;
+    const xRaw = k * invLutMax;
+    const x = usePropKnee ? Math.max(0, Math.min(1, (evalRawKnee(xRaw) - knee0) * invKneeSpan)) : xRaw;
     const raw = oneMinusMix * x ** gamma + sigmoidMix / (1 + Math.exp(-(x - activeMedNorm) * slope));
     const v = (raw - b0) * invSpan;
     shapeLut[k] = v <= 0 ? 0 : v >= 1 ? 1 : v;
@@ -2867,6 +2905,7 @@ export function normalizeDepthMap(
   const iMed = Math.min(lastIdx, (sampleCount * Q.medQuantile) | 0);
   const iP75 = Math.min(lastIdx, (sampleCount * Q.p75Quantile) | 0);
   const iP98 = Math.min(lastIdx, Math.max(0, Math.ceil(sampleCount * Q.p98Quantile) - 1));
+  const iP93 = Math.min(iP98, Math.max(iP75, Math.ceil(sampleCount * Q.p93Quantile) - 1));
   const iP998 = Math.max(iP98, Math.max(0, lastIdx - Math.floor(sampleCount * Q.p998TailFrac)));
   const curLo = sampleCount > 0 ? quickselectFloat32(sampleView, 0, lastIdx, iLo) : 0;
   const curP25 = sampleCount > 0 ? quickselectFloat32(sampleView, iLo, lastIdx, iP25) : curLo;
@@ -2875,6 +2914,8 @@ export function normalizeDepthMap(
   // Tukey-fenced 99.8th percentile upper bound preserves face relief while capping 2%-tail spikes.
   const curP98 = sampleCount > 0 ? quickselectFloat32(sampleView, iP75, lastIdx, iP98) : curLo;
   const curP998 = sampleCount > 0 ? quickselectFloat32(sampleView, iP98, lastIdx, iP998) : curP98;
+  const curP93 =
+    sampleCount > 0 ? (iP93 >= iP98 ? curP98 : quickselectFloat32(sampleView, iP75, iP98 - 1, iP93)) : curP75;
   const curHi = Math.min(curP998, curP98 + Math.max(0, curP98 - curLo) * Q.tukeyUpperHeadroomFrac);
   const curRange = curHi - curLo;
   const curMedNorm =
@@ -2883,6 +2924,21 @@ export function normalizeDepthMap(
     curRange > 1e-6
       ? Math.max(Q.iqrNormMin, Math.min(Q.iqrNormMax, (curP75 - curP25) * (1 / curRange)))
       : 0.5;
+  const upperTailRatio = curP93 > curLo + 1e-6 ? (curP98 - curP93) / (curP93 - curLo) : 0;
+  const tProp = Math.max(
+    0,
+    Math.min(1, (upperTailRatio - Q.propTailRatioLo) / (Q.propTailRatioHi - Q.propTailRatioLo)),
+  );
+  const subPlateau = curRange > 1e-6 ? (curP75 - curMed) / curRange : 0;
+  const tSub = Math.max(
+    0,
+    Math.min(1, (subPlateau - Q.propSubjectPlateauLo) / (Q.propSubjectPlateauHi - Q.propSubjectPlateauLo)),
+  );
+  const curPropExcess = tProp * tProp * (3 - 2 * tProp) * (tSub * tSub * (3 - 2 * tSub));
+  const curPropKnee =
+    curRange > 1e-6
+      ? Math.max(Q.propKneeMin, Math.min(Q.propKneeMax, (curP93 - curLo) * (1 / curRange)))
+      : Q.propKneeMax;
 
   const smoothed =
     options?.outSmoothed && options.outSmoothed.length === count
@@ -2915,6 +2971,8 @@ export function normalizeDepthMap(
   let hi = curHi;
   let medNorm = curMedNorm;
   let iqrNorm = curIqrNorm;
+  let propExcess = curPropExcess;
+  let propKnee = curPropKnee;
   let rgbMeanDiff = 0;
   let visualConfirmsSameShot = false;
   let shapeLutReadyForCur = false;
@@ -2924,7 +2982,7 @@ export function normalizeDepthMap(
     // Build the LUT once for scene-cut checking instead of 1024 Math.pow/Math.exp calls.
     const lutScale = SHAPE_LUT_SIZE - 1;
     if (enhanceSubjects) {
-      ensureSubjectShapeLut(curMedNorm, curIqrNorm);
+      ensureSubjectShapeLut(curMedNorm, curIqrNorm, curPropExcess, curPropKnee);
       shapeLutReadyForCur = true;
     }
     const diffStride = Math.max(1, (count / T.diffSampleTarget) | 0);
@@ -3108,6 +3166,14 @@ export function normalizeDepthMap(
         prevState.iqrNorm !== undefined
           ? prevState.iqrNorm + (curIqrNorm - prevState.iqrNorm) * shapeAlpha
           : curIqrNorm;
+      propExcess =
+        prevState.propExcess !== undefined
+          ? prevState.propExcess + (curPropExcess - prevState.propExcess) * shapeAlpha
+          : curPropExcess;
+      propKnee =
+        prevState.propKnee !== undefined
+          ? prevState.propKnee + (curPropKnee - prevState.propKnee) * shapeAlpha
+          : curPropKnee;
     }
   }
 
@@ -3134,9 +3200,11 @@ export function normalizeDepthMap(
       if (
         !shapeLutReadyForCur ||
         Math.abs(medNorm - curMedNorm) > 1e-4 ||
-        Math.abs(iqrNorm - curIqrNorm) > 1e-4
+        Math.abs(iqrNorm - curIqrNorm) > 1e-4 ||
+        Math.abs(propExcess - curPropExcess) > 1e-4 ||
+        Math.abs(propKnee - curPropKnee) > 1e-4
       ) {
-        ensureSubjectShapeLut(medNorm, iqrNorm);
+        ensureSubjectShapeLut(medNorm, iqrNorm, propExcess, propKnee);
       }
     }
 
@@ -3505,6 +3573,8 @@ export function normalizeDepthMap(
       hi,
       medNorm,
       iqrNorm,
+      propExcess,
+      propKnee,
       floorZ: options?.floorZ ?? prevState?.floorZ,
       subtitleDepth,
       luma: nextLuma,

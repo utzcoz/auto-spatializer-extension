@@ -962,6 +962,16 @@ export const BG_INPAINT_CONSTANTS = {
   passConfMax: 0.0004,
   /** Minimum Pass-1 residual difference alpha before blending over Pass-0 coarse fill. */
   pass1DiffMinAlpha: 0.85,
+  /** Clean interior midground donors (3-plane A>B>C occlusion): low cliff, behind A, near bgDepth. */
+  midDonorMaxCliff: 0.1,
+  midDonorCleanCliff: 0.03,
+  midDonorBehindMin: 0.14,
+  midDonorBehindMax: 0.24,
+  midDonorBgDiffMax: 0.16,
+  midDonorBgDiffMin: 0.06,
+  /** Donor self-overhang ramp [min..max] on (gn.r-gn.b) so outerRimHalo bg bokeh is never sampled. */
+  midDonorSelfOverhangMin: 0.22,
+  midDonorSelfOverhangMax: 0.32,
 } as const;
 
 export const JBU_GUIDED_CONSTANTS = {
@@ -1166,6 +1176,7 @@ export function simulateBgInpaint2Pass(
   guidedA: Float32Array,
   w: number,
   h: number,
+  guidedG?: Float32Array,
 ): Float32Array {
   const C = BG_INPAINT_CONSTANTS;
   const dirs = [
@@ -1193,7 +1204,7 @@ export function simulateBgInpaint2Pass(
     const t = clamp((x - e0) / (e1 - e0), 0, 1);
     return t * t * (3 - 2 * t);
   };
-  const sampleGuided = (fx: number, fy: number): [number, number] => {
+  const sampleGuided = (fx: number, fy: number): [number, number, number, number] => {
     const cx = clamp(fx, 0, w - 1);
     const cy = clamp(fy, 0, h - 1);
     const x0 = Math.floor(cx);
@@ -1209,10 +1220,36 @@ export function simulateBgInpaint2Pass(
     const r =
       (guidedR[i00] * (1 - tx) + guidedR[i10] * tx) * (1 - ty) +
       (guidedR[i01] * (1 - tx) + guidedR[i11] * tx) * ty;
+    const g = guidedG
+      ? (guidedG[i00] * (1 - tx) + guidedG[i10] * tx) * (1 - ty) +
+        (guidedG[i01] * (1 - tx) + guidedG[i11] * tx) * ty
+      : 1.0;
+    const b =
+      (guidedB[i00] * (1 - tx) + guidedB[i10] * tx) * (1 - ty) +
+      (guidedB[i01] * (1 - tx) + guidedB[i11] * tx) * ty;
     const a =
       (guidedA[i00] * (1 - tx) + guidedA[i10] * tx) * (1 - ty) +
       (guidedA[i01] * (1 - tx) + guidedA[i11] * tx) * ty;
-    return [r, a];
+    return [r, g, b, a];
+  };
+  const evalBgValidTs = (
+    gnR: number,
+    gnG: number,
+    gnB: number,
+    gnA: number,
+    selfD: number,
+    bgD: number,
+    isOh: boolean,
+  ): number => {
+    const bgPure = ss(0.08, 0.0, gnA);
+    const cleanMid = isOh
+      ? ss(C.midDonorMaxCliff, C.midDonorCleanCliff, gnG) *
+        ss(C.midDonorBehindMin, C.midDonorBehindMax, selfD - gnR) *
+        ss(C.midDonorBgDiffMax, C.midDonorBgDiffMin, gnR - bgD) *
+        ss(C.midDonorSelfOverhangMin, C.midDonorSelfOverhangMax, gnR - gnB)
+      : 0.0;
+    const behindFg = isOh ? ss(C.behindFgMin, C.behindFgMax, selfD - gnR) : ss(0.08, -0.02, gnR - selfD);
+    return Math.max(bgPure, cleanMid) * behindFg;
   };
   const sampleRgb = (fx: number, fy: number): [number, number, number] => {
     const cx = clamp(fx, 0, w - 1);
@@ -1284,32 +1321,23 @@ export function simulateBgInpaint2Pass(
         let prevRad = 0;
         for (let s = 0; s < p0Steps.length; s++) {
           const rad = p0Steps[s];
-          const [gnR, gnA] = sampleGuided(x + dx * rad, y + dy * rad);
-          const bgPure = ss(0.08, 0.0, gnA);
-          const behindFg = isOverhangFg
-            ? ss(C.behindFgMin, C.behindFgMax, selfDepth - gnR)
-            : ss(0.08, -0.02, gnR - selfDepth);
-          const valid = bgPure * behindFg;
+          const [gnR, gnG, gnB, gnA] = sampleGuided(x + dx * rad, y + dy * rad);
+          const valid = evalBgValidTs(gnR, gnG, gnB, gnA, selfDepth, bgDepth, isOverhangFg);
           if (valid > 0.15) {
             let hitRad = rad;
             let hitDepth = gnR;
             if (s > 0) {
               const midRad = 0.5 * (prevRad + rad);
-              const [mR, mA] = sampleGuided(x + dx * midRad, y + dy * midRad);
-              const vMid =
-                ss(0.08, 0.0, mA) *
-                (isOverhangFg
-                  ? ss(C.behindFgMin, C.behindFgMax, selfDepth - mR)
-                  : ss(0.08, -0.02, mR - selfDepth));
+              const [mR, mG, mB, mA] = sampleGuided(x + dx * midRad, y + dy * midRad);
+              const vMid = evalBgValidTs(mR, mG, mB, mA, selfDepth, bgDepth, isOverhangFg);
               if (vMid > 0.15) {
                 hitRad = midRad;
                 hitDepth = mR;
               }
             }
             const clearRad = hitRad + 1.0;
-            const [cR, cA] = sampleGuided(x + dx * clearRad, y + dy * clearRad);
-            const vClear =
-              ss(0.08, 0.0, cA) * (isOverhangFg ? ss(C.behindFgMin, C.behindFgMax, selfDepth - cR) : 1.0);
+            const [cR, cG, cB, cA] = sampleGuided(x + dx * clearRad, y + dy * clearRad);
+            const vClear = evalBgValidTs(cR, cG, cB, cA, selfDepth, bgDepth, isOverhangFg);
             const pickRad = vClear > 0.5 ? clearRad : hitRad;
             const [sR, sG, sB] = sampleRgb(x + dx * pickRad, y + dy * pickRad);
             const softBgPref = Math.exp(-Math.max(0, hitDepth - bgDepth) * C.softBgDepthFalloff);
@@ -2012,12 +2040,34 @@ vec4 sampleSrcLod(vec2 uv) {
   return textureLod(uSrcTex, uv, 0.0);
 }
 
-float evalBgValid(vec4 gn, float selfDepth, bool isOverhangFg) {
+float evalBgValid(vec4 gn, float selfDepth, float bgDepth, bool isOverhangFg) {
   float bgPure = smoothstep(0.08, 0.0, gn.a);
+  float cleanMid = isOverhangFg
+    ? smoothstep(
+        ${BI_GL.midDonorMaxCliff.toFixed(2)},
+        ${BI_GL.midDonorCleanCliff.toFixed(2)},
+        gn.g
+      ) *
+      smoothstep(
+        ${BI_GL.midDonorBehindMin.toFixed(2)},
+        ${BI_GL.midDonorBehindMax.toFixed(2)},
+        selfDepth - gn.r
+      ) *
+      smoothstep(
+        ${BI_GL.midDonorBgDiffMax.toFixed(2)},
+        ${BI_GL.midDonorBgDiffMin.toFixed(2)},
+        gn.r - bgDepth
+      ) *
+      smoothstep(
+        ${BI_GL.midDonorSelfOverhangMin.toFixed(2)},
+        ${BI_GL.midDonorSelfOverhangMax.toFixed(2)},
+        gn.r - gn.b
+      )
+    : 0.0;
   float behindFg = isOverhangFg
     ? smoothstep(${BI_GL.behindFgMin.toFixed(2)}, ${BI_GL.behindFgMax.toFixed(2)}, selfDepth - gn.r)
     : smoothstep(0.08, -0.02, gn.r - selfDepth);
-  return bgPure * behindFg;
+  return max(bgPure, cleanMid) * behindFg;
 }
 
 void main() {
@@ -2055,7 +2105,7 @@ void main() {
         float fs = float(s);
         float rad = 2.0 + fs * (3.5 + fs * 1.25);
         vec4 gn = textureLod(uGuidedDepthTex, clamp(uv + dir * rad * uTexel, 0.0, 1.0), 0.0);
-        float valid = evalBgValid(gn, selfDepth, isOverhangFg);
+        float valid = evalBgValid(gn, selfDepth, bgDepth, isOverhangFg);
         if (valid > 0.15) {
           hitRad = rad;
           hitDepth = gn.r;
@@ -2066,7 +2116,7 @@ void main() {
       if (hitRad > 0.0) {
         float clearRad = hitRad + 1.0;
         vec4 gClr = textureLod(uGuidedDepthTex, clamp(uv + dir * clearRad * uTexel, 0.0, 1.0), 0.0);
-        float pickRad = (evalBgValid(gClr, selfDepth, isOverhangFg) > 0.5) ? clearRad : hitRad;
+        float pickRad = (evalBgValid(gClr, selfDepth, bgDepth, isOverhangFg) > 0.5) ? clearRad : hitRad;
         vec3 hitCol = sampleSrcLod(clamp(uv + dir * pickRad * uTexel, 0.0, 1.0)).rgb;
         float softBgPref = exp(-max(0.0, hitDepth - bgDepth) * ${BI_GL.softBgDepthFalloff.toFixed(1)});
         float w = hitValid * softBgPref * horizBias / (0.6 + hitRad * hitRad * 0.08);
@@ -2099,7 +2149,7 @@ void main() {
         float fs = float(s);
         float rad = 2.0 + fs * (2.0 + fs * ${BI_GL.pass0StepScale.toFixed(2)});
         vec4 gn = textureLod(uGuidedDepthTex, clamp(uv + dir * rad * uTexel, 0.0, 1.0), 0.0);
-        float valid = evalBgValid(gn, selfDepth, isOverhangFg);
+        float valid = evalBgValid(gn, selfDepth, bgDepth, isOverhangFg);
         if (valid > 0.15) {
           hitRad = rad;
           prevHitRad = prevRad;
@@ -2113,14 +2163,14 @@ void main() {
         if (prevHitRad > 0.0) {
           float midRad = 0.5 * (prevHitRad + hitRad);
           vec4 gMid = textureLod(uGuidedDepthTex, clamp(uv + dir * midRad * uTexel, 0.0, 1.0), 0.0);
-          if (evalBgValid(gMid, selfDepth, isOverhangFg) > 0.15) {
+          if (evalBgValid(gMid, selfDepth, bgDepth, isOverhangFg) > 0.15) {
             hitRad = midRad;
             hitDepth = gMid.r;
           }
         }
         float clearRad = hitRad + 1.0;
         vec4 gClr = textureLod(uGuidedDepthTex, clamp(uv + dir * clearRad * uTexel, 0.0, 1.0), 0.0);
-        float pickRad = (evalBgValid(gClr, selfDepth, isOverhangFg) > 0.5) ? clearRad : hitRad;
+        float pickRad = (evalBgValid(gClr, selfDepth, bgDepth, isOverhangFg) > 0.5) ? clearRad : hitRad;
         vec3 hitCol = sampleSrcLod(clamp(uv + dir * pickRad * uTexel, 0.0, 1.0)).rgb;
         float softBgPref = exp(-max(0.0, hitDepth - bgDepth) * ${BI_GL.softBgDepthFalloff.toFixed(1)});
         float w = hitValid * softBgPref * horizBias / (0.6 + hitRad * hitRad * 0.14);

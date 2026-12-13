@@ -103,6 +103,10 @@ export interface SpatializerEvaluationReport {
       hudClearsScreen: boolean;
       twoLayerSmoothFaceAlpha: number;
       twoLayerCliffStretchAlpha: number;
+      swayDisoccWidthFrac: number;
+      inpaintReachSafetyRatio: number;
+      panumFusionMarginDeg: number;
+      depthNoiseAmpArcmin: number;
     }>;
     antiWavingAndTemporalStability: EvalCategoryResult<{
       maxHeadMorphErrorMeters: number;
@@ -154,6 +158,9 @@ export interface SpatializerEvaluationReport {
       inpaintBgMaeU8: number;
       inpaintSeamU8: number;
       inpaintOnionBandingStepU8: number;
+      nested3PlaneMidFillMaeU8: number;
+      nested3PlaneFgBleedFrac: number;
+      nested3PlaneMidCliffAlpha: number;
     }>;
     videoUpscalingQuality: EvalCategoryResult<{
       psnr720DeltaDb: number;
@@ -196,6 +203,10 @@ export interface SpatializerEvaluationReport {
       figureGroundSeparationArcmin: number;
       perceptualBoostPlanarLeak: number;
       autoTunerPreservesPopFocus: boolean;
+      propSkyPersonPopMeters: number;
+      propSkySubjectUtilization: number;
+      propPeakAheadOfPersonMeters: number;
+      propInternalReliefMeters: number;
     }>;
     geometricDistortionFidelity: EvalCategoryResult<{
       disparityNonlinearityRatio: number;
@@ -385,6 +396,14 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   const twoLayerSmoothFaceAlpha = Number(computeTwoLayerStretchAlpha(0.84, 0.85, 1.5, 0.02).toFixed(3));
   const twoLayerCliffStretchAlpha = Number(computeTwoLayerStretchAlpha(0.55, 0.85, 60.0, 0.45).toFixed(3));
 
+  // Coupled Z-span -> 6DoF disocclusion width -> inpaint safety & ViT depth-noise sensitivity guards
+  const invZSpan = 1 / Math.max(0.25, -fg.z) - 1 / Math.max(0.25, -bg.z);
+  const swayAngle = 0.15 * invZSpan;
+  const swayDisoccWidthFrac = Number((swayAngle / Math.max(1e-4, screenSize.width / dist)).toFixed(4));
+  const inpaintReachSafetyRatio = Number((0.094 / Math.max(1e-4, swayDisoccWidthFrac)).toFixed(2));
+  const panumFusionMarginDeg = Number((1.85 - totalVergenceSpanDeg).toFixed(3));
+  const depthNoiseAmpArcmin = Number((0.03 * invZSpan * HUMAN_IPD_METERS * (180 / Math.PI) * 60).toFixed(2));
+
   const issues: string[] = [];
   // 1. Theatrical VR stereo window with Shibata +/-0.25 D focal comfort & zero divergence
   if (nearVergenceDeg > 2.55) {
@@ -450,6 +469,18 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
         `(smooth=${twoLayerSmoothFaceAlpha}, cliff=${twoLayerCliffStretchAlpha})`,
     );
   }
+  if (swayDisoccWidthFrac > 0.065) {
+    issues.push(`6DoF head-sway disocclusion width (${swayDisoccWidthFrac} > 0.065 screen width)`);
+  }
+  if (inpaintReachSafetyRatio < 1.5) {
+    issues.push(`Inpaint reach safety ratio (${inpaintReachSafetyRatio}x < 1.5x head-sway hole width)`);
+  }
+  if (panumFusionMarginDeg < 0.2) {
+    issues.push(`Panum fusion margin (${panumFusionMarginDeg} deg < 0.20 deg before diplopia)`);
+  }
+  if (depthNoiseAmpArcmin > 3.5) {
+    issues.push(`3% ViT noise stereo swim (${depthNoiseAmpArcmin} arcmin > 3.5 arcmin)`);
+  }
 
   let score = 100;
   if (nearVergenceDeg > 2.55) score -= 25;
@@ -466,13 +497,17 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   if (screenPortraitFovVDeg > 56 || narrowHmdClampedFovHDeg > 66 || !hudClearsScreen) score -= 15;
   if (comfortDisparityRatio >= 0.6) score -= 15;
   if (twoLayerSmoothFaceAlpha < 0.99 || twoLayerCliffStretchAlpha > 0.01) score -= 20;
+  if (swayDisoccWidthFrac > 0.065 || inpaintReachSafetyRatio < 1.5) score -= 15;
+  if (panumFusionMarginDeg < 0.2 || depthNoiseAmpArcmin > 3.5) score -= 15;
 
   const headroomScore = clampScore(
-    headroomRamp(focalDiopterOffset, 0.22, 0.0) * 0.25 +
-      headroomRamp(popAheadOfScreenMeters, 0.75, 1.3) * 0.25 +
-      headroomRamp(backgroundBehindScreenMeters, 1.0, 2.4) * 0.2 +
+    headroomRamp(focalDiopterOffset, 0.22, 0.0) * 0.2 +
+      headroomRamp(popAheadOfScreenMeters, 0.75, 1.3) * 0.2 +
+      headroomRamp(backgroundBehindScreenMeters, 1.0, 2.4) * 0.15 +
       headroomRamp(stereoBorderOverhangDeg, 0.35, 0.9) * 0.15 +
-      headroomRamp(comfortDisparityRatio, 0.65, 0.22) * 0.15,
+      headroomRamp(comfortDisparityRatio, 0.65, 0.22) * 0.1 +
+      headroomRamp(inpaintReachSafetyRatio, 1.2, 2.6) * 0.1 +
+      headroomRamp(depthNoiseAmpArcmin, 4.5, 1.5) * 0.1,
   );
 
   return {
@@ -506,6 +541,10 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
       hudClearsScreen,
       twoLayerSmoothFaceAlpha,
       twoLayerCliffStretchAlpha,
+      swayDisoccWidthFrac,
+      inpaintReachSafetyRatio,
+      panumFusionMarginDeg,
+      depthNoiseAmpArcmin,
     },
     issues,
   };
@@ -1473,6 +1512,73 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   const inpaintSeamU8 = Number(Math.max(seamL, seamR).toFixed(2));
   const inpaintOnionBandingStepU8 = Number(maxBandStep.toFixed(2));
 
+  // 3-plane nested occlusion audit (Near A d=0.92 over Mid B d=0.55 over Far C d=0.08):
+  // Tests whether A's disocclusion zone over B cleanly sources B's interior pixels even
+  // though B itself has fgMask=1.0 because B overhangs C, without leaking A or C.
+  const nRgb = new Float32Array(iw * ih * 3);
+  const nGR = new Float32Array(iw * ih);
+  const nGB = new Float32Array(iw * ih);
+  const nGA = new Float32Array(iw * ih);
+  const nGG = new Float32Array(iw * ih);
+  for (let y = 0; y < ih; y++) {
+    for (let x = 0; x < iw; x++) {
+      const idx = y * iw + x;
+      const inBandY = y >= 8 && y <= 50;
+      const isA = inBandY && x >= 52 && x <= 74;
+      const isB = inBandY && x >= 20 && x <= 51;
+      let c: [number, number, number] = [40, 90, 210];
+      let gr = 0.08;
+      let gb = 0.08;
+      let ga = 0.0;
+      let gg = 0.0;
+      if (isA) {
+        c = [230, 65, 45];
+        gr = 0.92;
+        gb = x <= 60 ? 0.55 : 0.08;
+        ga = 1.0;
+        gg = x <= 53 ? 0.37 : x >= 73 ? 0.84 : 0.0;
+      } else if (isB) {
+        c = [40, 175, 95];
+        gr = 0.55;
+        gb = 0.08;
+        ga = 1.0;
+        gg = x <= 21 ? 0.47 : x >= 50 ? 0.37 : 0.0;
+      }
+      nGR[idx] = gr;
+      nGB[idx] = gb;
+      nGA[idx] = ga;
+      nGG[idx] = gg;
+      nRgb[idx * 3] = c[0];
+      nRgb[idx * 3 + 1] = c[1];
+      nRgb[idx * 3 + 2] = c[2];
+    }
+  }
+  const nOut = simulateBgInpaint2Pass(nRgb, nGR, nGB, nGA, iw, ih, nGG);
+  let nestedMaeSum = 0;
+  let nestedBleed = 0;
+  let nestedCnt = 0;
+  for (let y = 16; y <= 42; y++) {
+    for (let x = 52; x <= 58; x++) {
+      const idx = (y * iw + x) * 4;
+      const r = nOut[idx];
+      const g = nOut[idx + 1];
+      const b = nOut[idx + 2];
+      const dMid = Math.abs(r - 40) + Math.abs(g - 175) + Math.abs(b - 95);
+      const dFg = Math.abs(r - 230) + Math.abs(g - 65) + Math.abs(b - 45);
+      nestedMaeSum += dMid / 3;
+      if (dFg < dMid) nestedBleed++;
+      nestedCnt++;
+    }
+  }
+  const nested3PlaneMidFillMaeU8 = Number((nestedMaeSum / Math.max(1, nestedCnt)).toFixed(2));
+  const nested3PlaneFgBleedFrac = Number((nestedBleed / Math.max(1, nestedCnt)).toFixed(4));
+  const nested3PlaneMidCliffAlpha = Number(
+    Math.max(
+      evalFgMemberAlphaTs(0.08, 0.08, 0.55, 0.47, 0.12),
+      evalFgMemberAlphaTs(0.55, 0.08, 0.92, 0.37, 0.12),
+    ).toFixed(4),
+  );
+
   const issues: string[] = [];
   if (smoothFaceAlpha < 0.99) {
     issues.push(`Smooth interior face alpha (${smoothFaceAlpha}) dropped below 0.99`);
@@ -1510,6 +1616,15 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   if (inpaintOnionBandingStepU8 > 4.0) {
     issues.push(`BG disocclusion concentric onion-skin banding step (${inpaintOnionBandingStepU8} u8 > 4.0)`);
   }
+  if (nested3PlaneMidFillMaeU8 > 8.0) {
+    issues.push(`3-plane nested disocclusion failed over midground (${nested3PlaneMidFillMaeU8} u8 > 8.0)`);
+  }
+  if (nested3PlaneFgBleedFrac > 0.01) {
+    issues.push(`3-plane nested disocclusion leaked occluder color (${nested3PlaneFgBleedFrac} > 0.01)`);
+  }
+  if (nested3PlaneMidCliffAlpha > 0.01) {
+    issues.push(`3-plane nested midground-cliff alpha leaked (${nested3PlaneMidCliffAlpha} > 0.01)`);
+  }
 
   let score = 100;
   if (smoothFaceAlpha < 0.99) score -= 25;
@@ -1524,19 +1639,25 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   score -= Math.min(25, Math.max(0, inpaintBgMaeU8 - 5.0) * 1.5);
   score -= Math.min(20, Math.max(0, inpaintSeamU8 - 4.0) * 1.5);
   score -= Math.min(20, Math.max(0, inpaintOnionBandingStepU8 - 4.0) * 1.5);
+  score -= Math.min(25, Math.max(0, nested3PlaneMidFillMaeU8 - 8.0) * 0.8);
+  score -= Math.min(20, nested3PlaneFgBleedFrac * 200);
+  if (nested3PlaneMidCliffAlpha > 0.01) score -= 20;
 
   const headroomScore = clampScore(
-    headroomRamp(maxSinglePixelAlphaStep, 0.65, 0.35) * 0.25 +
+    headroomRamp(maxSinglePixelAlphaStep, 0.65, 0.35) * 0.2 +
       headroomRamp(intermediateAaSamples, 1, 4) * 0.15 +
       headroomRamp(inpaintBgMaeU8, 12.0, 0.0) * 0.2 +
-      headroomRamp(Math.max(inpaintSeamU8, inpaintOnionBandingStepU8), 16.0, 0.0) * 0.15 +
+      headroomRamp(Math.max(inpaintSeamU8, inpaintOnionBandingStepU8), 16.0, 0.0) * 0.1 +
+      headroomRamp(nested3PlaneMidFillMaeU8, 25.0, 0.0) * 0.15 +
       (smoothFaceAlpha >= 0.99 &&
       cliffStretchAlpha <= 0.01 &&
       fgOverMidgroundAlpha <= 0.01 &&
       plungeStretchAlpha <= 0.01 &&
       outerCliffTriangleAlpha <= 0.01 &&
-      inpaintFgBleedFrac <= 0.005
-        ? 25
+      inpaintFgBleedFrac <= 0.005 &&
+      nested3PlaneFgBleedFrac <= 0.005 &&
+      nested3PlaneMidCliffAlpha <= 0.01
+        ? 20
         : 0),
   );
 
@@ -1558,6 +1679,9 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
       inpaintBgMaeU8,
       inpaintSeamU8,
       inpaintOnionBandingStepU8,
+      nested3PlaneMidFillMaeU8,
+      nested3PlaneFgBleedFrac,
+      nested3PlaneMidCliffAlpha,
     },
     issues,
   };
@@ -2533,6 +2657,42 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
     classifyFocusCategory(tuneMed.convergence) === 'pop' &&
     classifyFocusCategory(tuneClose.convergence) === 'pop';
 
+  // Prop + sky subject utilization audit (64x36): catches frames where a 5% corner prop
+  // (raw 94..100) and background gradient (raw 10..25) squash a 22% medium-shot person
+  // (raw 58..70) into the midground band instead of letting them pop cleanly ahead of HUD.
+  const pw = 64;
+  const ph = 36;
+  const propRaw = new Float32Array(pw * ph);
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      let val = 10 + (15 * y) / (ph - 1);
+      if (x >= 22 && x <= 41 && y >= 8 && y <= 32) {
+        val = x >= 28 && x <= 35 && y >= 10 && y <= 17 ? 69 : 58;
+      }
+      if (x < 14 && y >= 28) {
+        val = 94 + 6 * ((x + (y - 28)) / 21);
+      }
+      propRaw[y * pw + x] = val;
+    }
+  }
+  const normProp = normalizeDepthMap(propRaw, pw, ph, null, 0, {
+    enhanceSubjects: true,
+    motionAdaptive: false,
+    spatialSmooth: false,
+  });
+  const propHeadN = normProp.nextState.smoothed[13 * pw + 31];
+  const propBaseN = normProp.nextState.smoothed[28 * pw + 1];
+  const propPeakN = normProp.nextState.smoothed[35 * pw + 13];
+  const projPropHead = projectNorm(propHeadN, 31 / pw, 13 / ph);
+  const projPropBase = projectNorm(propBaseN, 1 / pw, 28 / ph);
+  const projPropPeak = projectNorm(propPeakN, 13 / pw, 35 / ph);
+  const propSkyPersonPopMeters = Number((projPropHead.z - screenZ).toFixed(4));
+  const propSkySubjectUtilization = Number(
+    (propSkyPersonPopMeters / Math.max(0.01, mediumShotHeadPopMeters)).toFixed(3),
+  );
+  const propPeakAheadOfPersonMeters = Number((projPropPeak.z - projPropHead.z).toFixed(4));
+  const propInternalReliefMeters = Number((projPropPeak.z - projPropBase.z).toFixed(4));
+
   const issues: string[] = [];
   if (defaultFocusCategory !== 'pop') {
     issues.push(
@@ -2592,6 +2752,20 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
       `Scene auto-tuner drifts out of POP focus (med=${tuneMed.convergence}, close=${tuneClose.convergence})`,
     );
   }
+  if (propSkyPersonPopMeters < 0.65) {
+    issues.push(`Prop+sky subject pop (${propSkyPersonPopMeters.toFixed(3)}m < 0.65m — squashed by prop)`);
+  }
+  if (propSkySubjectUtilization < 0.65) {
+    issues.push(`Prop+sky subject depth utilization (${propSkySubjectUtilization} < 0.65)`);
+  }
+  if (propPeakAheadOfPersonMeters < 0.12) {
+    issues.push(
+      `Foreground prop depth compressed against person (${propPeakAheadOfPersonMeters.toFixed(3)}m)`,
+    );
+  }
+  if (propInternalReliefMeters < 0.015) {
+    issues.push(`Foreground prop clipped flat (${propInternalReliefMeters.toFixed(4)}m < 0.015m)`);
+  }
 
   let score = 100;
   if (defaultFocusCategory !== 'pop') score -= 22;
@@ -2615,12 +2789,16 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
   }
   if (perceptualBoostPlanarLeak > 0.001) score -= 15;
   if (!autoTunerPreservesPopFocus) score -= 12;
+  score -= Math.min(20, Math.max(0, 0.65 - propSkyPersonPopMeters) * 60);
+  if (propPeakAheadOfPersonMeters < 0.12) score -= 15;
+  if (propInternalReliefMeters < 0.015) score -= 15;
 
   const headroomScore = clampScore(
-    headroomRamp(personCardboardRoundnessRatio, 0.6, 1.0) * 0.25 +
-      headroomRamp(personUpperSlopeRetention, 0.65, 1.0) * 0.25 +
-      headroomRamp(faceDisparityJnd, 4.0, 9.0) * 0.25 +
-      headroomRamp(figureGroundSeparationArcmin, 16.0, 42.0) * 0.25,
+    headroomRamp(personCardboardRoundnessRatio, 0.6, 1.0) * 0.2 +
+      headroomRamp(personUpperSlopeRetention, 0.65, 1.0) * 0.2 +
+      headroomRamp(faceDisparityJnd, 4.0, 9.0) * 0.2 +
+      headroomRamp(figureGroundSeparationArcmin, 16.0, 42.0) * 0.2 +
+      headroomRamp(propSkySubjectUtilization, 0.55, 0.9) * 0.2,
   );
 
   return {
@@ -2641,6 +2819,10 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
       figureGroundSeparationArcmin,
       perceptualBoostPlanarLeak,
       autoTunerPreservesPopFocus,
+      propSkyPersonPopMeters,
+      propSkySubjectUtilization,
+      propPeakAheadOfPersonMeters,
+      propInternalReliefMeters,
     },
     issues,
   };
@@ -3083,7 +3265,15 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.softBgDepthFalloff.toFixed(1)) &&
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.fillWeightMax.toFixed(4)) &&
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.passConfMax.toFixed(4)) &&
-    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.pass1DiffMinAlpha.toFixed(2));
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.pass1DiffMinAlpha.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorMaxCliff.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorCleanCliff.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorBehindMin.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorBehindMax.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorBgDiffMax.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorBgDiffMin.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorSelfOverhangMin.toFixed(2)) &&
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorSelfOverhangMax.toFixed(2));
 
   const issues: string[] = [];
   if (disparityNonlinearityRatio > 1.18) {
