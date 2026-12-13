@@ -48,6 +48,18 @@ export interface SpatialOverlayOptions {
   initialHint?: string;
 }
 
+const OVERLAY_TIMING_CONFIG = {
+  /** Post-completion GPU breather range & scaling vs last inference latency to keep WebXR 90Hz smooth. */
+  videoBreatherMinMs: 8,
+  videoBreatherMaxMs: 24,
+  videoBreatherInferenceRatio: 0.18,
+  /** Minimum delay before retrying deferred paused/queued video depth inference when not inFlight. */
+  pendingPumpMinWaitMs: 4,
+  /** Polling cadence and max ticks when watching for replacement <video> elements after NEXT/PREV. */
+  replacementWatchIntervalMs: 250,
+  replacementWatchMaxTicks: 12,
+} as const;
+
 export class SpatialOverlay {
   private readonly frameSource: FrameSource;
   private readonly callbacks: SpatialOverlayCallbacks;
@@ -1368,11 +1380,11 @@ export class SpatialOverlay {
           }
         }
       }
-      if (ticks >= 12 && this.videoReplacementWatcher !== null) {
+      if (ticks >= OVERLAY_TIMING_CONFIG.replacementWatchMaxTicks && this.videoReplacementWatcher !== null) {
         clearInterval(this.videoReplacementWatcher);
         this.videoReplacementWatcher = null;
       }
-    }, 250);
+    }, OVERLAY_TIMING_CONFIG.replacementWatchIntervalMs);
     void direction;
   }
 
@@ -1408,10 +1420,14 @@ export class SpatialOverlay {
     ) {
       return;
     }
+    const T = OVERLAY_TIMING_CONFIG;
     const now = performance.now();
     // Enforce a short post-completion GPU breather (~1-2 WebXR frames) so WebGPU inference
     // never starves the 90Hz WebXR compositor while keeping live depth updates snappy.
-    const minGapMs = Math.max(8, Math.min(24, Math.round(this.lastDepthInferenceMs * 0.18)));
+    const minGapMs = Math.max(
+      T.videoBreatherMinMs,
+      Math.min(T.videoBreatherMaxMs, Math.round(this.lastDepthInferenceMs * T.videoBreatherInferenceRatio)),
+    );
     const elapsedSinceDone =
       this.lastDepthCompletedAt > 0 ? now - this.lastDepthCompletedAt : now - this.lastDepthSentAt;
     if (!this.inFlight && elapsedSinceDone >= minGapMs) {
@@ -1422,7 +1438,7 @@ export class SpatialOverlay {
     } else {
       this.pendingVideoDepthPump = true;
       if (!this.inFlight && this.pendingDepthPumpTimer === null) {
-        const waitMs = Math.max(4, Math.ceil(minGapMs - elapsedSinceDone));
+        const waitMs = Math.max(T.pendingPumpMinWaitMs, Math.ceil(minGapMs - elapsedSinceDone));
         this.pendingDepthPumpTimer = window.setTimeout(() => {
           this.pendingDepthPumpTimer = null;
           if (!this.disposed && this.pendingVideoDepthPump) {

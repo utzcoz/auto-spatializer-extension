@@ -1,5 +1,36 @@
 const WINDOW_MULTIPLE = 8;
 
+export const SR_PREPROCESS_CONSTANTS = {
+  /** Swin2SR spatial window multiple (pixels); inputs pad up to multiples of 8. */
+  windowMultiple: WINDOW_MULTIPLE,
+  /** Minimum clamped SR input/tile dimension when downscaling or partitioning frames. */
+  minDimPx: 8,
+  /** Default SR tile size, minimum tile size, overlap, and step floor to prevent border seams. */
+  defaultTileSize: 256,
+  minTileSize: 32,
+  defaultOverlap: 16,
+  minTileStep: 16,
+  maxOverlapTileDivisor: 3,
+  /** Small non-zero feather floor preserving weight division stability on overlapping borders. */
+  featherWeightFloor: 0.02,
+  /** Default anti-ringing 3x3 local neighborhood leeway (u8) clamping extreme GAN overshoot. */
+  defaultAntiRingingMarginU8: 20,
+  /** Output IPC cap (1080p) bounding MV3 message serialization overhead. */
+  maxOutputW: 1920,
+  maxOutputH: 1080,
+  /** Backend/scale execution plan table trading GPU concurrency vs CPU tile count. */
+  plans: {
+    webgpuScale4MaxInput: 640,
+    webgpuScale2MaxInput: 960,
+    wasmScale4MaxInput: 256,
+    wasmScale2MaxInput: 384,
+    webgpuScale4TileSize: 256,
+    webgpuScale2TileSize: 384,
+    wasmScale4TileSize: 192,
+    wasmScale2TileSize: 256,
+  },
+} as const;
+
 /**
  * Pads dimensions up to the next multiple of `multiple` (default 8 for Swin2SR attention windows).
  */
@@ -27,15 +58,16 @@ export function computeSrInputDimensions(
 ): { width: number; height: number } {
   const safeW = Math.max(1, Math.round(srcWidth));
   const safeH = Math.max(1, Math.round(srcHeight));
-  const clampedMax = Math.max(8, Math.round(maxDim));
+  const minDim = SR_PREPROCESS_CONSTANTS.minDimPx;
+  const clampedMax = Math.max(minDim, Math.round(maxDim));
   const longest = Math.max(safeW, safeH);
   if (longest <= clampedMax) {
     return { width: safeW, height: safeH };
   }
   const scale = clampedMax / longest;
   return {
-    width: Math.max(8, Math.round(safeW * scale)),
-    height: Math.max(8, Math.round(safeH * scale)),
+    width: Math.max(minDim, Math.round(safeW * scale)),
+    height: Math.max(minDim, Math.round(safeH * scale)),
   };
 }
 
@@ -134,11 +166,20 @@ export interface SrTileRect {
  * Splits a source image into overlapping tiles so neural SR models can upscale
  * high-resolution frames/images without hitting GPU memory caps or visible seams.
  */
-export function planSrTiles(width: number, height: number, tileSize = 256, overlap = 16): SrTileRect[] {
+export function planSrTiles(
+  width: number,
+  height: number,
+  tileSize: number = SR_PREPROCESS_CONSTANTS.defaultTileSize,
+  overlap: number = SR_PREPROCESS_CONSTANTS.defaultOverlap,
+): SrTileRect[] {
+  const S = SR_PREPROCESS_CONSTANTS;
   const safeW = Math.max(1, Math.round(width));
   const safeH = Math.max(1, Math.round(height));
-  const safeTile = Math.max(32, Math.round(tileSize));
-  const safeOverlap = Math.max(0, Math.min(Math.floor(safeTile / 3), Math.round(overlap)));
+  const safeTile = Math.max(S.minTileSize, Math.round(tileSize));
+  const safeOverlap = Math.max(
+    0,
+    Math.min(Math.floor(safeTile / S.maxOverlapTileDivisor), Math.round(overlap)),
+  );
 
   if (safeW <= safeTile && safeH <= safeTile) {
     return [{ x: 0, y: 0, width: safeW, height: safeH }];
@@ -148,7 +189,7 @@ export function planSrTiles(width: number, height: number, tileSize = 256, overl
     if (total <= safeTile) {
       return [0];
     }
-    const step = Math.max(16, safeTile - safeOverlap);
+    const step = Math.max(S.minTileStep, safeTile - safeOverlap);
     const starts: number[] = [];
     for (let pos = 0; pos < total; pos += step) {
       const clamped = Math.min(pos, total - safeTile);
@@ -226,7 +267,7 @@ export function blendSrTileIntoAccumulator(
     if (hasBottomEdge && ty >= tileOutH - feather) {
       wy = Math.min(wy, (tileOutH - ty - 0.5) / feather);
     }
-    wy = Math.max(0.02, wy);
+    wy = Math.max(SR_PREPROCESS_CONSTANTS.featherWeightFloor, wy);
     const dstRow = dy * fullOutW;
     const srcRow = ty * tileOutW;
     for (let tx = 0; tx < tileOutW; tx++) {
@@ -239,7 +280,7 @@ export function blendSrTileIntoAccumulator(
       if (hasRightEdge && tx >= tileOutW - feather) {
         wx = Math.min(wx, (tileOutW - tx - 0.5) / feather);
       }
-      const w = Math.max(0.02, wx) * wy;
+      const w = Math.max(SR_PREPROCESS_CONSTANTS.featherWeightFloor, wx) * wy;
       const srcIdx = (srcRow + tx) * 4;
       const pixIdx = dstRow + dx;
       const rgbIdx = pixIdx * 3;
@@ -299,16 +340,32 @@ export function computeOptimalSrPlan(
   backend: 'webgpu' | 'wasm',
   requestedMaxDim?: number,
 ): OptimalSrExecutionPlan {
-  const backendMax = backend === 'webgpu' ? (scale === 4 ? 640 : 960) : scale === 4 ? 256 : 384;
+  const S = SR_PREPROCESS_CONSTANTS;
+  const P = S.plans;
+  const backendMax =
+    backend === 'webgpu'
+      ? scale === 4
+        ? P.webgpuScale4MaxInput
+        : P.webgpuScale2MaxInput
+      : scale === 4
+        ? P.wasmScale4MaxInput
+        : P.wasmScale2MaxInput;
   const maxInputDim =
     requestedMaxDim && requestedMaxDim > 0 ? Math.min(backendMax, Math.round(requestedMaxDim)) : backendMax;
-  const tileSize = backend === 'webgpu' ? (scale === 4 ? 256 : 384) : scale === 4 ? 192 : 256;
+  const tileSize =
+    backend === 'webgpu'
+      ? scale === 4
+        ? P.webgpuScale4TileSize
+        : P.webgpuScale2TileSize
+      : scale === 4
+        ? P.wasmScale4TileSize
+        : P.wasmScale2TileSize;
   return {
     maxInputDim,
     tileSize,
-    overlap: 16,
-    maxOutputW: 1920,
-    maxOutputH: 1080,
+    overlap: S.defaultOverlap,
+    maxOutputW: S.maxOutputW,
+    maxOutputH: S.maxOutputH,
   };
 }
 
@@ -324,7 +381,7 @@ export function applySoftAntiRingingClamp(
   srcRgba: Uint8ClampedArray | Uint8Array,
   srcW: number,
   srcH: number,
-  marginU8 = 20,
+  marginU8: number = SR_PREPROCESS_CONSTANTS.defaultAntiRingingMarginU8,
 ): Uint8ClampedArray {
   if (outW <= 0 || outH <= 0 || srcW <= 0 || srcH <= 0) {
     return outRgba;

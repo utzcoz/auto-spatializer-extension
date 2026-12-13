@@ -1,3 +1,116 @@
+export const XR_SCALE_FACTOR_BOUNDS = {
+  /** Android mobile XR framebuffer minimum/maximum scale factor bounds. */
+  androidMin: 0.75,
+  androidMax: 2.0,
+  /** Desktop VR runtime framebuffer minimum/maximum scale factor bounds. */
+  desktopMin: 0.8,
+  desktopMax: 4.0,
+  /** Renderbuffer size threshold/divisor capping max scale on memory-constrained GPUs. */
+  smallRenderbufferThresh: 4096,
+  renderbufferScaleDivisor: 2048,
+} as const;
+
+export const RENDER_TIER_THRESHOLDS = {
+  /** Default hardware assumptions when navigator fields are unavailable. */
+  defaultCores: 8,
+  defaultMaxTextureSize: 8192,
+  /** Target frame budget (ms -> 90Hz) used to trigger mild vs severe thermal downshift. */
+  defaultTargetFrameMs: 11.1,
+  /** Cores/texture capability cutoffs gating low vs balanced tiers. */
+  lowCapabilityMaxCores: 4,
+  balancedMaxCores: 6,
+  minHighCapabilityTexSize: 8192,
+  /** Thermal frame-time overshoot ratios triggering 'balanced' (1.05x) vs 'low' (1.25x). */
+  mildThermalRatio: 1.05,
+  severeThermalRatio: 1.25,
+} as const;
+
+export const RENDER_TIER_PRESETS: Record<
+  'low' | 'balanced' | 'high',
+  {
+    meshCols: number;
+    meshRows: number;
+    guidedFboW: number;
+    guidedFboH: number;
+    inpaintFboW: number;
+    inpaintFboH: number;
+    srPasses: 1 | 2;
+    srMaxTargetW: number;
+    srMaxTargetH: number;
+    layer1Passes: 1 | 2;
+    rgssTaps: 4 | 8;
+    initialDepthMaxDim: number;
+  }
+> = {
+  /** Low-end mobile/thermal tier: 512x288 JBU, 1-pass SGSR, 1-pass Layer 1, 4-tap RGSS (~1.6 MB VRAM). */
+  low: {
+    meshCols: 128,
+    meshRows: 72,
+    guidedFboW: 512,
+    guidedFboH: 288,
+    inpaintFboW: 256,
+    inpaintFboH: 144,
+    srPasses: 1,
+    srMaxTargetW: 1280,
+    srMaxTargetH: 720,
+    layer1Passes: 1,
+    rgssTaps: 4,
+    initialDepthMaxDim: 182,
+  },
+  /** Balanced mid-tier: 800x450 JBU, 2-pass EASU SR (720p cap), 4-tap RGSS, 224px initial depth. */
+  balanced: {
+    meshCols: 160,
+    meshRows: 90,
+    guidedFboW: 800,
+    guidedFboH: 450,
+    inpaintFboW: 400,
+    inpaintFboH: 225,
+    srPasses: 2,
+    srMaxTargetW: 1280,
+    srMaxTargetH: 720,
+    layer1Passes: 1,
+    rgssTaps: 4,
+    initialDepthMaxDim: 224,
+  },
+  /** High-tier desktop VR: 1024x576 JBU, 1080p EASU SR, 2-pass Layer 1, 8-tap RGSS, 252px initial depth. */
+  high: {
+    meshCols: 192,
+    meshRows: 108,
+    guidedFboW: 1024,
+    guidedFboH: 576,
+    inpaintFboW: 512,
+    inpaintFboH: 288,
+    srPasses: 2,
+    srMaxTargetW: 1920,
+    srMaxTargetH: 1080,
+    layer1Passes: 2,
+    rgssTaps: 8,
+    initialDepthMaxDim: 252,
+  },
+} as const;
+
+export const ROOFLINE_MODEL_CONSTANTS = {
+  /** Byte costs per pixel for guided RGBA16F (8B), RGBA8 FBOs (4B), and flow textures. */
+  rgba16fBytesPerPx: 8,
+  rgba8BytesPerPx: 4,
+  inpaintBufferCount: 2,
+  flowGridW: 128,
+  flowGridH: 72,
+  flowBufferCount: 4,
+  bytesPerMiB: 1024 * 1024,
+  /** Analytical per-pixel texture fetch costs for JBU, 2x Inpaint, SR, Layer 0, and Layer 1 passes. */
+  jbuFetchesPerPx: 28,
+  inpaintFetchesPerPx: 40,
+  srPass1FetchesPerPx: 5,
+  eyeScreenFillFrac: 0.55,
+  eyeSilhouetteRimFrac: 0.04,
+  layer0FetchesPerPx: 4.5,
+  layer1CoreSinglePassFetches: 5.5,
+  layer1CoreTwoPassFetches: 6.0,
+  rimBaseExtraFetches: 2,
+  vertexAttribReadsPerPass: 9,
+} as const;
+
 export type PlatformKind = 'linux' | 'windows' | 'android' | 'other';
 export type XrSessionMode = 'immersive-vr' | 'immersive-ar';
 
@@ -49,25 +162,22 @@ export function computeSafeXrScaleFactor(
   platform: PlatformKind,
   maxRenderbufferSize?: number,
 ): number {
+  const S = XR_SCALE_FACTOR_BOUNDS;
   const raw =
     typeof nativeScale === 'number' && Number.isFinite(nativeScale) && nativeScale > 0 ? nativeScale : 1.0;
-  const lower = platform === 'android' ? 0.75 : 0.8;
-  let upper = platform === 'android' ? 2.0 : 4.0;
+  const lower = platform === 'android' ? S.androidMin : S.desktopMin;
+  let upper: number = platform === 'android' ? S.androidMax : S.desktopMax;
   if (
     typeof maxRenderbufferSize === 'number' &&
     Number.isFinite(maxRenderbufferSize) &&
     maxRenderbufferSize > 0 &&
-    maxRenderbufferSize < 4096
+    maxRenderbufferSize < S.smallRenderbufferThresh
   ) {
-    upper = Math.min(upper, Math.max(1.0, maxRenderbufferSize / 2048));
+    upper = Math.min(upper, Math.max(1.0, maxRenderbufferSize / S.renderbufferScaleDivisor));
   }
   return Math.max(lower, Math.min(upper, raw));
 }
 
-/**
- * Picks a displacement mesh tessellation balanced for mobile Android vs desktop
- * Linux/Windows WebXR runtimes.
- */
 /**
  * Picks a displacement mesh tessellation purely from runtime GPU / WebXR capability
  * (no device-model or CPU-architecture sniffing). Silhouettes are carved per-pixel in
@@ -79,19 +189,20 @@ export function computeOptimalMeshGrid(
   hardwareConcurrency?: number,
   maxTextureSize?: number,
 ): { cols: number; rows: number } {
+  const T = RENDER_TIER_THRESHOLDS;
   const cores =
     typeof hardwareConcurrency === 'number' && Number.isFinite(hardwareConcurrency) && hardwareConcurrency > 0
       ? hardwareConcurrency
-      : 8;
+      : T.defaultCores;
   const maxTex =
     typeof maxTextureSize === 'number' && Number.isFinite(maxTextureSize) && maxTextureSize > 0
       ? maxTextureSize
-      : 8192;
+      : T.defaultMaxTextureSize;
 
-  if (platform === 'android' || cores <= 4 || maxTex < 8192) {
-    return { cols: 128, rows: 72 };
+  if (platform === 'android' || cores <= T.lowCapabilityMaxCores || maxTex < T.minHighCapabilityTexSize) {
+    return { cols: RENDER_TIER_PRESETS.low.meshCols, rows: RENDER_TIER_PRESETS.low.meshRows };
   }
-  return { cols: 192, rows: 108 };
+  return { cols: RENDER_TIER_PRESETS.high.meshCols, rows: RENDER_TIER_PRESETS.high.meshRows };
 }
 
 export type RenderQualityTier = 'low' | 'balanced' | 'high';
@@ -134,84 +245,45 @@ export function computeAdaptiveRenderTier(opts: {
   avgFrameMs?: number;
   targetFrameMs?: number;
 }): AdaptiveRenderTierConfig {
+  const T = RENDER_TIER_THRESHOLDS;
   const cores =
     typeof opts.hardwareConcurrency === 'number' &&
     Number.isFinite(opts.hardwareConcurrency) &&
     opts.hardwareConcurrency > 0
       ? opts.hardwareConcurrency
-      : 8;
+      : T.defaultCores;
   const maxTex =
     typeof opts.maxTextureSize === 'number' && Number.isFinite(opts.maxTextureSize) && opts.maxTextureSize > 0
       ? opts.maxTextureSize
-      : 8192;
+      : T.defaultMaxTextureSize;
   const targetMs =
     typeof opts.targetFrameMs === 'number' && Number.isFinite(opts.targetFrameMs) && opts.targetFrameMs > 0
       ? opts.targetFrameMs
-      : 11.1;
+      : T.defaultTargetFrameMs;
   const avgMs =
     typeof opts.avgFrameMs === 'number' && Number.isFinite(opts.avgFrameMs) && opts.avgFrameMs > 0
       ? opts.avgFrameMs
       : 0;
 
-  const isLowCapability = opts.platform === 'android' || cores <= 4 || maxTex < 8192;
-  const isSevereThermal = avgMs > targetMs * 1.25;
-  const isMildThermal = avgMs > targetMs * 1.05;
+  const isLowCapability =
+    opts.platform === 'android' || cores <= T.lowCapabilityMaxCores || maxTex < T.minHighCapabilityTexSize;
+  const isSevereThermal = avgMs > targetMs * T.severeThermalRatio;
+  const isMildThermal = avgMs > targetMs * T.mildThermalRatio;
 
   if (isLowCapability || isSevereThermal) {
-    // Low-end mobile/integrated GPU & thermal-constrained tier:
-    // - 512x288 JBU + 256x144 inpaint (4x fewer offscreen pixels, ~1.6 MB VRAM)
-    // - SGSR-style 1-pass spatial SR (0 MB SR FBO, zero intermediate write/read)
-    // - 1-pass Layer 1 + 4-tap Tent-RGSS + 128x72 mesh + 182px initial depth dim
-    return {
-      tier: 'low',
-      meshCols: 128,
-      meshRows: 72,
-      guidedFboW: 512,
-      guidedFboH: 288,
-      inpaintFboW: 256,
-      inpaintFboH: 144,
-      srPasses: 1,
-      srMaxTargetW: 1280,
-      srMaxTargetH: 720,
-      layer1Passes: 1,
-      rgssTaps: 4,
-      initialDepthMaxDim: 182,
-    };
+    return { tier: 'low', ...RENDER_TIER_PRESETS.low };
   }
 
-  if (isMildThermal || cores <= 6) {
-    return {
-      tier: 'balanced',
-      meshCols: 160,
-      meshRows: 90,
-      guidedFboW: 800,
-      guidedFboH: 450,
-      inpaintFboW: 400,
-      inpaintFboH: 225,
-      srPasses: 2,
-      srMaxTargetW: 1280,
-      srMaxTargetH: 720,
-      layer1Passes: 1,
-      rgssTaps: 4,
-      initialDepthMaxDim: 224,
-    };
+  if (isMildThermal || cores <= T.balancedMaxCores) {
+    return { tier: 'balanced', ...RENDER_TIER_PRESETS.balanced };
   }
 
   const grid = computeOptimalMeshGrid(opts.platform, cores, maxTex);
   return {
+    ...RENDER_TIER_PRESETS.high,
     tier: 'high',
     meshCols: grid.cols,
     meshRows: grid.rows,
-    guidedFboW: 1024,
-    guidedFboH: 576,
-    inpaintFboW: 512,
-    inpaintFboH: 288,
-    srPasses: 2,
-    srMaxTargetW: 1920,
-    srMaxTargetH: 1080,
-    layer1Passes: 2,
-    rgssTaps: 8,
-    initialDepthMaxDim: 252,
   };
 }
 
@@ -225,25 +297,28 @@ export function estimateRenderTierRoofline(
   eyeW = 1440,
   eyeH = 1440,
 ): RenderTierRoofline {
-  // RGBA16F (8 B/px) for guidedDepth + 2x RGBA8 (4 B/px) ping-pong inpaint + optional SR FBO + flow FBOs
-  const guidedBytes = cfg.guidedFboW * cfg.guidedFboH * 8;
-  const inpaintBytes = cfg.inpaintFboW * cfg.inpaintFboH * 4 * 2;
-  const srBytes = cfg.srPasses === 2 ? cfg.srMaxTargetW * cfg.srMaxTargetH * 4 : 0;
-  const flowBytes = 128 * 72 * 4 * 4;
+  const R = ROOFLINE_MODEL_CONSTANTS;
+  // RGBA16F for guidedDepth + 2x RGBA8 ping-pong inpaint + optional SR FBO + flow FBOs
+  const guidedBytes = cfg.guidedFboW * cfg.guidedFboH * R.rgba16fBytesPerPx;
+  const inpaintBytes = cfg.inpaintFboW * cfg.inpaintFboH * R.rgba8BytesPerPx * R.inpaintBufferCount;
+  const srBytes = cfg.srPasses === 2 ? cfg.srMaxTargetW * cfg.srMaxTargetH * R.rgba8BytesPerPx : 0;
+  const flowBytes = R.flowGridW * R.flowGridH * R.rgba8BytesPerPx * R.flowBufferCount;
   const offscreenVramMb = Number(
-    ((guidedBytes + inpaintBytes + srBytes + flowBytes) / (1024 * 1024)).toFixed(2),
+    ((guidedBytes + inpaintBytes + srBytes + flowBytes) / R.bytesPerMiB).toFixed(2),
   );
 
-  // Offscreen passes: JBU (28 fetches/px) + 2x Inpaint (40 fetches/px) + optional Pass-1 SR (5 fetches/px)
-  const jbuFetches = cfg.guidedFboW * cfg.guidedFboH * 28;
-  const inpaintFetches = cfg.inpaintFboW * cfg.inpaintFboH * 40 * 2;
-  const srPass1Fetches = cfg.srPasses === 2 ? cfg.srMaxTargetW * cfg.srMaxTargetH * 5 : 0;
-  // Dual-eye stereo screen draws (approx 55% of eye pixels covered by theater screen, 4% silhouette rim)
-  const screenPxBothEyes = eyeW * eyeH * 2 * 0.55;
-  const layer0Fetches = screenPxBothEyes * 4.5;
-  const layer1CoreFetches = screenPxBothEyes * (cfg.srPasses === 1 ? 5.5 : 6.0);
-  const layer1RimFetches = screenPxBothEyes * 0.04 * (cfg.rgssTaps + 2) * cfg.layer1Passes;
-  const vertFetches = (cfg.meshCols + 1) * (cfg.meshRows + 1) * 9 * (1 + cfg.layer1Passes) * 2;
+  const jbuFetches = cfg.guidedFboW * cfg.guidedFboH * R.jbuFetchesPerPx;
+  const inpaintFetches = cfg.inpaintFboW * cfg.inpaintFboH * R.inpaintFetchesPerPx * R.inpaintBufferCount;
+  const srPass1Fetches = cfg.srPasses === 2 ? cfg.srMaxTargetW * cfg.srMaxTargetH * R.srPass1FetchesPerPx : 0;
+  // Dual-eye stereo screen draws covering R.eyeScreenFillFrac of eye pixels with R.eyeSilhouetteRimFrac rim
+  const screenPxBothEyes = eyeW * eyeH * 2 * R.eyeScreenFillFrac;
+  const layer0Fetches = screenPxBothEyes * R.layer0FetchesPerPx;
+  const layer1CoreFetches =
+    screenPxBothEyes * (cfg.srPasses === 1 ? R.layer1CoreSinglePassFetches : R.layer1CoreTwoPassFetches);
+  const layer1RimFetches =
+    screenPxBothEyes * R.eyeSilhouetteRimFrac * (cfg.rgssTaps + R.rimBaseExtraFetches) * cfg.layer1Passes;
+  const vertFetches =
+    (cfg.meshCols + 1) * (cfg.meshRows + 1) * R.vertexAttribReadsPerPass * (1 + cfg.layer1Passes) * 2;
   const totalFetchesM =
     (jbuFetches +
       inpaintFetches +
@@ -268,7 +343,7 @@ export function getPlatformRuntimeInfo(): PlatformRuntimeInfo {
   const hc =
     typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number'
       ? navigator.hardwareConcurrency
-      : 8;
+      : RENDER_TIER_THRESHOLDS.defaultCores;
   const platform = detectPlatformKind(ua);
   return {
     platform,

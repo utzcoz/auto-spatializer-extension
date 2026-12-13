@@ -64,12 +64,68 @@ import type {
   TuneScenePayload,
 } from '../shared/types';
 
+const INFERENCE_RESOLUTION_CONFIG = {
+  /** ViT patch size multiple (Depth Anything V2/V3 use 14x14 tokens); dimensions round to 14x. */
+  patchMultiple: 14,
+  /** WebGPU video long-edge start/bounds: 252px initial (3.1x fewer tokens than 336px), scales 182..336. */
+  webgpuVideoInitialMaxDim: 252,
+  webgpuVideoMinMaxDim: 182,
+  webgpuVideoMaxMaxDim: 336,
+  /** Step size when WebGPU video adaptive latency upgrades or downgrades resolution. */
+  webgpuVideoStepPx: 28,
+  /** WASM video long-edge start/bounds: 196px initial, locked >= 182px so silhouettes keep structure. */
+  wasmVideoInitialMaxDim: 196,
+  wasmVideoMinMaxDim: 182,
+  wasmVideoMaxMaxDim: 224,
+  /** Step size when WASM CPU adaptive latency adjusts resolution. */
+  wasmVideoStepPx: 14,
+  /** Maximum long-edge dimension for static single images running on WASM CPU fallback. */
+  wasmImageMaxDim: 266,
+  /** Maximum cached cross-origin ORT WASM worker threads (when crossOriginIsolated). */
+  wasmMaxThreads: 4,
+  wasmFallbackThreads: 1,
+} as const;
+
+const ADAPTIVE_LATENCY_CONFIG = {
+  /** WebGPU sliding window size, cooldown (ms), and latency thresholds (<28ms up, >60ms down). */
+  webgpuWindowSize: 3,
+  webgpuCooldownMs: 2_000,
+  webgpuDowngradeAvgMs: 60,
+  webgpuUpgradeAvgMs: 28,
+  /** WASM sliding window size, 10s cooldown, and thresholds (<90ms up, >450ms down; guards cold start). */
+  wasmWindowSize: 4,
+  wasmCooldownMs: 10_000,
+  wasmDowngradeAvgMs: 450,
+  wasmUpgradeAvgMs: 90,
+} as const;
+
+const DEPTH_INFERENCE_PIPELINE_CONFIG = {
+  /** Edge-clamped pre-sharpen strength applied to video/image frames before ViT tokenization. */
+  preSharpenStrength: 0.28,
+  /** Base temporal EMA blend factors (higher = crisper motion, lower = calmer walls). */
+  videoEmaAlphaStandard: 0.32,
+  videoEmaAlphaComfort: 0.24,
+  /** Default image depth max dimension when not specified. */
+  mogeVideoTokens: 400n,
+  mogeImageTokens: 800n,
+  /** Hard RGB cut thresholds matching TEMPORAL_SCENE_CUT_CONSTANTS to bypass floorZ damping and S=2. */
+  hardCutMeanDiffMin: 0.14,
+  hardCutChangedFracMin: 0.52,
+  /** Strict motion & latency gates for experimental S=2 cross-frame attention on WebGPU. */
+  multiFrameMaxMeanDiff: 0.045,
+  multiFrameMaxChangedFrac: 0.08,
+  multiFrameWindowSize: 4,
+  multiFrameDisableAvgMs: 78,
+  multiFrameEnableSingleMaxMs: 42,
+  multiFrameEnableStreakReq: 4,
+} as const;
+
 ort.env.wasm.wasmPaths = chrome.runtime.getURL('ort/');
 ort.env.wasm.simd = true;
 ort.env.wasm.numThreads =
   typeof self !== 'undefined' && 'crossOriginIsolated' in self && self.crossOriginIsolated
-    ? Math.min(4, navigator.hardwareConcurrency || 2)
-    : 1;
+    ? Math.min(INFERENCE_RESOLUTION_CONFIG.wasmMaxThreads, navigator.hardwareConcurrency || 2)
+    : INFERENCE_RESOLUTION_CONFIG.wasmFallbackThreads;
 
 initPerfTracingFromStorage();
 
@@ -125,10 +181,8 @@ const staticDepthCache = new Map<
 const MAX_STATIC_SR_CACHE_ENTRIES = 8;
 const staticSrCache = new Map<string, { width: number; height: number; dataUrl: string }>();
 let inferQueue: Promise<void> = Promise.resolve();
-let adaptiveWasmVideoMaxDim = 196;
-// Start WebGPU video depth at 252px (3.1x fewer ViT attention pairs than 336px -> ~35-45ms
-// immediate cadence on standalone VR GPUs) and auto-scale up to 336px on fast GPUs.
-let adaptiveWebgpuVideoMaxDim = 252;
+let adaptiveWasmVideoMaxDim: number = INFERENCE_RESOLUTION_CONFIG.wasmVideoInitialMaxDim;
+let adaptiveWebgpuVideoMaxDim: number = INFERENCE_RESOLUTION_CONFIG.webgpuVideoInitialMaxDim;
 const wasmVideoMsWindow: number[] = [];
 const webgpuVideoMsWindow: number[] = [];
 let lastAdaptiveResizeAt = 0;
@@ -138,20 +192,21 @@ function resolveEffectiveMaxDim(
   backend: 'webgpu' | 'wasm',
   isVideo: boolean,
 ): number {
+  const R = INFERENCE_RESOLUTION_CONFIG;
   if (backend === 'webgpu') {
     if (isVideo) {
       const capped = Math.min(requestedMaxDim, adaptiveWebgpuVideoMaxDim);
-      const rounded = Math.round(capped / 14) * 14;
-      return Math.max(182, Math.min(336, rounded));
+      const rounded = Math.round(capped / R.patchMultiple) * R.patchMultiple;
+      return Math.max(R.webgpuVideoMinMaxDim, Math.min(R.webgpuVideoMaxMaxDim, rounded));
     }
     return requestedMaxDim;
   }
   if (isVideo) {
     const capped = Math.min(requestedMaxDim, adaptiveWasmVideoMaxDim);
-    const rounded = Math.round(capped / 14) * 14;
-    return Math.max(182, Math.min(224, rounded));
+    const rounded = Math.round(capped / R.patchMultiple) * R.patchMultiple;
+    return Math.max(R.wasmVideoMinMaxDim, Math.min(R.wasmVideoMaxMaxDim, rounded));
   }
-  return Math.min(requestedMaxDim, 266);
+  return Math.min(requestedMaxDim, R.wasmImageMaxDim);
 }
 
 function hashDataUrl(s: string): string {
@@ -495,17 +550,18 @@ async function runDepthInference(
       const inferW = spec.fixedInputSize ?? activeDims.width;
       const inferH = spec.fixedInputSize ?? activeDims.height;
       let inferRgba = rgba;
+      const P = DEPTH_INFERENCE_PIPELINE_CONFIG;
       if (activeBounds.hasBars) {
         // Crop active picture away from black letterbox/pillarbox bars before ViT inference
         // so attention tokens never waste capacity or invert depth across flat black borders.
         const activeRgb = cropRgbU8(curRgb, width, activeBounds.left, activeBounds.top, activeW, activeH);
         const scaledActiveRgb = resizeRgbU8(activeRgb, activeW, activeH, inferW, inferH);
         inferRgba = rgbU8ToRgbaClamped(scaledActiveRgb, inferW, inferH);
-        preSharpenRgbaInPlace(inferRgba, inferW, inferH, 0.28);
+        preSharpenRgbaInPlace(inferRgba, inferW, inferH, P.preSharpenStrength);
       } else {
         // Fast edge-clamped pre-sharpen restores compressed video edges before ViT depth
         // inference ("SR-sharpen before depth") for steadier, crisper 3D silhouettes.
-        preSharpenRgbaInPlace(rgba, width, height, 0.28);
+        preSharpenRgbaInPlace(rgba, width, height, P.preSharpenStrength);
         if (inferW !== width || inferH !== height) {
           const scaledRgb = resizeRgbU8(extractRgbU8(rgba, width, height), width, height, inferW, inferH);
           inferRgba = rgbU8ToRgbaClamped(scaledRgb, inferW, inferH);
@@ -530,12 +586,12 @@ async function runDepthInference(
         isVideo && prevState?.rgb && prevState.rgb.length === pixelCount * 3
           ? computeRgbSceneStats(curRgb, prevState.rgb)
           : { meanDiff: 0, changedFrac: 0 };
-      const hardRgbCut = rgbStats.meanDiff > 0.14 || rgbStats.changedFrac > 0.52;
+      const hardRgbCut =
+        rgbStats.meanDiff > P.hardCutMeanDiffMin || rgbStats.changedFrac > P.hardCutChangedFracMin;
 
       // Optional experimental Depth Anything V3 S=2 cross-frame attention ([1, 2, 3, H, W]):
       // strictly opt-in (`temporalMultiFrame === true`) and restricted to low-motion shots
-      // (`meanDiff < 0.045 && changedFrac < 0.08`) so DA3 cross-view attention never projects
-      // residual previous-frame silhouettes onto moving video subjects.
+      // so DA3 cross-view attention never projects residual silhouettes onto moving subjects.
       const prevMf = isVideo ? multiFrameStates.get(sessionId) : undefined;
       const canTryMultiFrame = Boolean(
         isVideo &&
@@ -546,8 +602,8 @@ async function runDepthInference(
           payload.temporalMultiFrame === true &&
           !multiFrameUnsupportedModels.has(spec.id) &&
           !hardRgbCut &&
-          rgbStats.meanDiff < 0.045 &&
-          rgbStats.changedFrac < 0.08 &&
+          rgbStats.meanDiff < P.multiFrameMaxMeanDiff &&
+          rgbStats.changedFrac < P.multiFrameMaxChangedFrac &&
           prevMf &&
           !prevMf.disabledForSession &&
           prevMf.fastSingleCount >= 1 &&
@@ -575,7 +631,7 @@ async function runDepthInference(
       }
       const isMoge2 = spec.modelKind === 'moge2';
       if (isMoge2) {
-        const tokens = isVideo ? 400n : 800n;
+        const tokens = isVideo ? P.mogeVideoTokens : P.mogeImageTokens;
         numTokensTensor = new ort.Tensor('int64', BigInt64Array.from([tokens]), []);
       }
       const inputName = session.inputNames[0] ?? 'pixel_values';
@@ -724,7 +780,11 @@ async function runDepthInference(
           spec.outputKind === 'depth'
             ? convertLinearDepthToDisparity(rawModelOutput, pixelCount, undefined, floorState, validMask)
             : rawModelOutput;
-        const emaAlpha = isVideo ? (payload.comfortMode === false ? 0.32 : 0.24) : 0;
+        const emaAlpha = isVideo
+          ? payload.comfortMode === false
+            ? P.videoEmaAlphaStandard
+            : P.videoEmaAlphaComfort
+          : 0;
         let outReuse = sessionDepthScratch.get(sessionId);
         if (isVideo && (!outReuse || outReuse.pixelCount !== pixelCount)) {
           outReuse = {
@@ -771,18 +831,18 @@ async function runDepthInference(
             mf.nchw.set(inputData);
             if (usedMultiFrame) {
               mf.multiFrameMsWindow.push(runElapsedMs);
-              if (mf.multiFrameMsWindow.length > 4) {
+              if (mf.multiFrameMsWindow.length > P.multiFrameWindowSize) {
                 mf.multiFrameMsWindow.shift();
               }
-              if (mf.multiFrameMsWindow.length >= 4) {
+              if (mf.multiFrameMsWindow.length >= P.multiFrameWindowSize) {
                 const avgMfMs =
                   mf.multiFrameMsWindow.reduce((sum, v) => sum + v, 0) / mf.multiFrameMsWindow.length;
-                if (avgMfMs > 78) {
+                if (avgMfMs > P.multiFrameDisableAvgMs) {
                   mf.disabledForSession = true;
                 }
               }
-            } else if (runElapsedMs < 42) {
-              mf.fastSingleCount = Math.min(4, mf.fastSingleCount + 1);
+            } else if (runElapsedMs < P.multiFrameEnableSingleMaxMs) {
+              mf.fastSingleCount = Math.min(P.multiFrameEnableStreakReq, mf.fastSingleCount + 1);
             } else {
               mf.fastSingleCount = 0;
             }
@@ -819,40 +879,60 @@ async function runDepthInference(
       }
 
       const inferenceMs = Math.round(performance.now() - t0);
+      const R = INFERENCE_RESOLUTION_CONFIG;
+      const L = ADAPTIVE_LATENCY_CONFIG;
       if (isVideo && existingTemporal && activeBackend === 'webgpu') {
-        // Keep WebGPU depth inference under ~60ms on standalone VR GPUs so compute dispatches
-        // never starve the 90Hz WebXR render pass or trigger Motion Smoothing flicker.
+        // Keep WebGPU depth inference within WebXR headroom so compute dispatches
+        // never starve the 90Hz WebXR render pass or trigger reprojection flicker.
         webgpuVideoMsWindow.push(inferenceMs);
-        if (webgpuVideoMsWindow.length > 3) {
+        if (webgpuVideoMsWindow.length > L.webgpuWindowSize) {
           webgpuVideoMsWindow.shift();
         }
         const nowMs = performance.now();
-        if (webgpuVideoMsWindow.length >= 3 && nowMs - lastAdaptiveResizeAt >= 2_000) {
+        if (
+          webgpuVideoMsWindow.length >= L.webgpuWindowSize &&
+          nowMs - lastAdaptiveResizeAt >= L.webgpuCooldownMs
+        ) {
           const avgMs = webgpuVideoMsWindow.reduce((sum, v) => sum + v, 0) / webgpuVideoMsWindow.length;
-          if (avgMs > 60 && adaptiveWebgpuVideoMaxDim > 182) {
-            adaptiveWebgpuVideoMaxDim = Math.max(182, adaptiveWebgpuVideoMaxDim - 28);
+          if (avgMs > L.webgpuDowngradeAvgMs && adaptiveWebgpuVideoMaxDim > R.webgpuVideoMinMaxDim) {
+            adaptiveWebgpuVideoMaxDim = Math.max(
+              R.webgpuVideoMinMaxDim,
+              adaptiveWebgpuVideoMaxDim - R.webgpuVideoStepPx,
+            );
             webgpuVideoMsWindow.length = 0;
             lastAdaptiveResizeAt = nowMs;
-          } else if (avgMs < 28 && adaptiveWebgpuVideoMaxDim < 336) {
-            adaptiveWebgpuVideoMaxDim = Math.min(336, adaptiveWebgpuVideoMaxDim + 28);
+          } else if (avgMs < L.webgpuUpgradeAvgMs && adaptiveWebgpuVideoMaxDim < R.webgpuVideoMaxMaxDim) {
+            adaptiveWebgpuVideoMaxDim = Math.min(
+              R.webgpuVideoMaxMaxDim,
+              adaptiveWebgpuVideoMaxDim + R.webgpuVideoStepPx,
+            );
             webgpuVideoMsWindow.length = 0;
             lastAdaptiveResizeAt = nowMs;
           }
         }
       } else if (isVideo && existingTemporal && activeBackend === 'wasm') {
         wasmVideoMsWindow.push(inferenceMs);
-        if (wasmVideoMsWindow.length > 4) {
+        if (wasmVideoMsWindow.length > L.wasmWindowSize) {
           wasmVideoMsWindow.shift();
         }
         const nowMs = performance.now();
-        if (wasmVideoMsWindow.length >= 4 && nowMs - lastAdaptiveResizeAt >= 10_000) {
+        if (
+          wasmVideoMsWindow.length >= L.wasmWindowSize &&
+          nowMs - lastAdaptiveResizeAt >= L.wasmCooldownMs
+        ) {
           const avgMs = wasmVideoMsWindow.reduce((sum, v) => sum + v, 0) / wasmVideoMsWindow.length;
-          if (avgMs > 450 && adaptiveWasmVideoMaxDim > 182) {
-            adaptiveWasmVideoMaxDim = Math.max(182, adaptiveWasmVideoMaxDim - 14);
+          if (avgMs > L.wasmDowngradeAvgMs && adaptiveWasmVideoMaxDim > R.wasmVideoMinMaxDim) {
+            adaptiveWasmVideoMaxDim = Math.max(
+              R.wasmVideoMinMaxDim,
+              adaptiveWasmVideoMaxDim - R.wasmVideoStepPx,
+            );
             wasmVideoMsWindow.length = 0;
             lastAdaptiveResizeAt = nowMs;
-          } else if (avgMs < 90 && adaptiveWasmVideoMaxDim < 224) {
-            adaptiveWasmVideoMaxDim = Math.min(224, adaptiveWasmVideoMaxDim + 14);
+          } else if (avgMs < L.wasmUpgradeAvgMs && adaptiveWasmVideoMaxDim < R.wasmVideoMaxMaxDim) {
+            adaptiveWasmVideoMaxDim = Math.min(
+              R.wasmVideoMaxMaxDim,
+              adaptiveWasmVideoMaxDim + R.wasmVideoStepPx,
+            );
             wasmVideoMsWindow.length = 0;
             lastAdaptiveResizeAt = nowMs;
           }

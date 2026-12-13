@@ -2,6 +2,44 @@ import { isSafeEndpointUrl, sanitizePromptTitle } from './security';
 import type { ExtensionSettings, SceneTuning } from './types';
 import { applyVrComfortBounds } from './vr_comfort';
 
+export const SCENE_TUNING_BOUNDS = {
+  /** Clamping bounds for model/Gemma-returned tuning JSON so extreme outputs remain comfortable. */
+  minDepthScale: 0.06,
+  maxDepthScale: 0.55,
+  minConvergence: 0.2,
+  maxConvergence: 0.85,
+  minCurvature: 0.0,
+  maxCurvature: 0.45,
+  /** Bounds on sanitized metadata title and reason fields stored/forwarded in prompts. */
+  maxSceneTypeChars: 32,
+  maxReasonChars: 120,
+  /** Depth histogram classification thresholds: elevated near pixel cutoff (>0.65) and ratios. */
+  nearPixelThresh: 0.65,
+  flatUiMaxStdDev: 0.14,
+  foregroundMinNearRatio: 0.35,
+  wideAspectThreshold: 1.5,
+  ultraWideAspectThreshold: 1.6,
+  /** Heuristic profile parameters for low-variance UI, foreground portraits, and balanced/wide scenes. */
+  flatUi: { depthScale: 0.12, convergence: 0.68, wideCurvature: 0.14, stdCurvature: 0.08 },
+  foreground: { depthScale: 0.28, convergence: 0.43, wideCurvature: 0.06, stdCurvature: 0.04 },
+  balanced: {
+    depthScaleBase: 0.25,
+    depthScaleStdGain: 0.2,
+    depthScaleMin: 0.25,
+    depthScaleMax: 0.31,
+    convBase: 0.41,
+    convMeanGain: 0.06,
+    convMin: 0.41,
+    convMax: 0.44,
+    ultraWideCurvature: 0.07,
+    stdCurvature: 0.05,
+  },
+  /** Ollama multimodal request timeout (ms) and deterministic sampling options. */
+  ollamaTimeoutMs: 4000,
+  ollamaTemperature: 0.1,
+  ollamaNumPredict: 120,
+} as const;
+
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
@@ -22,17 +60,19 @@ export function parseTuningJson(rawText: string, source: SceneTuning['source']):
     if (!Number.isFinite(depthScale) || !Number.isFinite(convergence) || !Number.isFinite(curvature)) {
       return null;
     }
+    const B = SCENE_TUNING_BOUNDS;
     const sceneType =
       typeof parsed.sceneType === 'string' && parsed.sceneType.trim()
-        ? parsed.sceneType.trim().slice(0, 32)
+        ? parsed.sceneType.trim().slice(0, B.maxSceneTypeChars)
         : 'scene';
-    const reason = typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, 120) : undefined;
+    const reason =
+      typeof parsed.reason === 'string' ? parsed.reason.trim().slice(0, B.maxReasonChars) : undefined;
     return {
       source,
       sceneType,
-      depthScale: Number(clamp(depthScale, 0.06, 0.55).toFixed(3)),
-      convergence: Number(clamp(convergence, 0.2, 0.85).toFixed(3)),
-      curvature: Number(clamp(curvature, 0.0, 0.45).toFixed(3)),
+      depthScale: Number(clamp(depthScale, B.minDepthScale, B.maxDepthScale).toFixed(3)),
+      convergence: Number(clamp(convergence, B.minConvergence, B.maxConvergence).toFixed(3)),
+      curvature: Number(clamp(curvature, B.minCurvature, B.maxCurvature).toFixed(3)),
       reason,
     };
   } catch {
@@ -41,6 +81,7 @@ export function parseTuningJson(rawText: string, source: SceneTuning['source']):
 }
 
 export function tuneFromDepthHistogram(depthU8: Uint8Array, width: number, height: number): SceneTuning {
+  const B = SCENE_TUNING_BOUNDS;
   const n = Math.max(1, Math.min(depthU8.length, width * height));
   let sum = 0;
   let sumSq = 0;
@@ -49,7 +90,7 @@ export function tuneFromDepthHistogram(depthU8: Uint8Array, width: number, heigh
     const v = depthU8[i] / 255;
     sum += v;
     sumSq += v * v;
-    if (v > 0.65) {
+    if (v > B.nearPixelThresh) {
       nearCount++;
     }
   }
@@ -60,38 +101,45 @@ export function tuneFromDepthHistogram(depthU8: Uint8Array, width: number, heigh
   const nearRatio = nearCount / n;
 
   // Flat graphics / UI / low-contrast depth gets gentler relief to avoid artifacts.
-  if (stdDev < 0.14) {
+  if (stdDev < B.flatUiMaxStdDev) {
     return {
       source: 'heuristic',
       sceneType: 'flat-ui',
-      depthScale: 0.12,
-      convergence: 0.68,
-      curvature: aspect > 1.5 ? 0.14 : 0.08,
+      depthScale: B.flatUi.depthScale,
+      convergence: B.flatUi.convergence,
+      curvature: aspect > B.wideAspectThreshold ? B.flatUi.wideCurvature : B.flatUi.stdCurvature,
       reason: 'Low depth variance; using subtle VR-safe relief',
     };
   }
 
   // Foreground person / portrait subject: keep FOCUS: POP convergence (<= 0.45) with
   // distortion-free linear relief so people stand out naturally without warping.
-  if (nearRatio > 0.35) {
+  if (nearRatio > B.foregroundMinNearRatio) {
     return {
       source: 'heuristic',
       sceneType: 'foreground',
-      depthScale: 0.28,
-      convergence: 0.43,
-      curvature: aspect > 1.5 ? 0.06 : 0.04,
+      depthScale: B.foreground.depthScale,
+      convergence: B.foreground.convergence,
+      curvature: aspect > B.wideAspectThreshold ? B.foreground.wideCurvature : B.foreground.stdCurvature,
       reason: 'FOCUS: POP distortion-free foreground person 3D separation within VAC comfort zone',
     };
   }
 
-  // Wide landscape / medium-shot room with people: keep convergence in FOCUS: POP (0.42..0.44)
+  // Wide landscape / medium-shot room with people: keep convergence in FOCUS: POP (0.41..0.44)
   // with calm curvature so horizons, walls, and people stay straight and volumetric.
+  const Bal = B.balanced;
   return {
     source: 'heuristic',
-    sceneType: aspect > 1.5 ? 'cinematic' : 'balanced',
-    depthScale: Number(clamp(0.25 + stdDev * 0.2, 0.25, 0.31).toFixed(2)),
-    convergence: Number(clamp(0.41 + mean * 0.06, 0.41, 0.44).toFixed(2)),
-    curvature: aspect > 1.6 ? 0.07 : 0.05,
+    sceneType: aspect > B.wideAspectThreshold ? 'cinematic' : 'balanced',
+    depthScale: Number(
+      clamp(
+        Bal.depthScaleBase + stdDev * Bal.depthScaleStdGain,
+        Bal.depthScaleMin,
+        Bal.depthScaleMax,
+      ).toFixed(2),
+    ),
+    convergence: Number(clamp(Bal.convBase + mean * Bal.convMeanGain, Bal.convMin, Bal.convMax).toFixed(2)),
+    curvature: aspect > B.ultraWideAspectThreshold ? Bal.ultraWideCurvature : Bal.stdCurvature,
     reason: 'FOCUS: POP distortion-free 3D relief with natural people-to-background separation',
   };
 }
@@ -126,7 +174,7 @@ async function tryOllamaGemma(
   }
   const base64Body = imageDataUrl.includes(',') ? imageDataUrl.split(',')[1] : '';
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4000);
+  const timeout = setTimeout(() => controller.abort(), SCENE_TUNING_BOUNDS.ollamaTimeoutMs);
   try {
     const res = await fetch(`${cleanEndpoint}/api/generate`, {
       method: 'POST',
@@ -138,7 +186,10 @@ async function tryOllamaGemma(
         images: base64Body ? [base64Body] : undefined,
         stream: false,
         format: 'json',
-        options: { temperature: 0.1, num_predict: 120 },
+        options: {
+          temperature: SCENE_TUNING_BOUNDS.ollamaTemperature,
+          num_predict: SCENE_TUNING_BOUNDS.ollamaNumPredict,
+        },
       }),
     });
     if (!res.ok) {
