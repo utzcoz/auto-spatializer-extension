@@ -28,6 +28,7 @@
     <a href="#security--privacy">Security</a> &middot;
     <a href="#license">License</a> &middot;
     <a href="docs/depth-spatialization-overview.md">Depth Overview</a> &middot;
+    <a href="docs/video-upscaling-overview.md">Upscaling Overview</a> &middot;
     <a href="ARCHITECTURE.md">Architecture</a>
   </p>
 </div>
@@ -58,11 +59,11 @@ Generated directly with Linux Chrome (`npm run screenshots`, `1280×800` PNG —
 | --- | --- |
 | **Non-Breaking Media Detection** | Finds `<video>`, `<img>`/`<picture>`, `<canvas>`, `<svg><image>`, CSS backgrounds, Shadow DOM, and `<iframe>` players without touching host DOM. |
 | **Local Commercial-Safe Depth** | On-demand `CacheStorage` models (Incognito memory fallback): **DA-V2 Small** FP16/Q4 default (Apache-2.0), **MoGe-2 ViT-S** (MIT), **Distill-Any-Depth** (MIT), and **DA-V3** (Apache-2.0). |
-| **Hybrid `< 1080p → 1080p` Upscaling** | Live 90fps **2-pass WebGL2 Catmull-Rom + RCAS** upscales `< 1080p` media to `1080p` (zero-flush `gl.LINEAR` in WebXR, auto-mipmapped on minified desktop/SBS) and keeps `>= 1080p` original quality untouched; paused/still **Swin2SR 4×/2×** & **Real-ESRGAN 4×**. |
-| **Zero-Dizziness 6DoF WebXR** | Direct `immersive-vr` / `immersive-ar` entry at native HMD resolution (`90Hz`), `2.7 m` distance (`68° × 48°` FOV), explicit `+0.84 m` people pop (`0.905°` vergence span, `0.037 D` VAC). |
-| **90Hz Tear-Free Silhouettes** | Capability-sized `192×108` mesh (`128×72` constrained), fast 8-tap `1024×576 RGBA16F` JBU (`r1+r2` bokeh guard + identical-color healing + 12-tap bg envelope), 2-ring inpainting, **1-ring topological cliff discard** + **background-gated 4-tap Tent-RGSS AA**, zero-flush `<= 1080p` WebXR mip bypass, consensus optical flow. |
+| **Hybrid `< 1080p → 1080p` Upscaling** | Live 90fps noise-gated **2-pass WebGL2 Catmull-Rom + RCAS** upscales `< 1080p` media to `1080p` (`1.0315×` flat-noise suppression, `0%` ringing, depth-cliff noise-gate bypass, zero-flush `gl.LINEAR` in WebXR, auto-mipmapped on minified desktop/SBS); single-pass SGSR / direct SR on constrained tiers; keeps `>= 1080p` untouched; paused/still **Swin2SR 4×/2×** & **Real-ESRGAN 4×**. |
+| **Zero-Dizziness 6DoF WebXR** | Direct `immersive-vr` / `immersive-ar` entry at native HMD resolution (`90Hz`), `2.7 m` distance (`78° × 49°` 16:9 FOV, `54°` portrait), `+1.05 m` foreground pop ahead of screen (`20.9 cm` face roundness), `1.34°` vergence span, `0.107 D` VAC, and `0.000°` 6DoF ray error. |
+| **90Hz Tear-Free Silhouettes & Adaptive GPU Tiers** | Three adaptive GPU tiers (`high`: `192×108` mesh, `1024×576 RGBA16F` JBU, 2-pass Layer 1 + 8-tap Double-RGSS; `balanced`: `96×54` mesh, `384×216 RGBA8` fast JBU, 1-pass inpaint/Layer 1 + 4-tap Tent-RGSS, `10.03×` fewer fetches / `0.54 MB`; `low`: `64×36` mesh, `224×126 RGBA8` fast JBU, `15.43×` fewer fetches / `0.13 MB`), thermal adaptation, static-frame ONNX skip, consensus optical flow. |
 | **VR Environments & Spatial Audio** | **Ambient Mood** (`2.2 s` EMA halo), **Cinema Void**, and CC0 **Venice Twilight** with 6DoF stereo floor + HMD-tracked Web Audio HRTF. |
-| **Material 3 Expressive UI & XR HUD** | Unified **Material 3 Expressive** dark spatial theme across Popup, On-Page Trigger, 3D Stage, XR Tab Viewer, and elevated WebXR dock (`-20.8°` top, `2200 px/m`, spatial hover lift, 3s auto-hide, recenter, cross-page resume). |
+| **Material 3 Expressive UI & XR HUD** | Unified **Material 3 Expressive** dark spatial theme across Popup, On-Page Trigger, 3D Stage, XR Tab Viewer, and elevated WebXR dock (`-20.8°` top, `2200 px/m`, spatial hover lift, 3s auto-hide, recenter, thumbstick `-10s`/`+10s` seek with hold auto-repeat, auto-exit WebXR on new page navigation, same-page episode resume). |
 | **Fallbacks & Audio Focus** | Visible-tab crop and `1080p` `viewer.html` (`chrome.tabCapture`) for CORS-protected streams; mutes overlapping page/tab audio and restores cleanly on exit. |
 
 ---
@@ -114,7 +115,8 @@ Outputs `dist/` with ONNX Runtime WebGPU/WASM assets in `dist/ort/` and **zero b
 | **`ENV` (`Ambient` / `Void` / `Venice`)** | Switches VR backdrop + true 6DoF stereo theater floor. |
 | **`SR` (`Off` / `GPU` / `AI`)** | Default `GPU` upscales `< 1080p → 1080p` (keeps `>= 1080p` original quality); `AI` runs paused/still ONNX SR. |
 | **Recenter & 3s HUD Auto-Hide** | Recenter via OpenXR hardware reset, HUD `RECENTER`, or thumbstick click (`buttons[3]`); click empty space to wake HUD. |
-| **`Esc` / `Exit Spatialize`** | Exits 3D / WebXR cleanly and restores original page audio. |
+| **Thumbstick Seek (`← / →`)** | Rewind/fast-forward `-10s` / `+10s` with `0.60`/`0.30` hysteresis and auto-repeat on sustained hold in WebXR video playback. |
+| **`Esc` / `Exit Spatialize`** | Exits 3D / WebXR cleanly (auto-exits WebXR on full-page / SPA navigation while preserving same-page episodes) and restores original page audio. |
 
 ---
 
@@ -157,9 +159,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for sequence diagrams, shader passes, ste
 
 | Platform | WebGL2 Preview | WebXR Runtime | Notes |
 | --- | --- | --- | --- |
-| **Linux / SteamOS (Steam Frame)** | Supported | OpenXR (`immersive-vr`) | Capability-sized `192×108` mesh (`128×72` if `MAX_TEXTURE_SIZE < 8192` or `<= 4` cores), Chromium + SteamVR / Monado / WiVRn (incl. Adreno/Turnip Vulkan). |
-| **Windows** | Supported | OpenXR (`immersive-vr`) | `192×108` capability mesh, native WebXR scale up to `4.0×` (GPU-limit guarded). |
-| **Android** | Supported | WebXR (`immersive-vr` / `immersive-ar`) | `128×72` mobile mesh, native scale up to `2.0×`, touch controls. |
+| **Linux / SteamOS (Steam Frame)** | Supported | OpenXR (`immersive-vr`) | Adaptive `192×108` high / `96×54` balanced / `64×36` low mesh with thermal downgrade, Chromium + SteamVR / Monado / WiVRn (incl. Adreno/Turnip Vulkan). |
+| **Windows** | Supported | OpenXR (`immersive-vr`) | Adaptive `192×108` / `96×54` / `64×36` mesh tiers, native WebXR scale up to `4.0×` (GPU-limit guarded). |
+| **Android** | Supported | WebXR (`immersive-vr` / `immersive-ar`) | Adaptive `96×54` / `64×36` mobile mesh tiers, thermal auto-stepdown, native scale up to `2.0×`, touch controls. |
 
 ---
 
@@ -176,9 +178,11 @@ Opt-in cross-process `blink.user_timing` tracing with **zero overhead when disab
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build:release` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **CWS ZIP check** (`verify:cws`), **16 Vitest suites (102 tests)**, **8-gate Objective Eval (`97.8/100 A+`, 5/8 at `100/100`)**. |
-| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.3/100 A`**, 38% tear/silhouette weight): `100` stereo, `100` ghost/cut (`0.000` wake/cut ghost), `99.8` SR, `99.1` SBS GPU (`1.079` confetti), `96.8/96.1` orbit silhouettes, `0.778` video interior tear. |
+| **Lint, Typecheck, Build & Unit** | `npm run lint && npm run typecheck && npm test && npm run build:release` | Also runs automatically on push/PR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Biome + 110-char lint, `tsc`, esbuild `dist/`, **CWS ZIP check** (`verify:cws`), **16 Vitest suites (121 tests)**, **12-gate Objective Eval (`100/100 A+`, 12/12 PASS, `78.7/100` optical headroom)**. |
+| **Visual Quality & 480p SR E2E** | `node tests/e2e/visual_quality_eval.mjs` | 5 real-media Chrome cases (**`93.9/100 A`**, `0` runtime errors): `100` stereo, `100` ghost/cut, `1.475` orbit spike excess, `89.4` SBS GPU, Case 5 H.264 480p→HD (`+0.018 dB` PSNR, `+0.0024` SSIM, `+0.0031` edge corr, `0.00008` ringing). |
+| **Multi-Pattern Video Eval** | `npm run test:eval:videos` (`node tests/e2e/video_patterns_eval.mjs`) | **10/10** licensed real-world video patterns (pans, dolly-ins, crossing subjects, dissolves, letterbox subtitles, night noise, occluders). |
 | **Objective Pixel Eval** | `node tests/e2e/objective_eval.mjs` | Sub-pixel center-eye linearity, foreground SBS disparity, edge feathering, and comfort bounds. |
+| **RSI Performance & Roofline Bench** | `npm run bench:rsi` (`node tests/bench/rsi_perf_bench.mjs`) | Runs all 12 objective gates, CPU hot-path micro-benchmarks, and analytical tile-GPU roofline (`balanced 10.03×` / `low 15.43×` fetch savings). |
 | **Headless Chrome MV3 E2E** | `npm run test:e2e` | [`spatial_e2e.mjs`](tests/e2e/spatial_e2e.mjs) (media patterns, stereo modes, WebXR, mobile) + [`common_ui_e2e.mjs`](tests/e2e/common_ui_e2e.mjs) (UI, Incognito, audio, video continuity). |
 | **Local ONNX & Perfetto E2E** | `npm run verify-model` / `node tests/e2e/perfetto_trace_e2e.mjs` | Validates local ONNX tensor output and cross-process `AS:*` Perfetto spans. |
 | **Commercial Depth Benchmark** | `npm run bench:models:setup && npm run bench:models` | Benchmarks commercial (Apache-2.0 / MIT) depth models in `.benchmark-models/` on VR stereo & temporal metrics. |
@@ -229,7 +233,7 @@ npm run bench:sr             # Runs H.264 CRF-26 480p -> 720p/1080p quality & sp
 | **Real-ESRGAN General 4×v3** | BSD-3-Clause | 4.87 MB | 23.30 dB | 0.8085 | 22.52 dB | 0.7411 | **1.369×** | 15.94% | 46.4% | 0.00 | 24 | 10,454 ms | No (WASM) | 37.4 |
 | **Swin2SR Light 2× FP16** | Apache-2.0 | 7.52 MB | — | — | — | — | — | — | — | — | — | *ORT crash* | Broken | — |
 
-- **Live 90fps playback:** **2-pass WebGL2 Catmull-Rom (`TEXTURE14`, mipmapped + 8× aniso) + RCAS** upscales any `< 1080p` video (360p/480p/720p/900p) to `1080p` (`< 0.5 ms`, `0%` ringing, `+1.67 dB` PSNR over bilinear) and keeps `>= 1080p` original quality untouched (`0 ms` bypass).
+- **Live 90fps playback:** Noise-gated **2-pass WebGL2 Catmull-Rom (`TEXTURE14`, mipmapped + 8× aniso) + RCAS** upscales `< 1080p` video (360p/480p/720p/900p) to `1080p` (`+1.56 dB` 1080p PSNR over bilinear, `1.0315×` flat-noise ratio, `0%` ringing, zero extra fetches), low-end single-pass SGSR adds `+0.969 dB` with `0%` ringing, and `>= 1080p` media bypasses (`0 ms`).
 - **WASM neural bottleneck:** Even 240 KB **ESPCN 3×** takes `631 ms/frame` on WASM CPU; neural SR runs only on paused frames and stills.
 - **Paused/still AI SR:** **Swin2SR RealWorld 4×** leads true 720p/1080p fidelity; production adds WebP `captureForSr`, `256/384` WebGPU tiles, WASM tile caps, and 1080p WebP IPC output.
 - **GAN & ONNX guards:** `applySoftAntiRingingClamp()` tames **Real-ESRGAN** halos (`15.94%` raw); `swin2sr-light-2x` uses verified `model_q4.onnx` (avoiding upstream `model_fp16.onnx` ORT crash).
@@ -279,7 +283,8 @@ What [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes:
 auto-spatializer-extension/
 ├── docs/
 │   ├── cws-privacy-justifications.md  # Chrome Web Store single-purpose & permission justifications
-│   ├── depth-spatialization-overview.md  # Concepts & algorithms survey with Mermaid diagrams
+│   ├── depth-spatialization-overview.md  # 2D-to-3D spatialization survey with Mermaid diagrams
+│   ├── video-upscaling-overview.md    # 2021-2026 image & video upscaling industry/research survey
 │   ├── screenshots/        # 1280x800 Linux Chrome showcase & Chrome Web Store screenshots
 │   └── store/              # 440x280 Chrome Web Store small promo tile
 ├── public/                 # MV3 manifest, venice_sunrise_ibl.jpg (+ .license), popup/offscreen/viewer HTML, icons
@@ -289,12 +294,12 @@ auto-spatializer-extension/
 │   ├── content/            # MediaDetector, DomVisibility, FrameSource, VideoController, SpatialAudio, Overlay
 │   ├── offscreen/          # ONNX Runtime Web (WebGPU/WASM) depth + SR inference, LRU caches, scene tuning
 │   ├── popup/              # Settings UI, model selectors & caches, VR environment, Perfetto toggle
-│   ├── shared/             # SpatialRenderer (WebGL2/WebXR), IBL, 8-gate eval, depth/SR preprocess, security
+│   ├── shared/             # SpatialRenderer (WebGL2/WebXR), IBL, 12-gate eval, depth/SR preprocess, security
 │   └── viewer/             # Protected-stream chrome.tabCapture XR viewer
 ├── tests/
-│   ├── bench/              # CPU/Chrome micro-benchmarks, VR depth benchmark, 480p SR benchmark
-│   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & Multi-Pattern Video E2E, Pixel & Perfetto E2E
-│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites
+│   ├── bench/              # rsi_perf_bench.mjs (roofline + 12-gate), VR depth benchmark, 480p SR benchmark
+│   ├── e2e/                # MV3 E2E, UI/Incognito E2E, Visual Quality & 10-video Pattern E2E, fixtures/videos/
+│   └── *.test.{ts,mjs}     # 16 Vitest unit test suites (121 tests)
 ├── AGENTS.md               # Repository rules (mandatory asset .license sidecars, fixtures, verification)
 ├── ARCHITECTURE.md         # Diagrams, shader passes, stereo math, and subsystem reference
 ├── LICENSE                 # GNU Affero General Public License v3.0 (AGPL-3.0)

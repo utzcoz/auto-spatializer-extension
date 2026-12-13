@@ -4,7 +4,7 @@
 
 **Index Terms** — Super-resolution, video upscaling, Keys bicubic interpolation, edge-adaptive spatial upsampling, contrast-adaptive sharpening, temporal anti-aliasing upscaling, blind degradation modeling, shifted-window transformers, state-space models, one-step diffusion restoration, image and video quality assessment.
 
-*Repository note: for the concrete WebGL2 2-pass and single-pass SR implementation in this repository, see [ARCHITECTURE.md](../ARCHITECTURE.md).*
+*Repository note: for the concrete WebGL2 2-pass and single-pass SR implementation in this repository, see [ARCHITECTURE.md](../ARCHITECTURE.md), and for its companion 2D-to-3D survey, see [depth-spatialization-overview.md](depth-spatialization-overview.md).*
 
 ---
 

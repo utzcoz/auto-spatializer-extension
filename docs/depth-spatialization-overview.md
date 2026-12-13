@@ -4,7 +4,7 @@
 
 **Index Terms** — 2D-to-3D conversion, monocular depth estimation, depth-image-based rendering, layered depth images, multiplane images, disocclusion inpainting, stereoscopic comfort, vergence-accommodation conflict, real-time XR rendering.
 
-*Repository note: for the concrete browser/WebXR implementation in this repository, see [ARCHITECTURE.md](../ARCHITECTURE.md).*
+*Repository note: for the concrete browser/WebXR implementation in this repository, see [ARCHITECTURE.md](../ARCHITECTURE.md), and for its companion super-resolution survey, see [video-upscaling-overview.md](video-upscaling-overview.md).*
 
 ---
 
