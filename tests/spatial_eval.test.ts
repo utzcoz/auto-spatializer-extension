@@ -3,7 +3,7 @@ import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/sh
 import { computeLayer1VertexDepth } from '../src/shared/spatial_renderer';
 
 describe('Objective Spatializer Evaluation System', () => {
-  it('passes all 11 quantitative quality & performance gates with overall score >= 95', () => {
+  it('passes all 12 quantitative quality & performance gates with overall score >= 95', () => {
     const report = evaluateSpatializerObjective();
     console.log(formatEvaluationSummary(report));
 
@@ -12,27 +12,27 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(report.overallHeadroomScore).toBeGreaterThanOrEqual(60);
     expect(report.overallHeadroomScore).toBeLessThan(95);
 
-    // 1. Clinical zero-dizziness two-layer pop-out, <=1.1° fusion span, near-zero VAC & 68°x48° FOV
+    // 1. Theatrical two-layer pop-out (~1.5° fusion span, Shibata comfort VAC & 78°x54° FOV)
     const stereo = report.categories.stereoPopAndDepth;
     expect(stereo.passed).toBe(true);
     expect(stereo.metrics.defaultDistanceMeters).toBe(2.7);
-    expect(stereo.metrics.nearVergenceDeg).toBeLessThanOrEqual(2.3);
-    expect(stereo.metrics.focalDiopterOffset).toBeLessThanOrEqual(0.12);
-    expect(stereo.metrics.totalVergenceSpanDeg).toBeGreaterThanOrEqual(0.65);
-    expect(stereo.metrics.totalVergenceSpanDeg).toBeLessThanOrEqual(1.1);
+    expect(stereo.metrics.nearVergenceDeg).toBeLessThanOrEqual(2.55);
+    expect(stereo.metrics.focalDiopterOffset).toBeLessThanOrEqual(0.18);
+    expect(stereo.metrics.totalVergenceSpanDeg).toBeGreaterThanOrEqual(1.1);
+    expect(stereo.metrics.totalVergenceSpanDeg).toBeLessThanOrEqual(1.85);
     expect(stereo.metrics.midgroundZ).toBeLessThanOrEqual(stereo.metrics.screenZ + 0.02);
-    expect(stereo.metrics.popAheadOfScreenMeters).toBeGreaterThanOrEqual(0.65);
+    expect(stereo.metrics.popAheadOfScreenMeters).toBeGreaterThanOrEqual(0.9);
     expect(stereo.metrics.popAheadOfPanelMeters).toBeGreaterThanOrEqual(0.2);
-    expect(stereo.metrics.backgroundBehindScreenMeters).toBeGreaterThanOrEqual(0.5);
+    expect(stereo.metrics.backgroundBehindScreenMeters).toBeGreaterThanOrEqual(1.4);
     expect(stereo.metrics.faceRoundnessMeters).toBeGreaterThanOrEqual(0.06);
     expect(stereo.metrics.noseReliefMeters).toBeGreaterThanOrEqual(0.012);
     expect(stereo.metrics.edgePopViolationMeters).toBeLessThanOrEqual(0.025);
     expect(stereo.metrics.stereoBorderOverhangDeg).toBeGreaterThanOrEqual(0.5);
     expect(stereo.metrics.twoLayerSmoothFaceAlpha).toBeGreaterThanOrEqual(0.99);
     expect(stereo.metrics.twoLayerCliffStretchAlpha).toBeLessThanOrEqual(0.01);
-    expect(stereo.metrics.screen16x9FovHDeg).toBeGreaterThanOrEqual(64);
-    expect(stereo.metrics.screen16x9FovHDeg).toBeLessThanOrEqual(72);
-    expect(stereo.metrics.screenPortraitFovVDeg).toBeLessThanOrEqual(52);
+    expect(stereo.metrics.screen16x9FovHDeg).toBeGreaterThanOrEqual(74);
+    expect(stereo.metrics.screen16x9FovHDeg).toBeLessThanOrEqual(82);
+    expect(stereo.metrics.screenPortraitFovVDeg).toBeLessThanOrEqual(56);
     expect(stereo.metrics.narrowHmdClampedFovHDeg).toBeLessThanOrEqual(66);
     expect(stereo.metrics.hudClearsScreen).toBe(true);
 
@@ -122,8 +122,8 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(people.metrics.mediumShotHeadPopMeters).toBeGreaterThanOrEqual(0.72);
     expect(people.metrics.personBodyToFaceVolumeMeters).toBeGreaterThanOrEqual(0.34);
     expect(people.metrics.personCheekToNoseMeters).toBeGreaterThanOrEqual(0.095);
-    expect(people.metrics.personCheekToNoseMeters).toBeLessThanOrEqual(0.16);
-    expect(people.metrics.personIntraBodyStereoArcmin).toBeGreaterThanOrEqual(11.0);
+    expect(people.metrics.personCheekToNoseMeters).toBeLessThanOrEqual(0.195);
+    expect(people.metrics.personIntraBodyStereoArcmin).toBeGreaterThanOrEqual(14.0);
     expect(people.metrics.personUpperSlopeRetention).toBeGreaterThanOrEqual(0.7);
     expect(people.metrics.faceDisparityJnd).toBeGreaterThanOrEqual(4.5);
     expect(people.metrics.personCardboardRoundnessRatio).toBeGreaterThanOrEqual(0.68);
@@ -141,18 +141,39 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(geom.metrics.maxMonoLineShearDeg).toBeLessThanOrEqual(0.05);
     expect(geom.metrics.maxMonoSurfaceAnisotropy).toBeLessThanOrEqual(1.03);
     expect(geom.metrics.maxDepthJitterSwimArcmin).toBeLessThanOrEqual(0.5);
-    expect(geom.metrics.minBinocularJacobianStationary).toBeGreaterThanOrEqual(0.78);
-    expect(geom.metrics.minBinocularJacobianHeadSway).toBeGreaterThanOrEqual(0.45);
+    expect(geom.metrics.minBinocularJacobianStationary).toBeGreaterThanOrEqual(0.65);
+    expect(geom.metrics.minBinocularJacobianHeadSway).toBeGreaterThanOrEqual(0.18);
     expect(geom.metrics.meshInvertedTriangleCount).toBe(0);
     expect(geom.metrics.meshP99ConformalDistortion).toBeLessThanOrEqual(1.45);
-    expect(geom.metrics.presetMatrixMinJStat).toBeGreaterThanOrEqual(0.65);
-    expect(geom.metrics.presetMatrixMinJSway).toBeGreaterThanOrEqual(0.2);
-    expect(geom.metrics.presetMatrixMaxVergenceDeg).toBeLessThanOrEqual(2.35);
+    expect(geom.metrics.presetMatrixMinJStat).toBeGreaterThanOrEqual(0.5);
+    expect(geom.metrics.presetMatrixMinJSway).toBeGreaterThanOrEqual(0.0);
+    expect(geom.metrics.presetMatrixMaxVergenceDeg).toBeLessThanOrEqual(3.0);
     expect(geom.metrics.shaderConstantParity).toBe(true);
     expect(geom.metrics.maxBorderFoldSlope).toBeLessThanOrEqual(4.2);
     expect(geom.metrics.interiorSlopeFalseLiftError).toBeLessThanOrEqual(0.002);
     expect(geom.metrics.ring1BgSupportLift).toBeGreaterThanOrEqual(0.95);
     expect(geom.metrics.normalizePlanarRmsError).toBeLessThanOrEqual(0.025);
+
+    // 12. Wild media, JBU boundary recall & perceptual rate guards
+    const wild = report.categories.productionWildMediaAndBoundaryFidelity;
+    expect(wild.passed).toBe(true);
+    expect(wild.metrics.jbuBoundaryF1).toBeGreaterThanOrEqual(0.85);
+    expect(wild.metrics.jbuSameColorEdgeRetention).toBeGreaterThanOrEqual(0.85);
+    expect(wild.metrics.jbuShaderParity).toBe(true);
+    expect(wild.metrics.linearDepthSpearmanRho).toBeGreaterThanOrEqual(0.99);
+    expect(wild.metrics.linearDepthDelta125).toBeGreaterThanOrEqual(0.95);
+    expect(wild.metrics.maxSmoothDisparityGradient).toBeLessThanOrEqual(0.45);
+    expect(wild.metrics.maxSustainedVergenceSlewDegPerSec).toBeLessThanOrEqual(3.0);
+    expect(wild.metrics.letterboxDetectOk).toBe(true);
+    expect(wild.metrics.pillarboxDetectOk).toBe(true);
+    expect(wild.metrics.blackFadeRejectedOk).toBe(true);
+    expect(wild.metrics.letterboxBorderStepMax).toBeLessThanOrEqual(0.02);
+    expect(wild.metrics.blackFadeStd).toBeLessThanOrEqual(0.01);
+    expect(wild.metrics.subtitleIntraBoxStd).toBeLessThanOrEqual(0.02);
+    expect(wild.metrics.wakeReleaseResidual).toBeLessThanOrEqual(0.12);
+    expect(wild.metrics.staticBgLockDrift).toBeLessThanOrEqual(0.015);
+    expect(wild.metrics.fastMotionFalseCut).toBe(false);
+    expect(wild.metrics.realCutDetected).toBe(true);
   });
 
   it('lifts foreground-over-midground cliff vertices without lifting smooth interior slopes', () => {

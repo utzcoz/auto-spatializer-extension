@@ -836,6 +836,7 @@ export function measureRealPhotoStereoAlignment(sbsImg, gridCols = 11, gridRows 
   const absDys = [];
   const maes = [];
   const disps = [];
+  const ssims = [];
   for (let gy = 0; gy < gridRows; gy++) {
     const cy = Math.round(h * (0.14 + (0.72 * gy) / Math.max(1, gridRows - 1)));
     for (let gx = 0; gx < gridCols; gx++) {
@@ -872,21 +873,229 @@ export function measureRealPhotoStereoAlignment(sbsImg, gridCols = 11, gridRows 
       absDys.push(Math.abs(fwd.bestDy));
       maes.push(mae);
       disps.push(-fwd.bestDx);
+      let sL = 0;
+      let sR = 0;
+      let sLL = 0;
+      let sRR = 0;
+      let sLR = 0;
+      const tx = cx + fwd.bestDx;
+      const ty = cy + fwd.bestDy;
+      for (let py = -rad; py <= rad; py++) {
+        for (let px = -rad; px <= rad; px++) {
+          const vl = lumaAt(leftImg, cx + px, cy + py);
+          const vr = lumaAt(rightImg, tx + px, ty + py);
+          sL += vl;
+          sR += vr;
+          sLL += vl * vl;
+          sRR += vr * vr;
+          sLR += vl * vr;
+        }
+      }
+      const mL = sL / cnt;
+      const mR = sR / cnt;
+      const vL = Math.max(0, sLL / cnt - mL * mL);
+      const vR = Math.max(0, sRR / cnt - mR * mR);
+      const cv = sLR / cnt - mL * mR;
+      const c1 = 6.5025;
+      const c2 = 58.5225;
+      ssims.push(((2 * mL * mR + c1) * (2 * cv + c2)) / ((mL * mL + mR * mR + c1) * (vL + vR + c2)));
     }
   }
   return {
     matchedProbes: absDys.length,
     verticalDisparityP95Px: Number(percentile(absDys, 0.95).toFixed(2)),
     binocularRivalryMae: Number(percentile(maes, 0.5).toFixed(2)),
+    binocularSsim: ssims.length ? Number(percentile(ssims, 0.5).toFixed(4)) : 1,
     disparityRangePx:
       disps.length > 0 ? Number((percentile(disps, 0.9) - percentile(disps, 0.1)).toFixed(2)) : 0,
   };
 }
 
 /**
+ * Computes windowed luminance Structural Similarity (SSIM) inside normalized `roiNorm`.
+ * Uses standard 8x8 windows with constants C1=(0.01*255)^2 and C2=(0.03*255)^2.
+ */
+export function computeRegionSsim(imgA, imgB, roiNorm = [0.05, 0.05, 0.95, 0.95], win = 8) {
+  const w = Math.min(imgA.width, imgB.width);
+  const h = Math.min(imgA.height, imgB.height);
+  const x0 = clamp(Math.floor(w * roiNorm[0]), 0, Math.max(0, w - win));
+  const x1 = clamp(Math.ceil(w * roiNorm[2]), x0 + win, w);
+  const y0 = clamp(Math.floor(h * roiNorm[1]), 0, Math.max(0, h - win));
+  const y1 = clamp(Math.ceil(h * roiNorm[3]), y0 + win, h);
+  const c1 = 6.5025;
+  const c2 = 58.5225;
+  const step = Math.max(4, Math.floor(win / 2));
+  const winN = win * win;
+  let sumSsim = 0;
+  let blocks = 0;
+  for (let by = y0; by <= y1 - win; by += step) {
+    for (let bx = x0; bx <= x1 - win; bx += step) {
+      let sA = 0;
+      let sB = 0;
+      let sAA = 0;
+      let sBB = 0;
+      let sAB = 0;
+      for (let dy = 0; dy < win; dy++) {
+        for (let dx = 0; dx < win; dx++) {
+          const la = lumaAt(imgA, bx + dx, by + dy);
+          const lb = lumaAt(imgB, bx + dx, by + dy);
+          sA += la;
+          sB += lb;
+          sAA += la * la;
+          sBB += lb * lb;
+          sAB += la * lb;
+        }
+      }
+      const mA = sA / winN;
+      const mB = sB / winN;
+      const vA = Math.max(0, sAA / winN - mA * mA);
+      const vB = Math.max(0, sBB / winN - mB * mB);
+      const cv = sAB / winN - mA * mB;
+      sumSsim += ((2 * mA * mB + c1) * (2 * cv + c2)) / ((mA * mA + mB * mB + c1) * (vA + vB + c2));
+      blocks++;
+    }
+  }
+  return blocks > 0 ? sumSsim / blocks : 1;
+}
+
+/**
+ * Coarse-to-fine occlusion-masked flow-warped temporal error (Lai et al., ECCV 2018)
+ * between consecutive frame luma/RGB planes inside `activeRect` over textured corner patches.
+ * When `flowField` (non-occluded correspondences from source S) is provided, evaluates at
+ * those exact coordinates with a +/-5px horizontal stereo-parallax refinement around (dx, dy).
+ */
+export function computeFlowWarpedTemporalError(
+  prevPlanes,
+  curPlanes,
+  activeRect = [0.04, 0.04, 0.96, 0.96],
+  maxProbes = 96,
+  flowField = null,
+) {
+  const { w, h } = prevPlanes;
+  const rad = 4;
+  const maxShiftX = 28;
+  const maxShiftY = 8;
+  const cnt = (2 * rad + 1) * (2 * rad + 1);
+  const patchSad = (cx, cy, dx, dy, limit) => {
+    const tx = cx + dx;
+    const ty = cy + dy;
+    if (tx - rad < 0 || tx + rad >= w || ty - rad < 0 || ty + rad >= h) {
+      return Number.POSITIVE_INFINITY;
+    }
+    let sad = 0;
+    for (let py = -rad; py <= rad && sad < limit; py++) {
+      const rs = (cy + py) * w + cx;
+      const rt = (ty + py) * w + tx;
+      for (let px = -rad; px <= rad; px++) {
+        const a = rs + px;
+        const b = rt + px;
+        sad +=
+          Math.abs(prevPlanes.r[a] - curPlanes.r[b]) +
+          Math.abs(prevPlanes.g[a] - curPlanes.g[b]) +
+          Math.abs(prevPlanes.b[a] - curPlanes.b[b]);
+      }
+    }
+    return sad;
+  };
+
+  if (Array.isArray(flowField)) {
+    const errs = [];
+    for (const v of flowField) {
+      if (v.x - rad < 0 || v.x + rad >= w || v.y - rad < 0 || v.y + rad >= h) continue;
+      let bestSad = Number.POSITIVE_INFINITY;
+      for (let oy = -2; oy <= 2; oy++) {
+        for (let ox = -5; ox <= 5; ox++) {
+          const sad = patchSad(v.x, v.y, v.dx + ox, v.dy + oy, bestSad);
+          if (sad < bestSad) bestSad = sad;
+        }
+      }
+      if (Number.isFinite(bestSad)) errs.push(bestSad / (3 * cnt));
+    }
+    return {
+      matched: errs.length,
+      medianMae: errs.length ? Number(percentile(errs, 0.5).toFixed(3)) : 0,
+      p90Mae: errs.length ? Number(percentile(errs, 0.9).toFixed(3)) : 0,
+      vectors: [],
+    };
+  }
+
+  const x0 = Math.max(rad + maxShiftX + 2, Math.floor(w * activeRect[0]));
+  const x1 = Math.min(w - rad - maxShiftX - 3, Math.ceil(w * activeRect[2]));
+  const y0 = Math.max(rad + maxShiftY + 2, Math.floor(h * activeRect[1]));
+  const y1 = Math.min(h - rad - maxShiftY - 3, Math.ceil(h * activeRect[3]));
+  const errs = [];
+  const vectors = [];
+  if (x1 <= x0 + 4 || y1 <= y0 + 4) {
+    return { matched: 0, medianMae: 0, p90Mae: 0, vectors };
+  }
+  const step = Math.max(6, Math.round(Math.sqrt(((x1 - x0) * (y1 - y0)) / maxProbes)));
+  for (let y = y0; y <= y1; y += step) {
+    for (let x = x0; x <= x1; x += step) {
+      let ixx = 0;
+      let iyy = 0;
+      let ixy = 0;
+      for (let py = -rad + 1; py <= rad - 1; py++) {
+        for (let px = -rad + 1; px <= rad - 1; px++) {
+          const i = (y + py) * w + x + px;
+          const gx = 0.5 * (prevPlanes.l[i + 1] - prevPlanes.l[i - 1]);
+          const gy = 0.5 * (prevPlanes.l[i + w] - prevPlanes.l[i - w]);
+          ixx += gx * gx;
+          iyy += gy * gy;
+          ixy += gx * gy;
+        }
+      }
+      const nn = (2 * rad - 1) * (2 * rad - 1);
+      ixx /= nn;
+      iyy /= nn;
+      ixy /= nn;
+      const lmin = 0.5 * (ixx + iyy - Math.sqrt(Math.max(0, (ixx - iyy) ** 2 + 4 * ixy * ixy)));
+      if (lmin < 12) continue;
+
+      let bestSad = Number.POSITIVE_INFINITY;
+      let bestDx = 0;
+      let bestDy = 0;
+      for (let dy = -maxShiftY; dy <= maxShiftY; dy += 2) {
+        for (let dx = -maxShiftX; dx <= maxShiftX; dx += 2) {
+          const sad = patchSad(x, y, dx, dy, bestSad);
+          if (sad < bestSad) {
+            bestSad = sad;
+            bestDx = dx;
+            bestDy = dy;
+          }
+        }
+      }
+      const cDx = bestDx;
+      const cDy = bestDy;
+      for (let dy = cDy - 1; dy <= cDy + 1; dy++) {
+        for (let dx = cDx - 1; dx <= cDx + 1; dx++) {
+          const sad = patchSad(x, y, dx, dy, bestSad);
+          if (sad < bestSad) {
+            bestSad = sad;
+            bestDx = dx;
+            bestDy = dy;
+          }
+        }
+      }
+      const mae = bestSad / (3 * cnt);
+      // Lai et al. occlusion mask: exclude occluded/disoccluded outlier patches (mae >= 10)
+      if (mae < 10.0) {
+        errs.push(mae);
+        vectors.push({ x, y, dx: bestDx, dy: bestDy, mae });
+      }
+    }
+  }
+  return {
+    matched: errs.length,
+    medianMae: errs.length ? Number(percentile(errs, 0.5).toFixed(3)) : 0,
+    p90Mae: errs.length ? Number(percentile(errs, 0.9).toFixed(3)) : 0,
+    vectors,
+  };
+}
+
+/**
  * Evaluates live-WebGL2 480p -> HD upscaling (`lowGpuImg` vs `lowOffImg`) against the live-WebGL2
  * native-HD ground-truth render (`hdRefImg`) of the exact same scene, aligned by detected screen
- * rectangle. Measures true end-to-end PSNR delta and native-HD Sobel edge correlation gain.
+ * rectangle. Measures true end-to-end PSNR delta, SSIM delta, and native-HD Sobel edge gain.
  */
 export function evaluateUpscaleAgainstGroundTruth(
   hdRefImg,
@@ -970,10 +1179,15 @@ export function evaluateUpscaleAgainstGroundTruth(
   };
   const hdEdgeCorrOff = corr(sumHO, sumH, sumO, sumHH, sumOO);
   const hdEdgeCorrGpu = corr(sumHG, sumH, sumG, sumHH, sumGG);
+  const ssimOffVsHd = computeRegionSsim(hd, off, roiNorm);
+  const ssimGpuVsHd = computeRegionSsim(hd, gpu, roiNorm);
   return {
     psnrOffVsHdDb: Number(psnrOffVsHdDb.toFixed(2)),
     psnrGpuVsHdDb: Number(psnrGpuVsHdDb.toFixed(2)),
     psnrDeltaVsHdDb: Number((psnrGpuVsHdDb - psnrOffVsHdDb).toFixed(3)),
+    ssimOffVsHd: Number(ssimOffVsHd.toFixed(4)),
+    ssimGpuVsHd: Number(ssimGpuVsHd.toFixed(4)),
+    ssimDeltaVsHd: Number((ssimGpuVsHd - ssimOffVsHd).toFixed(4)),
     hdEdgeCorrOff: Number(hdEdgeCorrOff.toFixed(4)),
     hdEdgeCorrGpu: Number(hdEdgeCorrGpu.toFixed(4)),
     hdEdgeCorrDelta: Number((hdEdgeCorrGpu - hdEdgeCorrOff).toFixed(4)),

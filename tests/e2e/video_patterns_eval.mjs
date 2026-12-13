@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CdpClient,
   clamp,
+  computeFlowWarpedTemporalError,
   cropAndResizeRect,
   decodePngRgba,
   detectRenderedScreenBox,
@@ -98,28 +99,34 @@ function probeRegion(L, R, rc, exclude = [], maxProbes = 140) {
   const x1 = Math.min(w - rad - maxDx - 3, Math.ceil(rc[2] * w));
   const y0 = Math.max(rad + maxDy + 2, Math.floor(rc[1] * h));
   const y1 = Math.min(h - rad - maxDy - 3, Math.ceil(rc[3] * h));
-  const out = { disps: [], dys: [] };
+  const out = { disps: [], dys: [], maes: [], pts: [] };
   if (x1 <= x0 + 2 || y1 <= y0 + 2) return out;
   const step = Math.max(5, Math.round(Math.sqrt(((x1 - x0) * (y1 - y0)) / maxProbes)));
   const search = (A, B, cx, cy) => {
     let best = Number.POSITIVE_INFINITY;
     let bdx = 0;
     let bdy = 0;
+    const evalSad = (dx, dy, limit = Number.POSITIVE_INFINITY) => {
+      const tx = cx + dx;
+      const ty = cy + dy;
+      if (tx - rad < 0 || tx + rad >= w || ty - rad < 0 || ty + rad >= h) {
+        return Number.POSITIVE_INFINITY;
+      }
+      let sad = 0;
+      for (let py = -rad; py <= rad && sad < limit; py++) {
+        const rs = (cy + py) * w + cx;
+        const rt = (ty + py) * w + tx;
+        for (let px = -rad; px <= rad; px++) {
+          const a = rs + px;
+          const c = rt + px;
+          sad += Math.abs(A.r[a] - B.r[c]) + Math.abs(A.g[a] - B.g[c]) + Math.abs(A.b[a] - B.b[c]);
+        }
+      }
+      return sad;
+    };
     for (let dy = -maxDy; dy <= maxDy; dy++) {
       for (let dx = -maxDx; dx <= maxDx; dx++) {
-        const tx = cx + dx;
-        const ty = cy + dy;
-        if (tx - rad < 0 || tx + rad >= w || ty - rad < 0 || ty + rad >= h) continue;
-        let sad = 0;
-        for (let py = -rad; py <= rad && sad < best; py++) {
-          const rs = (cy + py) * w + cx;
-          const rt = (ty + py) * w + tx;
-          for (let px = -rad; px <= rad; px++) {
-            const a = rs + px;
-            const c = rt + px;
-            sad += Math.abs(A.r[a] - B.r[c]) + Math.abs(A.g[a] - B.g[c]) + Math.abs(A.b[a] - B.b[c]);
-          }
-        }
+        const sad = evalSad(dx, dy, best);
         if (sad < best - 1e-3 || (Math.abs(sad - best) <= 1e-3 && Math.abs(dy) < Math.abs(bdy))) {
           best = sad;
           bdx = dx;
@@ -127,7 +134,11 @@ function probeRegion(L, R, rc, exclude = [], maxProbes = 140) {
         }
       }
     }
-    return { mae: best / (3 * cnt), dx: bdx, dy: bdy };
+    const sL = evalSad(bdx - 1, bdy);
+    const sR = evalSad(bdx + 1, bdy);
+    const denom = Number.isFinite(sL) && Number.isFinite(sR) ? sL - 2 * best + sR : 0;
+    const sub = denom > 1e-3 ? clamp((0.5 * (sL - sR)) / denom, -0.5, 0.5) : 0;
+    return { mae: best / (3 * cnt), dx: bdx + sub, dy: bdy };
   };
   for (let y = y0; y <= y1; y += step) {
     for (let x = x0; x <= x1; x += step) {
@@ -155,13 +166,40 @@ function probeRegion(L, R, rc, exclude = [], maxProbes = 140) {
       if (lmin < 10) continue;
       const fwd = search(L, R, x, y);
       if (fwd.mae >= 22) continue;
-      const rev = search(R, L, x + fwd.dx, y + fwd.dy);
-      if (Math.abs(fwd.dx + rev.dx) > 1 || Math.abs(fwd.dy + rev.dy) > 1) continue;
+      const fwdRoundDx = Math.round(fwd.dx);
+      const rev = search(R, L, x + fwdRoundDx, y + fwd.dy);
+      if (Math.abs(fwdRoundDx + rev.dx) > 1.25 || Math.abs(fwd.dy + rev.dy) > 1) continue;
       out.disps.push(-fwd.dx);
       out.dys.push(Math.abs(fwd.dy));
+      out.maes.push(fwd.mae);
+      out.pts.push({ x, y, disp: -fwd.dx });
     }
   }
   return out;
+}
+
+function collectSmoothGrads(pts, grads) {
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    if (a.y !== b.y) continue;
+    const dx = Math.abs(b.x - a.x);
+    if (dx >= 4 && dx <= 28) {
+      grads.push(Math.abs(b.disp - a.disp) / dx);
+    }
+  }
+}
+
+function computeSharedBgShift(ptsCur, ptsRef) {
+  if (!ptsCur?.length || !ptsRef?.length) return null;
+  const refMap = new Map();
+  for (const p of ptsRef) refMap.set((p.y << 16) | p.x, p.disp);
+  const diffs = [];
+  for (const p of ptsCur) {
+    const r = refMap.get((p.y << 16) | p.x);
+    if (r !== undefined) diffs.push(p.disp - r);
+  }
+  return diffs.length >= 8 ? median(diffs) : null;
 }
 
 function median(arr) {
@@ -274,6 +312,10 @@ function analyzeVideo(meta, captured, sourceFrames) {
 
   const perFrame = [];
   const allDys = [];
+  const allMaes = [];
+  const allDisps = [];
+  const allGrads = [];
+  const edgePopDisps = [];
   for (const cap of captured) {
     const fm = meta.frames[cap.frameIdx];
     const L = toPlanes(cropAndResizeRect(cap.img, lBox, ew, eh));
@@ -295,8 +337,15 @@ function analyzeVideo(meta, captured, sourceFrames) {
       ];
       const bgRect = [0.03, Math.max(0.06, activeRect[1] + 0.02), 0.97, Math.min(0.94, activeRect[3] - 0.02)];
       const bg = probeRegion(L, R, bgRect, bgExclude, 220);
-      rec.bg = { n: bg.disps.length, median: median(bg.disps) };
+      rec.bg = { n: bg.disps.length, median: median(bg.disps), pts: bg.pts };
       allDys.push(...bg.dys);
+      allMaes.push(...bg.maes);
+      allDisps.push(...bg.disps);
+      collectSmoothGrads(bg.pts, allGrads);
+      for (const pt of bg.pts) {
+        const xn = pt.x / L.w;
+        if (xn <= 0.09 || xn >= 0.91) edgePopDisps.push(Math.max(0, pt.disp));
+      }
       const sorted = [...subjects].sort((a, b) => a.depthRank - b.depthRank);
       for (const s of sorted) {
         const b = s.probeBoxNorm ?? s.bboxNorm;
@@ -307,9 +356,18 @@ function analyzeVideo(meta, captured, sourceFrames) {
         const nearer = sorted.filter((o) => o.depthRank < s.depthRank).map((o) => o.bboxNorm);
         const res = probeRegion(L, R, interior, nearer, 120);
         allDys.push(...res.dys);
+        allMaes.push(...res.maes);
+        allDisps.push(...res.disps);
+        collectSmoothGrads(res.pts, allGrads);
+        for (const pt of res.pts) {
+          const xn = pt.x / L.w;
+          if (xn <= 0.09 || xn >= 0.91) edgePopDisps.push(Math.max(0, pt.disp));
+        }
+        const iqr = res.disps.length >= 6 ? percentile(res.disps, 0.75) - percentile(res.disps, 0.25) : null;
         rec.subjects[s.id] = {
           n: res.disps.length,
           median: median(res.disps),
+          iqr,
           depthRank: s.depthRank,
           bbox: s.bboxNorm,
         };
@@ -344,9 +402,25 @@ function analyzeVideo(meta, captured, sourceFrames) {
     '>= 0.85',
   );
 
-  // Vertical disparity
+  // Vertical disparity, rivalry, Panum span, gradient limit & window violation
   const dyP95 = allDys.length ? percentile(allDys, 0.95) : 0;
   gate('verticalDisparityP95Px', dyP95, dyP95 <= 1.0, '<= 1.0');
+  if (allMaes.length >= 8) {
+    const maeP50 = percentile(allMaes, 0.5);
+    gate('binocularRivalryMaeP50', maeP50, maeP50 <= 12.0, '<= 12.0 u8');
+  }
+  if (allDisps.length >= 8) {
+    const spanP95 = percentile(allDisps, 0.95) - percentile(allDisps, 0.05);
+    gate('stereoDisparitySpanP95Px', spanP95, spanP95 <= 18.0, '<= 18.0 (Panum fusion span)');
+  }
+  if (allGrads.length >= 6) {
+    const gradP95 = percentile(allGrads, 0.95);
+    gate('smoothDisparityGradientP95', gradP95, gradP95 <= 0.85, '<= 0.85 (< 1.0 Burt & Julesz limit)');
+  }
+  if (edgePopDisps.length >= 4) {
+    const winViol = percentile(edgePopDisps, 0.9);
+    gate('edgeWindowViolationPx', winViol, winViol <= 4.5, '<= 4.5 (outer 9% border pop-out)');
+  }
 
   // Subject pop (nearest subject vs background)
   const pops = [];
@@ -431,9 +505,9 @@ function analyzeVideo(meta, captured, sourceFrames) {
         const movingRight = cb[0] > pb[0];
         const wx0 = Math.max(0.05, movingRight ? pb[0] : Math.max(pb[0], cb[2]));
         const wx1 = Math.min(0.95, movingRight ? Math.min(pb[2], cb[0]) : pb[2]);
-        if (wx1 - wx0 < 0.035) continue;
+        if (wx1 - wx0 < 0.042) continue;
         const ph = pb[3] - pb[1];
-        const wake = [wx0 + 0.005, pb[1] + ph * 0.15, wx1 - 0.005, pb[3] - ph * 0.08];
+        const wake = [wx0 + 0.01, pb[1] + ph * 0.15, wx1 - 0.01, pb[3] - ph * 0.08];
         const curSubj = (cur.fm.subjects ?? []).map((o) => o.bboxNorm).filter(Boolean);
         if (curSubj.some((b) => rectsIntersect(b, wake, -0.005) && b !== cb)) continue;
         const refs = perFrame
@@ -451,9 +525,8 @@ function analyzeVideo(meta, captured, sourceFrames) {
         const wNow = probeRegion(cur.L, cur.R, wake, curSubj, 80);
         const wRef = probeRegion(ref.L, ref.R, wake, [], 80);
         if (wNow.disps.length < 4 || wRef.disps.length < 4) continue;
-        const relNow = median(wNow.disps) - cur.bg.median;
-        const relRef = median(wRef.disps) - ref.bg.median;
-        ghosts.push(Math.max(0, relNow - relRef));
+        const bgShift = computeSharedBgShift(cur.bg.pts, ref.bg.pts) ?? cur.bg.median - ref.bg.median;
+        ghosts.push(Math.max(0, median(wNow.disps) - median(wRef.disps) - bgShift));
       }
     }
     if (ghosts.length) {
@@ -513,6 +586,74 @@ function analyzeVideo(meta, captured, sourceFrames) {
     }
   }
 
+  // Background pumping range on static-camera shots (measured on shared unoccluded bg pixels)
+  if (!meta.patterns.includes('camera-pan')) {
+    const byScene = new Map();
+    for (const rec of perFrame) {
+      if (!rec.bg || rec.bg.n < 6 || rec.bg.median === null || rec.fm.transition) continue;
+      if (!byScene.has(rec.fm.scene)) byScene.set(rec.fm.scene, []);
+      byScene.get(rec.fm.scene).push(rec);
+    }
+    let worstPump = 0;
+    let hasPump = false;
+    for (const recs of byScene.values()) {
+      if (recs.length < 3) continue;
+      hasPump = true;
+      const drifts = [0];
+      for (let i = 1; i < recs.length; i++) {
+        const direct = computeSharedBgShift(recs[i].bg.pts, recs[0].bg.pts);
+        if (direct !== null) {
+          drifts.push(direct);
+        } else {
+          const step =
+            computeSharedBgShift(recs[i].bg.pts, recs[i - 1].bg.pts) ??
+            recs[i].bg.median - recs[i - 1].bg.median;
+          drifts.push(drifts[i - 1] + step);
+        }
+      }
+      worstPump = Math.max(worstPump, Math.max(...drifts) - Math.min(...drifts));
+    }
+    if (hasPump) {
+      gate('bgPumpRangePx', worstPump, worstPump <= 3.0, '<= 3.0 (settled bg disparity range)');
+    }
+  }
+
+  // Occlusion-masked flow-warped temporal consistency (Lai et al., ECCV 2018) on continuous shots
+  if (
+    !meta.patterns.includes('fast-motion') &&
+    !meta.patterns.includes('wipe') &&
+    !meta.patterns.includes('mutual-occlusion')
+  ) {
+    const flowRatios = [];
+    for (let i = 1; i < perFrame.length; i++) {
+      const a = perFrame[i - 1];
+      const b = perFrame[i];
+      if (b.frameIdx !== a.frameIdx + 1 || a.fm.scene !== b.fm.scene || a.fm.transition || b.fm.transition)
+        continue;
+      if (!a.S || !b.S) continue;
+      const errS = computeFlowWarpedTemporalError(a.S, b.S, activeRect);
+      if (errS.matched < 8) continue;
+      const errL = computeFlowWarpedTemporalError(a.L, b.L, activeRect, 96, errS.vectors);
+      const errR = computeFlowWarpedTemporalError(a.R, b.R, activeRect, 96, errS.vectors);
+      if (errL.matched < 8 || errR.matched < 8) continue;
+      flowRatios.push((0.5 * (errL.medianMae + errR.medianMae) + 2.5) / (errS.medianMae + 2.5));
+    }
+    if (flowRatios.length >= 2) {
+      const flowAmpl = percentile(flowRatios, 0.9);
+      gate('flowWarpedTemporalAmplP90', flowAmpl, flowAmpl <= 2.5, '<= 2.5 (occlusion-masked flow ratio)');
+    }
+  }
+
+  // Portrait roundness dispersion telemetry
+  if (meta.name === 'talking_head_static' || meta.name === 'dolly_in_bust') {
+    const iqrs = perFrame
+      .map((r) => Object.values(r.subjects)[0]?.iqr)
+      .filter((v) => v !== null && v !== undefined);
+    if (iqrs.length) {
+      gate('subjectRoundnessSpreadPx', median(iqrs), true, 'info (intra-subject disparity IQR)');
+    }
+  }
+
   // Transitions
   if (checks.transitions) {
     const blacks = perFrame.filter((r) => r.fm.transition === 'black');
@@ -548,11 +689,11 @@ function analyzeVideo(meta, captured, sourceFrames) {
       frame: r.frameIdx,
       scene: r.fm.scene,
       transition: r.fm.transition ?? '',
-      bgDisp: r.bg?.median ?? null,
+      bgDisp: r.bg?.median !== null && r.bg?.median !== undefined ? Number(r.bg.median.toFixed(1)) : null,
       subjects: Object.entries(r.subjects)
-        .map(([id, s]) => `${id}:${s.median ?? 'n/a'}(${s.n})`)
+        .map(([id, s]) => `${id}:${s.median !== null ? s.median.toFixed(1) : 'n/a'}(${s.n})`)
         .join(' '),
-      text: r.text ? `${r.text.median}±${r.text.std.toFixed(2)}` : '',
+      text: r.text ? `${r.text.median.toFixed(1)}±${r.text.std.toFixed(2)}` : '',
     })),
   };
 }
@@ -869,25 +1010,45 @@ async function run() {
           `(() => { const v = document.getElementById('eval-target');
             return { t: v.currentTime, ended: v.ended }; })()`,
         );
-        const idx = clamp(Math.floor(tv.t * meta.fps + 0.02), 0, meta.frames.length - 1);
-        if (idx > lastIdx) {
-          await sleep(160);
-          await evalJs(`document.getElementById('eval-target').pause()`);
-          const statusBefore = (await inspect()).overlay?.status ?? '';
-          await sleep(250);
-          for (let k = 0; k < 12; k++) {
-            const s = (await inspect()).overlay?.status ?? '';
-            if (s !== statusBefore) break;
+        const nextIdx = lastIdx + 1;
+        const readyToPause =
+          nextIdx < meta.frames.length && (tv.ended || tv.t >= (nextIdx + 0.22) / meta.fps);
+        if (readyToPause) {
+          const paused = await evalJs(
+            `(() => { const v = document.getElementById('eval-target');
+              v.pause();
+              return { t: v.currentTime, ended: v.ended }; })()`,
+          );
+          const idx = clamp(Math.floor(paused.t * meta.fps), 0, meta.frames.length - 1);
+          if (idx > lastIdx) {
+            let lastS = (await inspect()).overlay?.status ?? '';
+            let changed = false;
+            const pauseT0 = Date.now();
+            let lastChangeAt = pauseT0;
+            while (Date.now() - pauseT0 < 3200) {
+              await sleep(150);
+              const s = (await inspect()).overlay?.status ?? '';
+              if (s && s !== lastS) {
+                lastS = s;
+                changed = true;
+                lastChangeAt = Date.now();
+              }
+              if (
+                (changed && Date.now() - lastChangeAt >= 750) ||
+                (!changed && Date.now() - pauseT0 >= 1400)
+              ) {
+                break;
+              }
+            }
             await sleep(150);
-          }
-          await sleep(250);
-          const png = await capture((await inspect()).overlay.canvasId);
-          if (SAVE_DIR)
-            fs.writeFileSync(path.join(SAVE_DIR, `${meta.name}_f${String(idx).padStart(2, '0')}.png`), png);
-          captured.push({ frameIdx: idx, img: decodePngRgba(png) });
-          lastIdx = idx;
-          if (idx < meta.frames.length - 1 && !tv.ended) {
-            await evalJs(`document.getElementById('eval-target').play()`, true);
+            const png = await capture((await inspect()).overlay.canvasId);
+            if (SAVE_DIR)
+              fs.writeFileSync(path.join(SAVE_DIR, `${meta.name}_f${String(idx).padStart(2, '0')}.png`), png);
+            captured.push({ frameIdx: idx, img: decodePngRgba(png) });
+            lastIdx = idx;
+            if (idx < meta.frames.length - 1 && !paused.ended) {
+              await evalJs(`document.getElementById('eval-target').play()`, true);
+            }
           }
         }
         if (tv.ended) break;

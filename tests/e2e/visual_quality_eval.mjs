@@ -546,11 +546,31 @@ async function run() {
       );
     }
 
-    async function orbitCanvas(canvasId, dxPx) {
+    async function orbitCanvas(canvasId, dxPx, resetCenterFirst = false) {
+      const waitRaf = (count) =>
+        cdp.send(
+          'Runtime.evaluate',
+          {
+            expression:
+              `new Promise((r) => { let n = ${count}; const t = setTimeout(r, 10000); ` +
+              'const f = () => { if (--n <= 0) { clearTimeout(t); r(); } else requestAnimationFrame(f); }; ' +
+              'requestAnimationFrame(f); })',
+            awaitPromise: true,
+          },
+          sessionId,
+        );
       const box = await cdp.send('DOM.getBoxModel', { nodeId: canvasId }, sessionId);
       const q = box.model.content;
       const cx = (q[0] + q[4]) / 2;
       const cy = (q[1] + q[5]) / 2;
+      if (resetCenterFirst) {
+        await cdp.send(
+          'Input.dispatchMouseEvent',
+          { type: 'mouseMoved', x: cx, y: cy, buttons: 0 },
+          sessionId,
+        );
+        await waitRaf(24);
+      }
       await cdp.send(
         'Input.dispatchMouseEvent',
         { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 },
@@ -569,14 +589,13 @@ async function run() {
           },
           sessionId,
         );
-        await sleep(30);
       }
       await cdp.send(
         'Input.dispatchMouseEvent',
         { type: 'mouseReleased', x: cx + dxPx, y: cy, button: 'left', clickCount: 1 },
         sessionId,
       );
-      await sleep(300);
+      await waitRaf(28);
     }
 
     async function captureCanvas(canvasId, saveName) {
@@ -631,12 +650,12 @@ async function run() {
     await sleep(300);
     const portraitSbsGpu = await captureCanvas(ovPortrait.canvasId, '06_portrait_sbs_sr_gpu.png');
 
-    // Switch back to parallax and orbit left & right (+160px / -160px) to expose real disocclusion
+    // Switch back to parallax and orbit right & left (+50px / -40px from center) to expose real disocclusion
     await setVal(ovPortrait.previewId, 'parallax', 'change');
     await sleep(300);
-    await orbitCanvas(ovPortrait.canvasId, 160);
+    await orbitCanvas(ovPortrait.canvasId, 50, true);
     const portraitOrbitR = await captureCanvas(ovPortrait.canvasId, '03_portrait_orbit_right.png');
-    await orbitCanvas(ovPortrait.canvasId, -320);
+    await orbitCanvas(ovPortrait.canvasId, -40, true);
     const portraitOrbitL = await captureCanvas(ovPortrait.canvasId, '04_portrait_orbit_left.png');
 
     // Export 2x zoomed crops of right/left orbit sleeves and BOTH Left & Right SBS eyes
@@ -942,31 +961,57 @@ async function run() {
         sessionId,
       );
       const { t, ended } = timeRes.result.value;
-      const frameIdx = clamp(Math.floor(t * videoMeta.fps + 0.02), 0, totalFrames - 1);
+      const nextIdx = lastCapturedFrameIdx + 1;
+      const readyToPause = nextIdx < totalFrames && (ended || t >= (nextIdx + 0.22) / videoMeta.fps);
 
-      if (frameIdx > lastCapturedFrameIdx) {
-        // Let live playback run ~250ms into this 1.78s frame window (0.07s video time — never
-        // crossing the next 0.5s frame/scene-cut boundary!), pause strictly inside this frame,
-        // wait ~450ms for the in-flight WASM depth of THIS exact frame to settle, then snapshot.
-        await sleep(250);
-        await cdp.send(
+      if (readyToPause) {
+        const pausedRes = await cdp.send(
           'Runtime.evaluate',
-          { expression: `document.getElementById('eval-target').pause()` },
+          {
+            expression: `(() => {
+              const v = document.getElementById('eval-target');
+              v.pause();
+              return { t: v.currentTime, ended: v.ended };
+            })()`,
+            returnByValue: true,
+          },
           sessionId,
         );
-        await sleep(450);
-        const sbsFrame = await captureCanvas(
-          ovVideo.canvasId,
-          `video_frame_${String(frameIdx).padStart(2, '0')}_sbs.png`,
-        );
-        capturedFrames.push({ frameIdx, sbsFrame });
-        lastCapturedFrameIdx = frameIdx;
-        if (frameIdx < totalFrames - 1 && !ended) {
-          await cdp.send(
-            'Runtime.evaluate',
-            { expression: `document.getElementById('eval-target').play()`, awaitPromise: true },
-            sessionId,
+        const pausedT = pausedRes.result.value.t;
+        const pausedEnded = pausedRes.result.value.ended;
+        const frameIdx = clamp(Math.floor(pausedT * videoMeta.fps), 0, totalFrames - 1);
+        if (frameIdx > lastCapturedFrameIdx) {
+          let lastS = (await inspect()).overlay?.status ?? '';
+          let changed = false;
+          const pauseT0 = Date.now();
+          let lastChangeAt = pauseT0;
+          while (Date.now() - pauseT0 < 2800) {
+            await sleep(150);
+            const s = (await inspect()).overlay?.status ?? '';
+            if (s && s !== lastS) {
+              lastS = s;
+              changed = true;
+              lastChangeAt = Date.now();
+            }
+            if ((changed && Date.now() - lastChangeAt >= 650) || (!changed && Date.now() - pauseT0 >= 1200)) {
+              break;
+            }
+          }
+          await sleep(150);
+          const curOv = (await inspect()).overlay ?? ovVideo;
+          const sbsFrame = await captureCanvas(
+            curOv.canvasId,
+            `video_frame_${String(frameIdx).padStart(2, '0')}_sbs.png`,
           );
+          capturedFrames.push({ frameIdx, sbsFrame });
+          lastCapturedFrameIdx = frameIdx;
+          if (frameIdx < totalFrames - 1 && !pausedEnded) {
+            await cdp.send(
+              'Runtime.evaluate',
+              { expression: `document.getElementById('eval-target').play()`, awaitPromise: true },
+              sessionId,
+            );
+          }
         }
       }
 
@@ -976,7 +1021,7 @@ async function run() {
       await sleep(50);
     }
 
-    await clickNode(ovVideo.exitId);
+    await clickNode((await inspect()).overlay?.exitId ?? ovVideo.exitId);
     await sleep(250);
 
     // =========================================================================
@@ -1237,11 +1282,16 @@ async function run() {
         upscale480pPsnrOffVsHdDb: upscale480pVsHd.psnrOffVsHdDb,
         upscale480pPsnrGpuVsHdDb: upscale480pVsHd.psnrGpuVsHdDb,
         upscale480pPsnrDeltaVsHdDb: upscale480pVsHd.psnrDeltaVsHdDb,
+        upscale480pSsimOffVsHd: upscale480pVsHd.ssimOffVsHd,
+        upscale480pSsimGpuVsHd: upscale480pVsHd.ssimGpuVsHd,
+        upscale480pSsimDeltaVsHd: upscale480pVsHd.ssimDeltaVsHd,
         upscale480pHdEdgeCorrDelta: upscale480pVsHd.hdEdgeCorrDelta,
         portraitStereoVerticalP95Px: portraitStereoAlign.verticalDisparityP95Px,
         portraitBinocularRivalryMae: portraitStereoAlign.binocularRivalryMae,
+        portraitBinocularSsim: portraitStereoAlign.binocularSsim,
         archStereoVerticalP95Px: archStereoAlign.verticalDisparityP95Px,
         archBinocularRivalryMae: archStereoAlign.binocularRivalryMae,
+        archBinocularSsim: archStereoAlign.binocularSsim,
         portraitDisoccDarkBleedFrac: Math.max(portraitDisoccR.darkBleedFrac, portraitDisoccL.darkBleedFrac),
         portraitDisoccRightBandStepP90: portraitDisoccR.p90BandStepLuma,
         portraitSbsLeftScore: portraitAliasSbsGpu.leftEyeScore,
@@ -1350,25 +1400,32 @@ async function run() {
     assert(
       upscale480pVsHd.psnrGpuVsHdDb >= 24.0 &&
         upscale480pVsHd.psnrDeltaVsHdDb >= -0.25 &&
-        upscale480pVsHd.hdEdgeCorrDelta >= 0.0,
+        upscale480pVsHd.hdEdgeCorrDelta >= 0.0 &&
+        upscale480pVsHd.ssimGpuVsHd >= 0.85 &&
+        upscale480pVsHd.ssimDeltaVsHd >= -0.01,
       `480p -> HD live ground-truth fidelity failed (psnrGpu=${upscale480pVsHd.psnrGpuVsHdDb}dB, ` +
-        `delta=${upscale480pVsHd.psnrDeltaVsHdDb}dB, edgeCorrDelta=${upscale480pVsHd.hdEdgeCorrDelta})`,
+        `delta=${upscale480pVsHd.psnrDeltaVsHdDb}dB, ssimGpu=${upscale480pVsHd.ssimGpuVsHd}, ` +
+        `edgeCorrDelta=${upscale480pVsHd.hdEdgeCorrDelta})`,
     );
     assert(
       portraitStereoAlign.matchedProbes >= 6 &&
         portraitStereoAlign.verticalDisparityP95Px <= 1.0 &&
-        portraitStereoAlign.binocularRivalryMae < 12.0,
+        portraitStereoAlign.binocularRivalryMae < 12.0 &&
+        portraitStereoAlign.binocularSsim >= 0.8,
       `Portrait 2D stereo alignment/rivalry failed (matches=${portraitStereoAlign.matchedProbes}, ` +
         `p95|dy|=${portraitStereoAlign.verticalDisparityP95Px}px, ` +
-        `rivalryMae=${portraitStereoAlign.binocularRivalryMae})`,
+        `rivalryMae=${portraitStereoAlign.binocularRivalryMae}, ` +
+        `ssim=${portraitStereoAlign.binocularSsim})`,
     );
     assert(
       archStereoAlign.matchedProbes >= 8 &&
         archStereoAlign.verticalDisparityP95Px <= 1.0 &&
-        archStereoAlign.binocularRivalryMae < 12.0,
+        archStereoAlign.binocularRivalryMae < 12.0 &&
+        archStereoAlign.binocularSsim >= 0.8,
       `Architecture 2D stereo alignment/rivalry failed (matches=${archStereoAlign.matchedProbes}, ` +
         `p95|dy|=${archStereoAlign.verticalDisparityP95Px}px, ` +
-        `rivalryMae=${archStereoAlign.binocularRivalryMae})`,
+        `rivalryMae=${archStereoAlign.binocularRivalryMae}, ` +
+        `ssim=${archStereoAlign.binocularSsim})`,
     );
     assert(
       portraitDisoccR.stripWidthPx >= 15 &&

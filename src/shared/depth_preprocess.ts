@@ -1276,6 +1276,7 @@ export function normalizeDepthMap(
   let medNorm = curMedNorm;
   let iqrNorm = curIqrNorm;
   let rgbMeanDiff = 0;
+  let visualConfirmsSameShot = false;
   let shapeLutReadyForCur = false;
   if (useEma && motionAdaptive && prevState) {
     const prevSmoothedCheck = prevState.smoothed;
@@ -1336,16 +1337,15 @@ export function normalizeDepthMap(
     const lumaDiff = !rgbStats && prevLuma && curLuma ? computeLumaSceneDiff(curLuma, prevLuma) : 0;
     const visualDiff = rgbStats ? rgbStats.meanDiff : lumaDiff;
     const visualChangedFrac = rgbStats ? rgbStats.changedFrac : 0;
-    // When full 3-channel RGB confirms >=72% of the active frame is the same static shot,
-    // a fast person/occluder crossing must NOT trigger a violent 1-frame scene-cut slam.
-    const visualConfirmsSameShot = Boolean(
-      rgbStats && rgbStats.meanDiff < 0.06 && rgbStats.changedFrac < 0.28,
-    );
+    // When full 3-channel RGB confirms >=75% of the active frame is the same static shot,
+    // a fast person/occluder crossing must NOT trigger a violent 1-frame scene-cut slam
+    // or disable affine background anchoring.
+    visualConfirmsSameShot = Boolean(rgbStats && rgbStats.meanDiff < 0.095 && rgbStats.changedFrac < 0.25);
     if (
       (!visualConfirmsSameShot && sceneDiff > 0.22) ||
-      visualDiff > 0.14 ||
+      visualDiff > 0.18 ||
       visualChangedFrac > 0.52 ||
-      (visualDiff > 0.085 && sceneDiff > 0.11)
+      (!visualConfirmsSameShot && visualDiff > 0.16 && sceneDiff > 0.14)
     ) {
       useEma = false;
       sceneCut = true;
@@ -1359,6 +1359,7 @@ export function normalizeDepthMap(
         let sumX = 0;
         let sumY = 0;
         let sumXX = 0;
+        let sumYY = 0;
         let sumXY = 0;
         if (hasBars && actW > 0 && actH > 0) {
           const alignStep = Math.max(1, Math.round(Math.sqrt((actW * actH) / 256)));
@@ -1378,6 +1379,7 @@ export function normalizeDepthMap(
                   sumX += xCur;
                   sumY += yPrev;
                   sumXX += xCur * xCur;
+                  sumYY += yPrev * yPrev;
                   sumXY += xCur * yPrev;
                   nStatic++;
                 }
@@ -1398,6 +1400,7 @@ export function normalizeDepthMap(
                 sumX += xCur;
                 sumY += yPrev;
                 sumXX += xCur * xCur;
+                sumYY += yPrev * yPrev;
                 sumXY += xCur * yPrev;
                 nStatic++;
               }
@@ -1408,9 +1411,11 @@ export function normalizeDepthMap(
           const meanX = sumX / nStatic;
           const meanY = sumY / nStatic;
           const varX = sumXX / nStatic - meanX * meanX;
+          const varY = sumYY / nStatic - meanY * meanY;
           const covXY = sumXY / nStatic - meanX * meanY;
-          if (varX > curRange * curRange * 0.0005 && covXY > 0) {
-            const s = covXY / varX;
+          const r2 = varX > 1e-9 && varY > 1e-9 ? (covXY * covXY) / (varX * varY) : 0;
+          if (varX > curRange * curRange * 0.0005 && varY > 1e-4 && covXY > 0 && r2 > 0.36) {
+            const s = Math.sqrt(varY / varX);
             const b = meanY - s * meanX;
             const alignedLo = -b / s;
             const alignedHi = (1 - b) / s;
@@ -1424,8 +1429,9 @@ export function normalizeDepthMap(
               // Anchor lo strongly to static background, and smoothly open hi toward curHi when
               // foreground approaches/enters so faces keep full 3D volume without background slam.
               lo = alignedLo * 0.8 + curLo * 0.2;
-              const hiExpand = curHi > alignedHi ? 0.25 : 0.2;
-              hi = alignedHi * (1 - hiExpand) + curHi * hiExpand;
+              const clampedAlignedHi = Math.min(alignedHi, curLo + curRange * 1.08);
+              const hiExpand = curHi > clampedAlignedHi ? 0.25 : 0.2;
+              hi = clampedAlignedHi * (1 - hiExpand) + curHi * hiExpand;
               if (hi <= lo + 1e-4) {
                 lo = curLo;
                 hi = curHi;
@@ -1434,7 +1440,12 @@ export function normalizeDepthMap(
           }
         }
       }
-      const shapeAlpha = visualDiff > 0.045 ? 0.42 : sceneDiff < 0.055 ? 0.04 : 0.1;
+      const shapeAlpha =
+        !visualConfirmsSameShot && visualDiff > 0.045
+          ? 0.42
+          : visualConfirmsSameShot || sceneDiff < 0.055
+            ? 0.05
+            : 0.1;
       medNorm =
         prevState.medNorm !== undefined
           ? prevState.medNorm + (curMedNorm - prevState.medNorm) * shapeAlpha
@@ -1556,7 +1567,9 @@ export function normalizeDepthMap(
             } else {
               alpha = Math.min(0.62, emaAlpha + (delta - 0.045) * 1.4);
             }
-            if (rgbDelta >= 7) {
+            if (visualConfirmsSameShot && rgbDelta <= 4 && depthDrop < 0.19 && alpha > mildAlpha) {
+              alpha = mildAlpha;
+            } else if (rgbDelta >= 7) {
               const motionAlpha = 0.68 + ((rgbDelta - 7) / 6) * 0.32;
               if (motionAlpha > alpha) alpha = motionAlpha;
             }

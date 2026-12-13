@@ -32,21 +32,21 @@ describe('computeAnchorFromViewerTransform', () => {
 });
 
 describe('computeComfortableScreenSize', () => {
-  it('computes calm 68°x48° VR cinema screens across aspect ratios and clamps to narrow HMD FOV', () => {
+  it('computes 78°x54° VR cinema screens across aspect ratios and clamps to narrow HMD FOV', () => {
     const dist = 2.7;
     const widescreen = computeComfortableScreenSize(16 / 9, dist);
     const fovH16 = (2 * Math.atan(widescreen.width / (2 * dist)) * 180) / Math.PI;
     const fovV16 = (2 * Math.atan(widescreen.height / (2 * dist)) * 180) / Math.PI;
-    expect(fovH16).toBeCloseTo(68, 0);
-    expect(fovV16).toBeCloseTo(41.6, 0);
+    expect(fovH16).toBeCloseTo(78, 0);
+    expect(fovV16).toBeCloseTo(49, 0);
     expect(widescreen.width / widescreen.height).toBeCloseTo(16 / 9, 2);
 
     const wide = computeComfortableScreenSize(21 / 9, dist);
-    expect((2 * Math.atan(wide.width / (2 * dist)) * 180) / Math.PI).toBeCloseTo(68, 0);
+    expect((2 * Math.atan(wide.width / (2 * dist)) * 180) / Math.PI).toBeCloseTo(78, 0);
     expect(wide.width / wide.height).toBeCloseTo(21 / 9, 2);
 
     const portrait = computeComfortableScreenSize(9 / 16, dist);
-    expect((2 * Math.atan(portrait.height / (2 * dist)) * 180) / Math.PI).toBeCloseTo(48, 0);
+    expect((2 * Math.atan(portrait.height / (2 * dist)) * 180) / Math.PI).toBeCloseTo(54, 0);
     expect(portrait.width / portrait.height).toBeCloseTo(9 / 16, 2);
 
     // Narrow 68° binocular-overlap HMD projection matrix clamps width cleanly inside FOV
@@ -57,7 +57,7 @@ describe('computeComfortableScreenSize', () => {
     expect(bounds).not.toBeNull();
     const clamped = computeComfortableScreenSize(16 / 9, dist, bounds);
     expect(clamped.width).toBeLessThan(widescreen.width);
-    expect((2 * Math.atan(clamped.width / (2 * dist)) * 180) / Math.PI).toBeLessThan(68);
+    expect((2 * Math.atan(clamped.width / (2 * dist)) * 180) / Math.PI).toBeLessThan(78);
   });
 });
 
@@ -243,7 +243,7 @@ describe('depth presets and XR effective depth scaling', () => {
     const screenBottomTan = (screen16.height * 0.5 + 0.04) / 2.0;
     const dockTopTan = -(vidDock2m.y + vidDock2m.height * 0.5) / Math.abs(vidDock2m.z);
     expect(dockTopTan).toBeGreaterThanOrEqual(screenBottomTan - 0.035);
-    expect(dockTopTan).toBeLessThanOrEqual(0.44);
+    expect(dockTopTan).toBeLessThanOrEqual(0.5);
 
     const videoPanels = buildXrControlPanels(2.8, true);
     expect(videoPanels).toHaveLength(15);

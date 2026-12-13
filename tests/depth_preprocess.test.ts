@@ -369,6 +369,71 @@ describe('RGB-guided temporal EMA, scene cuts, and 16-bit depth packing', () => 
     expect(r2.nextState.smoothed[8 * w + 4]).toBeCloseTo(0.0, 5);
   });
 
+  it('anchors static bg and clears wake under crossing subjects (~18% changedFrac)', () => {
+    const w = 32;
+    const h = 16;
+    const n = w * h;
+    const rgb1 = new Uint8Array(n * 3);
+    const rgb2 = new Uint8Array(n * 3);
+    const depth1 = new Float32Array(n);
+    const depth2 = new Float32Array(n);
+
+    // Textured static background gradient so affine variance is non-zero.
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const bgVal = 40 + y * 5 + (x % 4) * 3;
+        rgb1[i * 3] = bgVal;
+        rgb1[i * 3 + 1] = bgVal + 10;
+        rgb1[i * 3 + 2] = bgVal + 20;
+        rgb2[i * 3] = bgVal;
+        rgb2[i * 3 + 1] = bgVal + 10;
+        rgb2[i * 3 + 2] = bgVal + 20;
+        const bgDepth = 10 + (y / (h - 1)) * 20;
+        depth1[i] = bgDepth;
+        depth2[i] = bgDepth * 1.4 + 25;
+      }
+    }
+
+    // ~16% moving foreground blocks (6*7=42 px leaving + 6*7=42 px entering)
+    // with ~110px maxCh RGB shift so frame meanDiff ~ 0.07 and changedFrac ~ 0.16.
+    for (let y = 4; y < 11; y++) {
+      for (let x = 6; x < 12; x++) {
+        const i = y * w + x;
+        rgb1[i * 3] = 175;
+        rgb1[i * 3 + 1] = 45;
+        rgb1[i * 3 + 2] = 45;
+        depth1[i] = 95;
+      }
+      for (let x = 13; x < 19; x++) {
+        const i = y * w + x;
+        rgb2[i * 3] = 45;
+        rgb2[i * 3 + 1] = 175;
+        rgb2[i * 3 + 2] = 175;
+        depth2[i] = 95 * 1.4 + 25;
+      }
+    }
+
+    const r1 = normalizeDepthMap(depth1, w, h, null, 0.24, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      rgb: rgb1,
+    });
+    const r2 = normalizeDepthMap(depth2, w, h, r1.nextState, 0.24, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      rgb: rgb2,
+    });
+    expect(r2.sceneCut).toBe(false);
+    // Static background pixels stay tightly anchored despite global raw depth shift.
+    const bgIdx = 2 * w + 25;
+    expect(Math.abs(r2.nextState.smoothed[bgIdx] - r1.nextState.smoothed[bgIdx])).toBeLessThan(0.06);
+    // Freshly vacated wake pixel (8, 7) snaps cleanly near its true background row depth.
+    const wakeIdx = 7 * w + 8;
+    const sameRowBgIdx = 7 * w + 25;
+    expect(Math.abs(r2.nextState.smoothed[wakeIdx] - r2.nextState.smoothed[sameRowBgIdx])).toBeLessThan(0.08);
+  });
+
   it('adapts depth shaping curve between narrow-IQR landscapes and bimodal portraits', () => {
     const w = 16;
     const h = 16;

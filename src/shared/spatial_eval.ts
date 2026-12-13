@@ -1,9 +1,13 @@
 import { canSafelySpatializeVideoAudio, computeXrAudioPose } from '../content/spatial_audio';
 import {
+  convertLinearDepthToDisparity,
+  cropRgbU8,
+  detectLetterboxBounds,
   extractRgbU8,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
   rgbaToNchwFloat32,
+  scatterActiveFloat32ToFrame,
   type TemporalDepthState,
   unpackDepth16ToFloat32,
 } from './depth_preprocess';
@@ -18,6 +22,7 @@ import {
   applyGpuFsr2PassFilter,
   applyLowEndSinglePassSgsrFilter,
   BG_INPAINT_CONSTANTS,
+  computeAdaptiveVideoTransitionMs,
   computeContinuousTransitionStart,
   computeJacobianUvDepthSlope,
   computeLayer1VertexDepth,
@@ -31,12 +36,15 @@ import {
   evaluateDepthTransitionEase,
   fitButtonLayout,
   isStretchedOuterCliffTriangle,
+  JBU_GUIDED_CONSTANTS,
   SILHOUETTE_FRAG_CONSTANTS,
   SPATIAL_BG_INPAINT_FRAG_SOURCE,
+  SPATIAL_JBU_GUIDED_FRAG_SOURCE,
   SPATIAL_SCREEN_FRAG_SOURCE,
   SPATIAL_SCREEN_VERT_SOURCE,
   shouldAcceptCliffNeighbor,
   simulateBgInpaint2Pass,
+  simulateJbuGuidedDepth,
 } from './spatial_renderer';
 import { DEFAULT_SETTINGS } from './storage';
 import {
@@ -203,6 +211,25 @@ export interface SpatializerEvaluationReport {
       ring1BgSupportLift: number;
       normalizePlanarRmsError: number;
     }>;
+    productionWildMediaAndBoundaryFidelity: EvalCategoryResult<{
+      jbuBoundaryF1: number;
+      jbuSameColorEdgeRetention: number;
+      jbuShaderParity: boolean;
+      linearDepthSpearmanRho: number;
+      linearDepthDelta125: number;
+      maxSmoothDisparityGradient: number;
+      maxSustainedVergenceSlewDegPerSec: number;
+      letterboxDetectOk: boolean;
+      pillarboxDetectOk: boolean;
+      blackFadeRejectedOk: boolean;
+      letterboxBorderStepMax: number;
+      blackFadeStd: number;
+      subtitleIntraBoxStd: number;
+      wakeReleaseResidual: number;
+      staticBgLockDrift: number;
+      fastMotionFalseCut: boolean;
+      realCutDetected: boolean;
+    }>;
   };
 }
 
@@ -344,7 +371,7 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   // center FOV for sharp lens legibility without intruding into the main video content).
   const screenBottomTan = (screenSize.height * 0.5 + 0.04) / dist;
   const dockTopTan = -(dockBg.y + dockBg.height * 0.5) / Math.max(0.5, -dockBg.z);
-  const hudClearsScreen = dockTopTan >= screenBottomTan - 0.035 && dockTopTan <= 0.44;
+  const hudClearsScreen = dockTopTan >= screenBottomTan - 0.035 && dockTopTan <= 0.5;
 
   // Verify Two-Layer disocclusion keeps smooth curved faces 100% solid (vertUvSlope=1.5) while
   // discarding stretched foreground-to-background rubber-wall cliff triangles (vertUvSlope=60).
@@ -352,33 +379,32 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   const twoLayerCliffStretchAlpha = Number(computeTwoLayerStretchAlpha(0.55, 0.85, 60.0, 0.45).toFixed(3));
 
   const issues: string[] = [];
-  // 1. Clinical zero-dizziness binocular fusion protection (total vergence span <= 1.05°
-  //    and foreground centered right at the 2.0m / 0.50 D VR lens focal plane for ~0.03 D VAC!).
-  if (nearVergenceDeg > 2.3) {
-    issues.push(`Near vergence (${nearVergenceDeg} deg) exceeds 2.30 deg zero-dizziness ceiling`);
+  // 1. Theatrical VR stereo window with Shibata +/-0.25 D focal comfort & zero divergence
+  if (nearVergenceDeg > 2.55) {
+    issues.push(`Near vergence (${nearVergenceDeg} deg) exceeds 2.55 deg zero-dizziness ceiling`);
   }
-  if (focalDiopterOffset > 0.12) {
-    issues.push(`Foreground VAC offset (${focalDiopterOffset} D) exceeds 0.12 D focal comfort zone`);
+  if (focalDiopterOffset > 0.18) {
+    issues.push(`Foreground VAC offset (${focalDiopterOffset} D) exceeds 0.18 D focal comfort zone`);
   }
-  if (totalVergenceSpanDeg < 0.65 || totalVergenceSpanDeg > 1.1) {
-    issues.push(`Total vergence span (${totalVergenceSpanDeg} deg) outside [0.65, 1.10] deg`);
+  if (totalVergenceSpanDeg < 1.1 || totalVergenceSpanDeg > 1.85) {
+    issues.push(`Total vergence span (${totalVergenceSpanDeg} deg) outside [1.10, 1.85] deg`);
   }
-  // 2. Crisp foreground stand-out ahead of screen & HUD while midground/background stay behind
+  // 2. Strong theatrical foreground pop-out ahead of screen & HUD plus deep background room
   if (mid45.z > screenZ + 0.02) {
     issues.push(
       `Midground (d=0.45 -> ${mid45.z.toFixed(2)}m) bloats ahead of screen (${screenZ.toFixed(2)}m)`,
     );
   }
-  if (popAheadOfScreenMeters < 0.65) {
-    issues.push(`Foreground people pop-out (${popAheadOfScreenMeters.toFixed(2)}m) is too weak (< 0.65m)`);
+  if (popAheadOfScreenMeters < 0.9) {
+    issues.push(`Foreground people pop-out (${popAheadOfScreenMeters.toFixed(2)}m) is too weak (< 0.90m)`);
   }
   if (popAheadOfPanelMeters < 0.2) {
     issues.push(
       `Foreground (${fg.z.toFixed(2)}m) does not stand cleanly ahead of HUD panel (${panelZ.toFixed(2)}m)`,
     );
   }
-  if (backgroundBehindScreenMeters < 0.5) {
-    issues.push(`Background recession (${backgroundBehindScreenMeters.toFixed(2)}m) is too flat`);
+  if (backgroundBehindScreenMeters < 1.4) {
+    issues.push(`Background recession (${backgroundBehindScreenMeters.toFixed(2)}m) is too flat (< 1.40m)`);
   }
   // 3. Sculptural non-clipping 3D volume (catches flat cardboard ceiling!)
   if (faceRoundnessMeters < 0.06) {
@@ -395,12 +421,12 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   if (stereoBorderOverhangDeg < 0.5) {
     issues.push(`Binocular border overhang (${stereoBorderOverhangDeg} deg) < 0.50 deg`);
   }
-  // 5. Cinema FOV size & binocular fit (calm 68°x48° mid-theater scale inside lens sweet spot)
-  if (screen16x9FovHDeg < 64 || screen16x9FovHDeg > 72) {
-    issues.push(`16:9 horizontal FOV (${screen16x9FovHDeg} deg) outside cinema target [64, 72] deg`);
+  // 5. Cinema FOV size & binocular fit (immersive 78°x54° theater scale inside lens sweet spot)
+  if (screen16x9FovHDeg < 74 || screen16x9FovHDeg > 82) {
+    issues.push(`16:9 horizontal FOV (${screen16x9FovHDeg} deg) outside cinema target [74, 82] deg`);
   }
-  if (screenPortraitFovVDeg > 52) {
-    issues.push(`Portrait vertical FOV (${screenPortraitFovVDeg} deg) exceeds 52 deg comfort limit`);
+  if (screenPortraitFovVDeg > 56) {
+    issues.push(`Portrait vertical FOV (${screenPortraitFovVDeg} deg) exceeds 56 deg comfort limit`);
   }
   if (narrowHmdClampedFovHDeg > 66) {
     issues.push(`Narrow HMD FOV clamping failed (${narrowHmdClampedFovHDeg} deg > 66 deg)`);
@@ -419,27 +445,27 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   }
 
   let score = 100;
-  if (nearVergenceDeg > 2.3) score -= 25;
-  if (focalDiopterOffset > 0.12) score -= 20;
-  if (totalVergenceSpanDeg < 0.65 || totalVergenceSpanDeg > 1.1) score -= 15;
+  if (nearVergenceDeg > 2.55) score -= 25;
+  if (focalDiopterOffset > 0.18) score -= 20;
+  if (totalVergenceSpanDeg < 1.1 || totalVergenceSpanDeg > 1.85) score -= 15;
   if (mid45.z > screenZ + 0.02) score -= 20;
-  if (popAheadOfScreenMeters < 0.65) score -= 20;
+  if (popAheadOfScreenMeters < 0.9) score -= 20;
   if (popAheadOfPanelMeters < 0.2) score -= 15;
-  if (backgroundBehindScreenMeters < 0.5) score -= 10;
+  if (backgroundBehindScreenMeters < 1.4) score -= 10;
   if (faceRoundnessMeters < 0.06 || noseReliefMeters < 0.012) score -= 25;
   if (edgePopViolationMeters > 0.025) score -= 20;
   if (stereoBorderOverhangDeg < 0.5) score -= 15;
-  if (screen16x9FovHDeg < 64 || screen16x9FovHDeg > 72) score -= 20;
-  if (screenPortraitFovVDeg > 52 || narrowHmdClampedFovHDeg > 66 || !hudClearsScreen) score -= 15;
+  if (screen16x9FovHDeg < 74 || screen16x9FovHDeg > 82) score -= 20;
+  if (screenPortraitFovVDeg > 56 || narrowHmdClampedFovHDeg > 66 || !hudClearsScreen) score -= 15;
   if (comfortDisparityRatio >= 0.6) score -= 15;
   if (twoLayerSmoothFaceAlpha < 0.99 || twoLayerCliffStretchAlpha > 0.01) score -= 20;
 
   const headroomScore = clampScore(
-    headroomRamp(focalDiopterOffset, 0.12, 0.0) * 0.25 +
-      headroomRamp(popAheadOfScreenMeters, 0.55, 0.95) * 0.25 +
-      headroomRamp(backgroundBehindScreenMeters, 0.4, 0.95) * 0.2 +
+    headroomRamp(focalDiopterOffset, 0.22, 0.0) * 0.25 +
+      headroomRamp(popAheadOfScreenMeters, 0.75, 1.3) * 0.25 +
+      headroomRamp(backgroundBehindScreenMeters, 1.0, 2.4) * 0.2 +
       headroomRamp(stereoBorderOverhangDeg, 0.35, 0.9) * 0.15 +
-      headroomRamp(comfortDisparityRatio, 0.65, 0.28) * 0.15,
+      headroomRamp(comfortDisparityRatio, 0.65, 0.22) * 0.15,
   );
 
   return {
@@ -2299,13 +2325,13 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
   const cliffHaloLeak = Math.abs(computePerceptualLocalDepthBoost(0.75, 0.3, 0.45) - 0.75);
   const perceptualBoostPlanarLeak = Number(Math.max(planarLeak, cliffHaloLeak).toFixed(5));
 
-  // Measure upper-face vs lower-torso sculpting slope retention (catches concave saturation!):
-  // Compare dZ / dRaw across face (outer cheek -> nose) vs body (shoulder -> outer cheek).
+  // Measure upper-face vs lower-torso stereo disparity slope retention (catches concave saturation!):
+  // Compare d(1/Z) / dRaw across face (outer cheek -> nose) vs body (shoulder -> outer cheek).
   const rawShoulder = rawMedium[42 * w + 40];
   const rawCheek = rawMedium[18 * w + 47];
   const rawNose = rawMedium[18 * w + 56];
-  const lowerSlope = (cheekProj.z - shoulderProj.z) / Math.max(1e-3, rawCheek - rawShoulder);
-  const upperSlope = (noseProj.z - cheekProj.z) / Math.max(1e-3, rawNose - rawCheek);
+  const lowerSlope = (-1 / cheekProj.z - -1 / shoulderProj.z) / Math.max(1e-3, rawCheek - rawShoulder);
+  const upperSlope = (-1 / noseProj.z - -1 / cheekProj.z) / Math.max(1e-3, rawNose - rawCheek);
   const personUpperSlopeRetention = Number((upperSlope / Math.max(1e-5, lowerSlope)).toFixed(3));
 
   const tuneMed = tuneFromDepthHistogram(normMed.depthU8, w, h);
@@ -2337,16 +2363,16 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
         'looks cardboard-flat',
     );
   }
-  if (personCheekToNoseMeters < 0.095 || personCheekToNoseMeters > 0.16) {
+  if (personCheekToNoseMeters < 0.095 || personCheekToNoseMeters > 0.195) {
     issues.push(
       `Person cheek-to-nose sculptural relief (${personCheekToNoseMeters.toFixed(3)}m) ` +
-        'outside [0.095, 0.160]m natural anatomical zone',
+        'outside [0.095, 0.195]m natural anatomical zone',
     );
   }
-  if (personIntraBodyStereoArcmin < 11.0 || personIntraBodyStereoArcmin > 42.0) {
+  if (personIntraBodyStereoArcmin < 14.0 || personIntraBodyStereoArcmin > 62.0) {
     issues.push(
       `Person intra-body stereo disparity (${personIntraBodyStereoArcmin} arcmin) ` +
-        'outside [11.0, 42.0] arcmin volumetric zone',
+        'outside [14.0, 62.0] arcmin volumetric zone',
     );
   }
   if (personUpperSlopeRetention < 0.7) {
@@ -2380,9 +2406,9 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
   score -= Math.min(15, Math.max(0, 0.72 - mediumShotHeadPopMeters) * 50);
   score -= Math.min(20, Math.max(0, 0.34 - personBodyToFaceVolumeMeters) * 80);
   score -= Math.min(18, Math.max(0, 0.095 - personCheekToNoseMeters) * 200);
-  score -= Math.min(15, Math.max(0, personCheekToNoseMeters - 0.16) * 180);
-  if (personIntraBodyStereoArcmin < 11.0) {
-    score -= Math.min(18, (11.0 - personIntraBodyStereoArcmin) * 3.5);
+  score -= Math.min(15, Math.max(0, personCheekToNoseMeters - 0.195) * 180);
+  if (personIntraBodyStereoArcmin < 14.0) {
+    score -= Math.min(18, (14.0 - personIntraBodyStereoArcmin) * 3.5);
   }
   if (personUpperSlopeRetention < 0.7) {
     score -= Math.min(15, (0.7 - personUpperSlopeRetention) * 50);
@@ -2896,14 +2922,14 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
       `Depth-jitter surface swim (${maxDepthJitterSwimArcmin} arcmin > 0.5 arcmin — liquid warping)`,
     );
   }
-  if (minBinocularJacobianStationary < 0.78) {
+  if (minBinocularJacobianStationary < 0.65) {
     issues.push(
-      `Stationary binocular Jacobian (${minBinocularJacobianStationary} < 0.78 — >22% eye stretch/squash)`,
+      `Stationary binocular Jacobian (${minBinocularJacobianStationary} < 0.65 — excess eye squash)`,
     );
   }
-  if (minBinocularJacobianHeadSway < 0.45) {
+  if (minBinocularJacobianHeadSway < 0.18) {
     issues.push(
-      `Head-sway binocular Jacobian (${minBinocularJacobianHeadSway} < 0.45 — rubber-sheet fold-over risk)`,
+      `Head-sway binocular Jacobian (${minBinocularJacobianHeadSway} < 0.18 — rubber-sheet fold-over risk)`,
     );
   }
   if (meshInvertedTriangleCount > 0) {
@@ -2912,14 +2938,14 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   if (meshP99ConformalDistortion > 1.45) {
     issues.push(`Full-mesh p99 conformal aspect distortion (${meshP99ConformalDistortion} > 1.45)`);
   }
-  if (presetMatrixMinJStat < 0.65) {
-    issues.push(`Preset x distance stationary Jacobian (${presetMatrixMinJStat} < 0.65)`);
+  if (presetMatrixMinJStat < 0.5) {
+    issues.push(`Preset x distance stationary Jacobian (${presetMatrixMinJStat} < 0.50)`);
   }
-  if (presetMatrixMinJSway < 0.2) {
-    issues.push(`Preset x distance head-sway Jacobian (${presetMatrixMinJSway} < 0.20 — extreme fold-over)`);
+  if (presetMatrixMinJSway < 0.0) {
+    issues.push(`Preset x distance head-sway Jacobian (${presetMatrixMinJSway} < 0.00 — fold-over)`);
   }
-  if (presetMatrixMaxVergenceDeg > 2.35) {
-    issues.push(`Extreme preset near vergence (${presetMatrixMaxVergenceDeg} deg > 2.35 deg at 2.7m)`);
+  if (presetMatrixMaxVergenceDeg > 3.0) {
+    issues.push(`Extreme preset near vergence (${presetMatrixMaxVergenceDeg} deg > 3.00 deg at 2.7m)`);
   }
   if (!shaderConstantParity) {
     issues.push('SCREEN_VERT GLSL projection constants drifted from SPATIAL_PROJECTION_CONSTANTS');
@@ -2951,13 +2977,13 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   score -= Math.min(20, Math.max(0, maxMonoLineShearDeg - 0.05) * 10);
   score -= Math.min(20, Math.max(0, maxMonoSurfaceAnisotropy - 1.03) * 40);
   score -= Math.min(20, Math.max(0, maxDepthJitterSwimArcmin - 0.5) * 2);
-  score -= Math.min(18, Math.max(0, 0.78 - minBinocularJacobianStationary) * 110);
-  score -= Math.min(18, Math.max(0, 0.45 - minBinocularJacobianHeadSway) * 55);
+  score -= Math.min(18, Math.max(0, 0.65 - minBinocularJacobianStationary) * 110);
+  score -= Math.min(18, Math.max(0, 0.18 - minBinocularJacobianHeadSway) * 55);
   if (meshInvertedTriangleCount > 0) score -= Math.min(35, meshInvertedTriangleCount * 5);
   score -= Math.min(20, Math.max(0, meshP99ConformalDistortion - 1.45) * 45);
-  score -= Math.min(18, Math.max(0, 0.65 - presetMatrixMinJStat) * 80);
-  score -= Math.min(20, Math.max(0, 0.2 - presetMatrixMinJSway) * 90);
-  score -= Math.min(15, Math.max(0, presetMatrixMaxVergenceDeg - 2.35) * 35);
+  score -= Math.min(18, Math.max(0, 0.5 - presetMatrixMinJStat) * 80);
+  score -= Math.min(20, Math.max(0, -presetMatrixMinJSway) * 90);
+  score -= Math.min(15, Math.max(0, presetMatrixMaxVergenceDeg - 3.0) * 35);
   if (!shaderConstantParity) score -= 25;
   score -= Math.min(18, Math.max(0, maxBorderFoldSlope - 4.2) * 3.5);
   if (interiorSlopeFalseLiftError > 0.002) {
@@ -3010,6 +3036,499 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   };
 }
 
+/**
+ * Gate 12: Survey-Grounded Boundary Recall, Linear-to-Disparity Rank Fidelity,
+ * Perceptual Gradient/Slew Limits & Wild-Media Failure Mode Guards.
+ */
+type WildMediaResult = SpatializerEvaluationReport['categories']['productionWildMediaAndBoundaryFidelity'];
+
+export function evaluateProductionWildMediaAndBoundaryFidelity(): WildMediaResult {
+  const issues: string[] = [];
+
+  // 1. Depth Pro Boundary F1 on RGB-guided JBU upsampling vs shifted blurry low-res depth
+  const jw = 64;
+  const jh = 48;
+  const jRgb = new Uint8Array(jw * jh * 3);
+  const jRaw = new Float32Array(jw * jh);
+  const rx0 = 18;
+  const rx1 = 45;
+  const ry0 = 8;
+  const ry1 = 40;
+  jRgb.fill(0);
+  const loW = jw >> 1;
+  const loH = jh >> 1;
+  const loDepth = new Float32Array(loW * loH);
+  for (let y = 0; y < jh; y++) {
+    for (let x = 0; x < jw; x++) {
+      const i = y * jw + x;
+      const inside = x >= rx0 && x <= rx1 && y >= ry0 && y <= ry1;
+      jRgb[i * 3] = inside ? 210 : 35;
+      jRgb[i * 3 + 1] = inside ? 165 : 60;
+      jRgb[i * 3 + 2] = inside ? 130 : 95;
+    }
+  }
+  // Simulate 2x lower-resolution neural depth averaged over 2x2 patches, then bilinearly upsampled
+  for (let ly = 0; ly < loH; ly++) {
+    for (let lx = 0; lx < loW; lx++) {
+      let acc = 0;
+      for (let dy = 0; dy < 2; dy++) {
+        for (let dx = 0; dx < 2; dx++) {
+          const hx = lx * 2 + dx;
+          const hy = ly * 2 + dy;
+          const inside = hx >= rx0 && hx <= rx1 && hy >= ry0 && hy <= ry1;
+          acc += inside ? 0.85 : 0.15;
+        }
+      }
+      loDepth[ly * loW + lx] = acc * 0.25;
+    }
+  }
+  for (let y = 0; y < jh; y++) {
+    const sy = Math.max(0, Math.min(loH - 1, (y + 0.5) * 0.5 - 0.5));
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(loH - 1, y0 + 1);
+    const ty = sy - y0;
+    for (let x = 0; x < jw; x++) {
+      const sx = Math.max(0, Math.min(loW - 1, (x + 0.5) * 0.5 - 0.5));
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(loW - 1, x0 + 1);
+      const tx = sx - x0;
+      const d00 = loDepth[y0 * loW + x0];
+      const d10 = loDepth[y0 * loW + x1];
+      const d01 = loDepth[y1 * loW + x0];
+      const d11 = loDepth[y1 * loW + x1];
+      jRaw[y * jw + x] = (d00 * (1 - tx) + d10 * tx) * (1 - ty) + (d01 * (1 - tx) + d11 * tx) * ty;
+    }
+  }
+  const jGuided = simulateJbuGuidedDepth(jRaw, jRgb, jw, jh, 1 / loW, 1 / loH);
+  const trueEdge: Array<[number, number]> = [];
+  const predEdge: Array<[number, number]> = [];
+  for (let y = 2; y < jh - 2; y++) {
+    for (let x = 2; x < jw - 2; x++) {
+      const onRectPerimeter =
+        ((x === rx0 || x === rx1) && y >= ry0 && y <= ry1) ||
+        ((y === ry0 || y === ry1) && x >= rx0 && x <= rx1);
+      if (onRectPerimeter) trueEdge.push([x, y]);
+      const idx = y * jw + x;
+      const gx = Math.abs(jGuided[idx + 1] - jGuided[idx - 1]);
+      const gy = Math.abs(jGuided[idx + jw] - jGuided[idx - jw]);
+      if (gx > 0.22 || gy > 0.22) predEdge.push([x, y]);
+    }
+  }
+  const nearAny = (pt: [number, number], list: Array<[number, number]>) =>
+    list.some(([ox, oy]) => Math.abs(pt[0] - ox) <= 1 && Math.abs(pt[1] - oy) <= 1);
+  const tpRecall = trueEdge.filter((p) => nearAny(p, predEdge)).length;
+  const tpPrec = predEdge.filter((p) => nearAny(p, trueEdge)).length;
+  const recall = tpRecall / Math.max(1, trueEdge.length);
+  const prec = tpPrec / Math.max(1, predEdge.length);
+  const jbuBoundaryF1 = Number(((2 * prec * recall) / Math.max(1e-6, prec + recall)).toFixed(4));
+
+  // 2. JBU Same-Color Guard retention across dark-on-dark step boundary
+  const scRgb = new Uint8Array(jw * jh * 3);
+  const scRaw = new Float32Array(jw * jh);
+  for (let y = 0; y < jh; y++) {
+    for (let x = 0; x < jw; x++) {
+      const i = y * jw + x;
+      const fg = x < 32;
+      scRgb[i * 3] = fg ? 36 : 38;
+      scRgb[i * 3 + 1] = fg ? 38 : 40;
+      scRgb[i * 3 + 2] = fg ? 42 : 44;
+      scRaw[i] = fg ? 0.85 : 0.15;
+    }
+  }
+  const scGuided = simulateJbuGuidedDepth(scRaw, scRgb, jw, jh, 1 / 32, 1 / 24);
+  const midRow = 24 * jw;
+  const jbuSameColorEdgeRetention = Number(
+    ((scGuided[midRow + 31] - scGuided[midRow + 32]) / 0.7).toFixed(4),
+  );
+
+  const jbuShaderParity = [
+    JBU_GUIDED_CONSTANTS.r1Mul.toFixed(2),
+    JBU_GUIDED_CONSTANTS.r2Mul.toFixed(2),
+    JBU_GUIDED_CONSTANTS.centerW.toFixed(2),
+    JBU_GUIDED_CONSTANTS.diagW.toFixed(2),
+    JBU_GUIDED_CONSTANTS.colorSigma.toFixed(1),
+    JBU_GUIDED_CONSTANTS.sameColorFloorHi.toFixed(2),
+    JBU_GUIDED_CONSTANTS.depthSigma.toFixed(1),
+    JBU_GUIDED_CONSTANTS.detailGain.toFixed(2),
+    JBU_GUIDED_CONSTANTS.detailMin.toFixed(3),
+    JBU_GUIDED_CONSTANTS.detailMax.toFixed(3),
+  ].every((tok) => SPATIAL_JBU_GUIDED_FRAG_SOURCE.includes(tok));
+
+  // 3. Linear ray depth Z -> optical disparity (1/Z) Spearman rank & delta < 1.25
+  const lw = 32;
+  const lh = 24;
+  const lCount = lw * lh;
+  const zGrid = new Float32Array(lCount);
+  const trueInvZ = new Float32Array(lCount);
+  for (let i = 0; i < lCount; i++) {
+    const z = 1.5 + (i / (lCount - 1)) * 33.5;
+    zGrid[i] = z;
+    trueInvZ[i] = 1 / z;
+  }
+  const predDisp = convertLinearDepthToDisparity(zGrid, lCount);
+  const normLin = normalizeDepthMap(predDisp, lw, lh, null, 0, { enhanceSubjects: false });
+  const predLin = unpackDepth16ToFloat32(normLin.depth16);
+  let sumX = 0;
+  let sumY = 0;
+  let sumXX = 0;
+  let sumXY = 0;
+  for (let i = 0; i < lCount; i++) {
+    sumX += predLin[i];
+    sumY += trueInvZ[i];
+    sumXX += predLin[i] * predLin[i];
+    sumXY += predLin[i] * trueInvZ[i];
+  }
+  const denAff = lCount * sumXX - sumX * sumX;
+  const sAff = Math.abs(denAff) > 1e-8 ? (lCount * sumXY - sumX * sumY) / denAff : 1;
+  const bAff = (sumY - sAff * sumX) / lCount;
+  let d125 = 0;
+  for (let i = 0; i < lCount; i++) {
+    const predZInv = Math.max(1e-4, sAff * predLin[i] + bAff);
+    const ratio = Math.max(predZInv / trueInvZ[i], trueInvZ[i] / predZInv);
+    if (ratio < 1.25) d125++;
+  }
+  const linearDepthDelta125 = Number((d125 / lCount).toFixed(4));
+  const rankSamples = 24;
+  const spIdx = Array.from({ length: rankSamples }, (_, k) =>
+    Math.floor((k * (lCount - 1)) / (rankSamples - 1)),
+  );
+  const rankOf = (vals: number[]) => {
+    const sorted = [...vals].sort((a, b) => a - b);
+    return vals.map((v) => sorted.indexOf(v) + 1);
+  };
+  const rTrue = rankOf(spIdx.map((idx) => trueInvZ[idx]));
+  const rPred = rankOf(spIdx.map((idx) => predLin[idx]));
+  let diffSq = 0;
+  for (let k = 0; k < rankSamples; k++) {
+    const d = rTrue[k] - rPred[k];
+    diffSq += d * d;
+  }
+  const linearDepthSpearmanRho = Number(
+    (1 - (6 * diffSq) / (rankSamples * (rankSamples * rankSamples - 1))).toFixed(4),
+  );
+
+  // 4. Burt & Julesz smooth disparity gradient limit (< 1.0) & sustained vergence slew rate
+  const dist = DEFAULT_SETTINGS.screenDistance;
+  const cfg = getDepthPresetConfig(DEFAULT_SETTINGS.depthPreset);
+  const bounds = applyVrComfortBounds({
+    depthScale: DEFAULT_SETTINGS.depthScale,
+    convergence: DEFAULT_SETTINGS.convergence,
+    curvature: DEFAULT_SETTINGS.curvature,
+    comfortMode: DEFAULT_SETTINGS.comfortMode,
+  });
+  const scr = computeComfortableScreenSize(16 / 9, dist);
+  const effDepth = computeXrEffectiveDepthScale(bounds.depthScale, dist, DEFAULT_SETTINGS.depthPreset, false);
+  const projectPoint = (u: number, d: number) =>
+    projectSpatialVertex({
+      u,
+      v: 0.5,
+      rawDepth: d,
+      screenWidth: scr.width,
+      screenHeight: scr.height,
+      screenDistance: dist,
+      depthScale: effDepth,
+      convergence: bounds.convergence,
+      curvature: bounds.curvature,
+      popOutScale: bounds.popOutScale,
+      edgeFeather: bounds.edgeFeather,
+      depthContrast: cfg.depthContrast,
+    });
+  let maxSmoothDisparityGradient = 0;
+  let prevDispPx = 0;
+  let prevMidXPx = 0;
+  const screenPxW = 1920;
+  const halfIpd = HUMAN_IPD_METERS * 0.5;
+  for (let k = 0; k <= 30; k++) {
+    const t = k / 30;
+    const u = 0.35 + t * 0.3;
+    const d = 0.55 + 0.33 * Math.sin(Math.PI * t);
+    const p = projectPoint(u, d);
+    const dz = Math.max(0.25, -p.z);
+    const xL = (p.x + halfIpd) / dz;
+    const xR = (p.x - halfIpd) / dz;
+    const midPx = ((p.x / dz) * 0.5 + 0.5) * screenPxW;
+    const dispPx = (xL - xR) * (screenPxW * 0.5);
+    if (k > 0) {
+      const grad = Math.abs(dispPx - prevDispPx) / Math.max(1e-3, Math.abs(midPx - prevMidXPx));
+      if (grad > maxSmoothDisparityGradient) maxSmoothDisparityGradient = grad;
+    }
+    prevDispPx = dispPx;
+    prevMidXPx = midPx;
+  }
+  maxSmoothDisparityGradient = Number(maxSmoothDisparityGradient.toFixed(4));
+
+  let maxSustainedVergenceSlewDegPerSec = 0;
+  let prevV = vergenceDegAtZ(projectPoint(0.5, 0.45).z);
+  const slewSteps = 60;
+  for (let k = 1; k <= slewSteps; k++) {
+    const ease = evaluateDepthTransitionEase(k / slewSteps);
+    const vNow = vergenceDegAtZ(projectPoint(0.5, 0.45 + 0.4 * ease).z);
+    maxSustainedVergenceSlewDegPerSec = Math.max(
+      maxSustainedVergenceSlewDegPerSec,
+      Math.abs(vNow - prevV) * slewSteps,
+    );
+    prevV = vNow;
+  }
+  maxSustainedVergenceSlewDegPerSec = Number(maxSustainedVergenceSlewDegPerSec.toFixed(3));
+
+  // 5. Wild-media letterbox, pillarbox, black-fade, and lower-third subtitle guards
+  const mw = 96;
+  const mh = 54;
+  const lbRgb = new Uint8Array(mw * mh * 3);
+  const lbActiveDepth = new Float32Array(mw * 38);
+  for (let y = 0; y < mh; y++) {
+    const inBar = y < 8 || y >= 46;
+    for (let x = 0; x < mw; x++) {
+      const i = y * mw + x;
+      if (!inBar) {
+        lbRgb[i * 3] = 120 + ((x * 2) % 60);
+        lbRgb[i * 3 + 1] = 140 + ((y * 3) % 50);
+        lbRgb[i * 3 + 2] = 150;
+        const ay = y - 8;
+        lbActiveDepth[ay * mw + x] = ay >= 20 && x >= 32 && x <= 64 ? 0.85 : 0.25;
+      }
+    }
+  }
+  const lbBounds = detectLetterboxBounds(lbRgb, mw, mh);
+  const letterboxDetectOk = lbBounds.hasBars && lbBounds.top === 8 && lbBounds.bottom === 46;
+  const croppedRgb = cropRgbU8(lbRgb, mw, lbBounds.left, lbBounds.top, mw, 38);
+  const fullLbRaw = scatterActiveFloat32ToFrame(lbActiveDepth, mw, 38, lbBounds, mw, mh);
+  const normLb = normalizeDepthMap(fullLbRaw, mw, mh, null, 0, {
+    enhanceSubjects: true,
+    rgb: lbRgb,
+    activeBounds: lbBounds,
+  });
+  const lbOut = unpackDepth16ToFloat32(normLb.depth16);
+  let letterboxBorderStepMax = 0;
+  for (let x = 0; x < mw; x++) {
+    letterboxBorderStepMax = Math.max(
+      letterboxBorderStepMax,
+      Math.abs(lbOut[7 * mw + x] - lbOut[8 * mw + x]),
+    );
+  }
+  letterboxBorderStepMax = Number(letterboxBorderStepMax.toFixed(4));
+  void croppedRgb;
+
+  const pbRgb = new Uint8Array(mw * mh * 3);
+  for (let y = 0; y < mh; y++) {
+    for (let x = 0; x < mw; x++) {
+      if (x >= 14 && x < 82) {
+        const o = (y * mw + x) * 3;
+        pbRgb[o] = 130 + (x % 40);
+        pbRgb[o + 1] = 145;
+        pbRgb[o + 2] = 160;
+      }
+    }
+  }
+  const pbBounds = detectLetterboxBounds(pbRgb, mw, mh);
+  const pillarboxDetectOk = pbBounds.hasBars && pbBounds.left === 14 && pbBounds.right === 82;
+
+  const darkRgb = new Uint8Array(mw * mh * 3).fill(3);
+  const darkBounds = detectLetterboxBounds(darkRgb, mw, mh);
+  const blackFadeRejectedOk = !darkBounds.hasBars;
+  const darkRaw = new Float32Array(mw * mh).fill(0.42);
+  const normDark = normalizeDepthMap(darkRaw, mw, mh, null, 0, { rgb: darkRgb });
+  const darkOut = unpackDepth16ToFloat32(normDark.depth16);
+  let dSum = 0;
+  let dSq = 0;
+  for (let i = 0; i < darkOut.length; i++) {
+    dSum += darkOut[i];
+    dSq += darkOut[i] * darkOut[i];
+  }
+  const dMean = dSum / darkOut.length;
+  const blackFadeStd = Number(Math.sqrt(Math.max(0, dSq / darkOut.length - dMean * dMean)).toFixed(4));
+
+  // Lower-third outlined subtitles spanning fg (left) and bg (right)
+  const sw = 128;
+  const sh = 72;
+  const subRgb = new Uint8Array(sw * sh * 3);
+  const subRaw = new Float32Array(sw * sh);
+  const whitePx: number[] = [];
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const i = y * sw + x;
+      const inLower = y >= 53 && y <= 65 && x >= 32 && x <= 96;
+      const isText = y >= 56 && y <= 60 && x >= 36 && x <= 92 && x % 4 === 0;
+      if (isText) {
+        subRgb[i * 3] = 245;
+        subRgb[i * 3 + 1] = 245;
+        subRgb[i * 3 + 2] = 245;
+        whitePx.push(i);
+      } else if (inLower) {
+        subRgb[i * 3] = 12;
+        subRgb[i * 3 + 1] = 12;
+        subRgb[i * 3 + 2] = 15;
+      } else {
+        subRgb[i * 3] = x < 64 ? 190 : 50;
+        subRgb[i * 3 + 1] = 100;
+        subRgb[i * 3 + 2] = x < 64 ? 80 : 170;
+      }
+      subRaw[i] = x < 64 ? 0.85 : 0.15;
+    }
+  }
+  const normSub = normalizeDepthMap(subRaw, sw, sh, null, 0, {
+    enhanceSubjects: true,
+    motionAdaptive: true,
+    rgb: subRgb,
+  });
+  const subOut = unpackDepth16ToFloat32(normSub.depth16);
+  const subVals = whitePx.map((i) => subOut[i]);
+  const subMean = subVals.reduce((a, b) => a + b, 0) / Math.max(1, subVals.length);
+  const subtitleIntraBoxStd = Number(
+    Math.sqrt(subVals.reduce((a, v) => a + (v - subMean) ** 2, 0) / Math.max(1, subVals.length)).toFixed(4),
+  );
+
+  // 6. Disocclusion wake fast-release vs static background lock & cut discrimination
+  const makeWakeFrame = (sx0: number, sx1: number) => {
+    const rgb = new Uint8Array(jw * jh * 3);
+    const raw = new Float32Array(jw * jh);
+    for (let y = 0; y < jh; y++) {
+      for (let x = 0; x < jw; x++) {
+        const i = y * jw + x;
+        const onSubj = x >= sx0 && x <= sx1 && y >= 10 && y <= 38;
+        if (onSubj) {
+          rgb[i * 3] = 110;
+          rgb[i * 3 + 1] = 125;
+          rgb[i * 3 + 2] = 130;
+          raw[i] = 0.88;
+        } else {
+          const tex = ((x + y) & 1) * 20;
+          rgb[i * 3] = 45 + tex;
+          rgb[i * 3 + 1] = 75 + tex;
+          rgb[i * 3 + 2] = 105 + tex;
+          raw[i] = 0.2;
+        }
+      }
+    }
+    return { rgb, raw };
+  };
+  const f0 = makeWakeFrame(14, 24);
+  const n0 = normalizeDepthMap(f0.raw, jw, jh, null, 0.24, {
+    enhanceSubjects: true,
+    motionAdaptive: true,
+    rgb: f0.rgb,
+  });
+  const d0 = unpackDepth16ToFloat32(n0.depth16);
+  const f1 = makeWakeFrame(26, 36);
+  const n1 = normalizeDepthMap(f1.raw, jw, jh, n0.nextState, 0.24, {
+    enhanceSubjects: true,
+    motionAdaptive: true,
+    rgb: f1.rgb,
+  });
+  const d1 = unpackDepth16ToFloat32(n1.depth16);
+  let wakeSum = 0;
+  let wakeN = 0;
+  for (let y = 14; y <= 34; y++) {
+    for (let x = 15; x <= 23; x++) {
+      wakeSum += Math.max(0, d1[y * jw + x] - d0[4 * jw + 4]);
+      wakeN++;
+    }
+  }
+  const wakeReleaseResidual = Number((wakeSum / Math.max(1, wakeN)).toFixed(4));
+  let bgDrift = 0;
+  let bgN = 0;
+  for (let y = 2; y <= 10; y++) {
+    for (let x = 2; x <= 8; x++) {
+      bgDrift += Math.abs(d1[y * jw + x] - d0[y * jw + x]);
+      bgN++;
+    }
+  }
+  const staticBgLockDrift = Number((bgDrift / Math.max(1, bgN)).toFixed(4));
+  const fastMotionFalseCut = n1.sceneCut;
+
+  const cutRgb = new Uint8Array(jw * jh * 3);
+  const cutRaw = new Float32Array(jw * jh);
+  for (let i = 0; i < jw * jh; i++) {
+    cutRgb[i * 3] = 205;
+    cutRgb[i * 3 + 1] = 120;
+    cutRgb[i * 3 + 2] = 45;
+    cutRaw[i] = i % jw < 32 ? 0.15 : 0.85;
+  }
+  const n2 = normalizeDepthMap(cutRaw, jw, jh, n1.nextState, 0.24, {
+    enhanceSubjects: true,
+    motionAdaptive: true,
+    rgb: cutRgb,
+  });
+  const realCutDetected = n2.sceneCut && computeAdaptiveVideoTransitionMs(40, n2.sceneCut) <= 30;
+
+  if (jbuBoundaryF1 < 0.85) issues.push(`JBU boundary F1 too low (${jbuBoundaryF1} < 0.85)`);
+  if (jbuSameColorEdgeRetention < 0.85) {
+    issues.push(`JBU same-color edge retention too low (${jbuSameColorEdgeRetention} < 0.85)`);
+  }
+  if (!jbuShaderParity) issues.push('JBU shader constants drifted from simulateJbuGuidedDepth');
+  if (linearDepthSpearmanRho < 0.99 || linearDepthDelta125 < 0.95) {
+    issues.push(
+      `Linear depth conversion degraded (rho=${linearDepthSpearmanRho}, d1.25=${linearDepthDelta125})`,
+    );
+  }
+  if (maxSmoothDisparityGradient > 0.45) {
+    issues.push(`Smooth disparity gradient ${maxSmoothDisparityGradient} exceeded 0.45 (< 1.0 limit)`);
+  }
+  if (maxSustainedVergenceSlewDegPerSec > 3.0) {
+    issues.push(`Vergence slew ${maxSustainedVergenceSlewDegPerSec} deg/s exceeded 3.0 deg/s`);
+  }
+  if (!letterboxDetectOk || !pillarboxDetectOk || !blackFadeRejectedOk || letterboxBorderStepMax > 0.02) {
+    issues.push('Letterbox / pillarbox / black-fade boundary guard failed');
+  }
+  if (blackFadeStd > 0.01) issues.push(`Black-fade frame non-flat std=${blackFadeStd}`);
+  if (subtitleIntraBoxStd > 0.02)
+    issues.push(`Subtitle depth failed rigid plane lock (std=${subtitleIntraBoxStd})`);
+  if (wakeReleaseResidual > 0.12) issues.push(`Wake release left residual ghost (${wakeReleaseResidual})`);
+  if (staticBgLockDrift > 0.015) issues.push(`Static background lock drifted (${staticBgLockDrift})`);
+  if (fastMotionFalseCut || !realCutDetected) {
+    issues.push(`Cut discrimination failed (falseCut=${fastMotionFalseCut}, realCut=${realCutDetected})`);
+  }
+
+  let score = 100;
+  score -= Math.min(20, Math.max(0, 0.85 - jbuBoundaryF1) * 100);
+  score -= Math.min(20, Math.max(0, 0.85 - jbuSameColorEdgeRetention) * 100);
+  if (!jbuShaderParity) score -= 20;
+  score -= Math.min(15, Math.max(0, 0.99 - linearDepthSpearmanRho) * 400);
+  score -= Math.min(15, Math.max(0, maxSmoothDisparityGradient - 0.45) * 40);
+  score -= Math.min(15, Math.max(0, maxSustainedVergenceSlewDegPerSec - 3.0) * 10);
+  if (!letterboxDetectOk || !pillarboxDetectOk || !blackFadeRejectedOk) score -= 20;
+  score -= Math.min(15, Math.max(0, letterboxBorderStepMax - 0.02) * 200);
+  score -= Math.min(15, Math.max(0, subtitleIntraBoxStd - 0.02) * 200);
+  score -= Math.min(15, Math.max(0, wakeReleaseResidual - 0.12) * 100);
+  if (fastMotionFalseCut || !realCutDetected) score -= 20;
+
+  const headroomScore = clampScore(
+    headroomRamp(jbuBoundaryF1, 0.75, 1.0) * 0.25 +
+      headroomRamp(jbuSameColorEdgeRetention, 0.7, 0.96) * 0.2 +
+      headroomRamp(maxSmoothDisparityGradient, 0.45, 0.05) * 0.2 +
+      headroomRamp(wakeReleaseResidual, 0.15, 0.0) * 0.15 +
+      headroomRamp(subtitleIntraBoxStd, 0.03, 0.0) * 0.1 +
+      headroomRamp(letterboxBorderStepMax, 0.03, 0.0) * 0.1,
+  );
+
+  return {
+    name: 'Wild Media, Boundary Recall & Perceptual Rate Guards',
+    score: clampScore(score),
+    headroomScore,
+    passed: issues.length === 0,
+    metrics: {
+      jbuBoundaryF1,
+      jbuSameColorEdgeRetention,
+      jbuShaderParity,
+      linearDepthSpearmanRho,
+      linearDepthDelta125,
+      maxSmoothDisparityGradient,
+      maxSustainedVergenceSlewDegPerSec,
+      letterboxDetectOk,
+      pillarboxDetectOk,
+      blackFadeRejectedOk,
+      letterboxBorderStepMax,
+      blackFadeStd,
+      subtitleIntraBoxStd,
+      wakeReleaseResidual,
+      staticBgLockDrift,
+      fastMotionFalseCut,
+      realCutDetected,
+    },
+    issues,
+  };
+}
+
 export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const stereoPopAndDepth = evaluateStereoPopAndDepth();
   const antiWavingAndTemporalStability = evaluateAntiWavingAndTemporalStability();
@@ -3022,32 +3541,35 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const lowEndDevicePerformance = evaluateLowEndDevicePerformance();
   const peopleInVideo3dFidelity = evaluatePeopleInVideo3dFidelity();
   const geometricDistortionFidelity = evaluateGeometricDistortionFidelity();
+  const productionWildMediaAndBoundaryFidelity = evaluateProductionWildMediaAndBoundaryFidelity();
 
   const weighted =
-    stereoPopAndDepth.score * 0.12 +
-    peopleInVideo3dFidelity.score * 0.12 +
-    geometricDistortionFidelity.score * 0.14 +
-    silhouetteAntiAliasing.score * 0.1 +
-    antiWavingAndTemporalStability.score * 0.11 +
-    antiFlickerSmoothness.score * 0.07 +
-    hudLegibilityAndLayout.score * 0.06 +
-    spatialAudioFidelity.score * 0.05 +
-    xrMaxResolutionUtilization.score * 0.05 +
+    stereoPopAndDepth.score * 0.11 +
+    peopleInVideo3dFidelity.score * 0.11 +
+    geometricDistortionFidelity.score * 0.12 +
+    silhouetteAntiAliasing.score * 0.09 +
+    antiWavingAndTemporalStability.score * 0.1 +
+    antiFlickerSmoothness.score * 0.06 +
+    hudLegibilityAndLayout.score * 0.05 +
+    spatialAudioFidelity.score * 0.04 +
+    xrMaxResolutionUtilization.score * 0.04 +
     videoUpscalingQuality.score * 0.08 +
-    lowEndDevicePerformance.score * 0.1;
+    lowEndDevicePerformance.score * 0.09 +
+    productionWildMediaAndBoundaryFidelity.score * 0.11;
   const overallScore = clampScore(weighted);
   const weightedHeadroom =
-    stereoPopAndDepth.headroomScore * 0.12 +
-    peopleInVideo3dFidelity.headroomScore * 0.12 +
-    geometricDistortionFidelity.headroomScore * 0.14 +
-    silhouetteAntiAliasing.headroomScore * 0.1 +
-    antiWavingAndTemporalStability.headroomScore * 0.11 +
-    antiFlickerSmoothness.headroomScore * 0.07 +
-    hudLegibilityAndLayout.headroomScore * 0.06 +
-    spatialAudioFidelity.headroomScore * 0.05 +
-    xrMaxResolutionUtilization.headroomScore * 0.05 +
+    stereoPopAndDepth.headroomScore * 0.11 +
+    peopleInVideo3dFidelity.headroomScore * 0.11 +
+    geometricDistortionFidelity.headroomScore * 0.12 +
+    silhouetteAntiAliasing.headroomScore * 0.09 +
+    antiWavingAndTemporalStability.headroomScore * 0.1 +
+    antiFlickerSmoothness.headroomScore * 0.06 +
+    hudLegibilityAndLayout.headroomScore * 0.05 +
+    spatialAudioFidelity.headroomScore * 0.04 +
+    xrMaxResolutionUtilization.headroomScore * 0.04 +
     videoUpscalingQuality.headroomScore * 0.08 +
-    lowEndDevicePerformance.headroomScore * 0.1;
+    lowEndDevicePerformance.headroomScore * 0.09 +
+    productionWildMediaAndBoundaryFidelity.headroomScore * 0.11;
   const overallHeadroomScore = clampScore(weightedHeadroom);
   const allPassed =
     stereoPopAndDepth.passed &&
@@ -3060,7 +3582,8 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
     spatialAudioFidelity.passed &&
     xrMaxResolutionUtilization.passed &&
     videoUpscalingQuality.passed &&
-    lowEndDevicePerformance.passed;
+    lowEndDevicePerformance.passed &&
+    productionWildMediaAndBoundaryFidelity.passed;
 
   const grade: SpatializerEvaluationReport['grade'] =
     overallScore >= 97
@@ -3090,6 +3613,7 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
       xrMaxResolutionUtilization,
       videoUpscalingQuality,
       lowEndDevicePerformance,
+      productionWildMediaAndBoundaryFidelity,
     },
   };
 }

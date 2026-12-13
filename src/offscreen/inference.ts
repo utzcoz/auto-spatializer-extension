@@ -149,7 +149,7 @@ function resolveEffectiveMaxDim(
   if (isVideo) {
     const capped = Math.min(requestedMaxDim, adaptiveWasmVideoMaxDim);
     const rounded = Math.round(capped / 14) * 14;
-    return Math.max(154, Math.min(224, rounded));
+    return Math.max(182, Math.min(224, rounded));
   }
   return Math.min(requestedMaxDim, 266);
 }
@@ -417,7 +417,12 @@ async function runDepthInference(
     try {
       const { session, backend, effectiveModelId } = await getSession(modelBaseUrl, modelId);
       activeBackend = backend;
-      effectiveMaxDim = resolveEffectiveMaxDim(maxDim, backend, isVideo);
+      const existingTemporal = isVideo ? temporalStates.get(sessionId) : null;
+      const sessionLockedDim =
+        existingTemporal && existingTemporal.width > 0 && existingTemporal.height > 0
+          ? Math.min(maxDim, Math.max(existingTemporal.width, existingTemporal.height))
+          : null;
+      effectiveMaxDim = sessionLockedDim ?? resolveEffectiveMaxDim(maxDim, backend, isVideo);
       const cacheKey = isVideo
         ? null
         : [effectiveModelId, backend, effectiveMaxDim, imageDataUrl.length, hashDataUrl(imageDataUrl)].join(
@@ -814,7 +819,7 @@ async function runDepthInference(
       }
 
       const inferenceMs = Math.round(performance.now() - t0);
-      if (isVideo && activeBackend === 'webgpu') {
+      if (isVideo && existingTemporal && activeBackend === 'webgpu') {
         // Keep WebGPU depth inference under ~60ms on standalone VR GPUs so compute dispatches
         // never starve the 90Hz WebXR render pass or trigger Motion Smoothing flicker.
         webgpuVideoMsWindow.push(inferenceMs);
@@ -834,7 +839,7 @@ async function runDepthInference(
             lastAdaptiveResizeAt = nowMs;
           }
         }
-      } else if (isVideo && activeBackend === 'wasm') {
+      } else if (isVideo && existingTemporal && activeBackend === 'wasm') {
         wasmVideoMsWindow.push(inferenceMs);
         if (wasmVideoMsWindow.length > 4) {
           wasmVideoMsWindow.shift();
@@ -842,8 +847,8 @@ async function runDepthInference(
         const nowMs = performance.now();
         if (wasmVideoMsWindow.length >= 4 && nowMs - lastAdaptiveResizeAt >= 10_000) {
           const avgMs = wasmVideoMsWindow.reduce((sum, v) => sum + v, 0) / wasmVideoMsWindow.length;
-          if (avgMs > 260 && adaptiveWasmVideoMaxDim > 154) {
-            adaptiveWasmVideoMaxDim = Math.max(154, adaptiveWasmVideoMaxDim - 14);
+          if (avgMs > 450 && adaptiveWasmVideoMaxDim > 182) {
+            adaptiveWasmVideoMaxDim = Math.max(182, adaptiveWasmVideoMaxDim - 14);
             wasmVideoMsWindow.length = 0;
             lastAdaptiveResizeAt = nowMs;
           } else if (avgMs < 90 && adaptiveWasmVideoMaxDim < 224) {

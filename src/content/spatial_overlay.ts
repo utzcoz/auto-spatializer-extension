@@ -1421,6 +1421,15 @@ export class SpatialOverlay {
       void this.runSingleDepthStep(maxDim, true);
     } else {
       this.pendingVideoDepthPump = true;
+      if (!this.inFlight && this.pendingDepthPumpTimer === null) {
+        const waitMs = Math.max(4, Math.ceil(minGapMs - elapsedSinceDone));
+        this.pendingDepthPumpTimer = window.setTimeout(() => {
+          this.pendingDepthPumpTimer = null;
+          if (!this.disposed && this.pendingVideoDepthPump) {
+            this.maybePumpLiveVideoDepth();
+          }
+        }, waitMs);
+      }
     }
   }
 

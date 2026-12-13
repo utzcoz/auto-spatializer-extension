@@ -751,6 +751,143 @@ export const BG_INPAINT_CONSTANTS = {
   pass1DiffMinAlpha: 0.85,
 } as const;
 
+export const JBU_GUIDED_CONSTANTS = {
+  r1Mul: 0.9,
+  r2Mul: 1.35,
+  centerW: 1.15,
+  diagW: 0.65,
+  colorSigma: 20.0,
+  sameColorFloorLo: 0.06,
+  sameColorFloorHi: 0.55,
+  sameColorWcLo: 0.7,
+  sameColorWcHi: 0.93,
+  sameColorDAbsHi: 0.28,
+  sameColorDAbsLo: 0.14,
+  depthSigma: 14.0,
+  cohSigma: 28.0,
+  cliffSafeLo: 0.14,
+  cliffSafeHi: 0.04,
+  fgGateLo: 0.42,
+  fgGateHi: 0.62,
+  detailGain: 0.62,
+  detailMin: -0.05,
+  detailMax: 0.075,
+} as const;
+
+/** Exact TypeScript mirror of `JBU_GUIDED_DEPTH_FRAG` using shared GLSL constants. */
+export function simulateJbuGuidedDepth(
+  rawDepth: Float32Array,
+  rgb: Uint8Array,
+  width: number,
+  height: number,
+  depthTexelX = 1 / width,
+  depthTexelY = 1 / height,
+): Float32Array {
+  const C = JBU_GUIDED_CONSTANTS;
+  const out = new Float32Array(width * height);
+  const ss = (e0: number, e1: number, x: number): number => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+  const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
+  const sampleD = (u: number, v: number): number => {
+    const fx = Math.max(0, Math.min(width - 1, clamp01(u) * width - 0.5));
+    const fy = Math.max(0, Math.min(height - 1, clamp01(v) * height - 0.5));
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = Math.min(width - 1, x0 + 1);
+    const y1 = Math.min(height - 1, y0 + 1);
+    const tx = fx - x0;
+    const ty = fy - y0;
+    const d00 = rawDepth[y0 * width + x0];
+    const d10 = rawDepth[y0 * width + x1];
+    const d01 = rawDepth[y1 * width + x0];
+    const d11 = rawDepth[y1 * width + x1];
+    return (d00 * (1 - tx) + d10 * tx) * (1 - ty) + (d01 * (1 - tx) + d11 * tx) * ty;
+  };
+  const sampleRgb = (u: number, v: number): [number, number, number] => {
+    const fx = Math.max(0, Math.min(width - 1, clamp01(u) * width - 0.5));
+    const fy = Math.max(0, Math.min(height - 1, clamp01(v) * height - 0.5));
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = Math.min(width - 1, x0 + 1);
+    const y1 = Math.min(height - 1, y0 + 1);
+    const tx = fx - x0;
+    const ty = fy - y0;
+    const i00 = (y0 * width + x0) * 3;
+    const i10 = (y0 * width + x1) * 3;
+    const i01 = (y1 * width + x0) * 3;
+    const i11 = (y1 * width + x1) * 3;
+    const inv = 1 / 255;
+    const ch = (k: number): number =>
+      ((rgb[i00 + k] * (1 - tx) + rgb[i10 + k] * tx) * (1 - ty) +
+        (rgb[i01 + k] * (1 - tx) + rgb[i11 + k] * tx) * ty) *
+      inv;
+    return [ch(0), ch(1), ch(2)];
+  };
+
+  const r1x = depthTexelX * C.r1Mul;
+  const r1y = depthTexelY * C.r1Mul;
+  const r2x = depthTexelX * C.r2Mul;
+  const r2y = depthTexelY * C.r2Mul;
+  const offsets: ReadonlyArray<readonly [number, number, number]> = [
+    [-r1x, 0, 1.0],
+    [r1x, 0, 1.0],
+    [0, -r1y, 1.0],
+    [0, r1y, 1.0],
+    [-r2x, -r2y, C.diagW],
+    [r2x, -r2y, C.diagW],
+    [-r2x, r2y, C.diagW],
+    [r2x, r2y, C.diagW],
+  ];
+
+  for (let y = 0; y < height; y++) {
+    const v = (y + 0.5) / height;
+    for (let x = 0; x < width; x++) {
+      const u = (x + 0.5) / width;
+      const dC = sampleD(u, v);
+      const [cr, cg, cb] = sampleRgb(u, v);
+      let sumD = dC * C.centerW;
+      let sumW = C.centerW;
+      let fgSmoothSum = dC;
+      let fgSmoothW = 1.0;
+      let maxDiff = 0.0;
+      for (const [ox, oy, sw] of offsets) {
+        const nu = clamp01(u + ox);
+        const nv = clamp01(v + oy);
+        const dn = sampleD(nu, nv);
+        const [nr, ng, nb] = sampleRgb(nu, nv);
+        const dr = nr - cr;
+        const dg = ng - cg;
+        const db = nb - cb;
+        const dAbs = Math.abs(dn - dC);
+        const wC = Math.exp(-(dr * dr + dg * dg + db * db) * C.colorSigma);
+        const sameColorFloor =
+          (C.sameColorFloorLo +
+            (C.sameColorFloorHi - C.sameColorFloorLo) * ss(C.sameColorWcLo, C.sameColorWcHi, wC)) *
+          ss(C.sameColorDAbsHi, C.sameColorDAbsLo, dAbs);
+        const wD = sameColorFloor + (1 - sameColorFloor) * Math.exp(-dAbs * C.depthSigma);
+        const w = sw * wC * wD;
+        sumD += dn * w;
+        sumW += w;
+        const wCoh = sw * Math.exp(-dAbs * C.cohSigma);
+        fgSmoothSum += dn * wCoh;
+        fgSmoothW += wCoh;
+        if (dAbs > maxDiff) maxDiff = dAbs;
+      }
+      let guidedDepth = sumD / Math.max(sumW, 1e-4);
+      const localFgMean = fgSmoothSum / Math.max(fgSmoothW, 1e-4);
+      const localDetail = guidedDepth - localFgMean;
+      const cliffSafe = ss(C.cliffSafeLo, C.cliffSafeHi, maxDiff);
+      const fgGate = ss(C.fgGateLo, C.fgGateHi, guidedDepth);
+      const boost = Math.max(C.detailMin, Math.min(C.detailMax, localDetail * C.detailGain));
+      guidedDepth = clamp01(guidedDepth + boost * cliffSafe * fgGate);
+      out[y * width + x] = guidedDepth;
+    }
+  }
+  return out;
+}
+
 /** Exact TS mirror of `SCREEN_FRAG`'s `evalFgMemberAlpha` using shared GLSL constants. */
 export function evalFgMemberAlphaTs(
   pixelDepth: number,
@@ -1101,7 +1238,10 @@ export function computePerceptualLocalDepthBoost(
   const cliffSafe = 1 - smoothstep01(0.04, 0.14, maxNbrDiff);
   const fgGate = smoothstep01(0.42, 0.62, centerDepth);
   const localDetail = centerDepth - coherentNeighborMean;
-  const clampedBoost = Math.max(-0.045, Math.min(0.06, localDetail * 0.45));
+  const clampedBoost = Math.max(
+    JBU_GUIDED_CONSTANTS.detailMin,
+    Math.min(JBU_GUIDED_CONSTANTS.detailMax, localDetail * JBU_GUIDED_CONSTANTS.detailGain),
+  );
   return Math.max(0, Math.min(1, centerDepth + clampedBoost * cliffSafe * fgGate));
 }
 
@@ -1557,7 +1697,7 @@ void main() {
   float cliffSafe = smoothstep(0.14, 0.04, maxDiff);
   float fgGate = smoothstep(0.42, 0.62, guidedDepth);
   guidedDepth = clamp(
-    guidedDepth + clamp(localDetail * 0.45, -0.045, 0.060) * cliffSafe * fgGate,
+    guidedDepth + clamp(localDetail * 0.62, -0.050, 0.075) * cliffSafe * fgGate,
     0.0,
     1.0
   );
@@ -1595,6 +1735,7 @@ void main() {
   outColor = vec4(guidedDepth, clamp(maxDiff, 0.0, 1.0), bgDepth, fgMask);
 }
 `;
+export const SPATIAL_JBU_GUIDED_FRAG_SOURCE = JBU_GUIDED_DEPTH_FRAG;
 
 // Pass B1 & B2: 2-Step Premultiplied First-Hit Ray-March + 9-Tap Smooth Diffusion.
 // Pass 0 marches 5 rays up to 18 texels at 512x288 (early-exiting on first clean background hit
@@ -6226,7 +6367,7 @@ export class SpatialRenderer {
       ? computeXrEffectiveDepthScale(bounds.depthScale, distance, this.depthPreset, this.comfortMode)
       : this.comfortMode
         ? bounds.depthScale * 0.65
-        : bounds.depthScale * 1.35;
+        : bounds.depthScale;
     const convergence = bounds.convergence;
     const curvature = bounds.curvature;
     const popOutScale = bounds.popOutScale;

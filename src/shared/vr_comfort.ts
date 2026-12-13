@@ -54,14 +54,14 @@ export const SPATIAL_PROJECTION_CONSTANTS = {
   edgeFeatherGuard: 0.001,
   bgFeatherScale: 0.25,
   bgFeatherMin: 0.005,
-  linearGain: 1.28,
+  linearGain: 1.44,
   comfortBgGain: 0.65,
-  maxPopDiopters: 0.5,
+  maxPopDiopters: 0.95,
   comfortMaxPopDiopters: 0.08,
-  maxRecessDiopters: 0.082,
+  maxRecessDiopters: 0.15,
   comfortMaxRecessDiopters: 0.075,
-  maxRecessInvZFrac: 0.34,
-  minInvZFrac: 0.52,
+  maxRecessInvZFrac: 0.46,
+  minInvZFrac: 0.46,
   minDepthMeters: 0.9,
   maxDepthContrast: 1.4,
 } as const;
@@ -90,45 +90,45 @@ export const DEPTH_PRESETS: Record<DepthPreset, DepthPresetConfig> = {
     id: 'cinema',
     label: 'Cinema 3D',
     shortLabel: 'CINEMA',
-    depthScale: 0.22,
-    convergence: 0.58,
+    depthScale: 0.28,
+    convergence: 0.55,
     curvature: 0.04,
     comfortMode: false,
-    xrDepthBoost: 1.55,
-    depthContrast: 1.1,
+    xrDepthBoost: 1.68,
+    depthContrast: 1.08,
   },
   portrait: {
     id: 'portrait',
     label: 'People / Portrait',
     shortLabel: 'PEOPLE',
-    depthScale: 0.29,
+    depthScale: 0.36,
     convergence: 0.445,
     curvature: 0.0,
     comfortMode: false,
-    xrDepthBoost: 1.68,
+    xrDepthBoost: 1.85,
     depthContrast: 1.0,
   },
   popout: {
     id: 'popout',
     label: 'Pop-Out',
     shortLabel: 'POP-OUT',
-    depthScale: 0.33,
-    convergence: 0.44,
+    depthScale: 0.39,
+    convergence: 0.43,
     curvature: 0.0,
     comfortMode: false,
-    xrDepthBoost: 1.8,
-    depthContrast: 1.05,
+    xrDepthBoost: 1.92,
+    depthContrast: 1.04,
   },
   extreme: {
     id: 'extreme',
     label: 'Extreme 3D',
     shortLabel: 'EXTREME',
-    depthScale: 0.37,
+    depthScale: 0.41,
     convergence: 0.41,
     curvature: 0.0,
     comfortMode: false,
-    xrDepthBoost: 1.92,
-    depthContrast: 1.08,
+    xrDepthBoost: 1.98,
+    depthContrast: 1.06,
   },
 };
 
@@ -220,9 +220,9 @@ export function buildXrControlPanels(distanceMeters: number, hasVideo: boolean):
   const z = -Number(absZ.toFixed(4));
   const scale = absZ / 1.68;
   const r = (v: number) => Number(v.toFixed(4));
-  // Dock top edge at tan(-20.8°) ≈ -0.38 * absZ (~7° higher than -27.5°, right at the 16:9
-  // bottom edge so controls sit comfortably inside the VR lens sweet spot without intruding).
-  const dockTopY = -absZ * 0.38;
+  // Dock top edge at -0.46 * absZ cleanly clears the enlarged 78°x54° cinema screen bottom
+  // edge while staying legible inside the lower lens sweet spot.
+  const dockTopY = -absZ * 0.46;
 
   if (!hasVideo) {
     const dockH = 0.36 * scale;
@@ -498,8 +498,8 @@ export interface FovTangentBounds {
 //   for 16:9) that feels spacious and uncrowded without pressing the surface into your face.
 // - 52° vertical FOV (tan(26°) = 0.48773): keeps 4:3, 1:1, and 9:16 portrait videos tall
 //   and cinematic while leaving generous vertical clearance above the HUD dock.
-export const DEFAULT_CINEMA_FOV_H_DEG = 68;
-export const DEFAULT_CINEMA_FOV_V_DEG = 48;
+export const DEFAULT_CINEMA_FOV_H_DEG = 78;
+export const DEFAULT_CINEMA_FOV_V_DEG = 54;
 const DEFAULT_MAX_TAN_HALF_H = Math.tan(((DEFAULT_CINEMA_FOV_H_DEG / 2) * Math.PI) / 180);
 const DEFAULT_MAX_TAN_HALF_V = Math.tan(((DEFAULT_CINEMA_FOV_V_DEG / 2) * Math.PI) / 180);
 
