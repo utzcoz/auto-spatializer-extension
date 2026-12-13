@@ -37,6 +37,7 @@ export const RENDER_TIER_PRESETS: Record<
     inpaintFboW: number;
     inpaintFboH: number;
     inpaintPasses: 1 | 2;
+    enableOpticalFlow: boolean;
     srPasses: 1 | 2;
     srMaxTargetW: number;
     srMaxTargetH: number;
@@ -44,20 +45,26 @@ export const RENDER_TIER_PRESETS: Record<
     rgssTaps: 4 | 8;
     layer0FastPath: boolean;
     layer1FastSr: boolean;
+    layer1SrTaps: 1 | 3 | 5;
+    xrViewportScale: number;
+    desktopMaxDpr: number;
+    jbuCrossfadeStepThresh: number;
+    preferDepth8: boolean;
     initialDepthMaxDim: number;
   }
 > = {
-  /** Low-end tier: 384x216 RGBA8 5-tap JBU, 1-pass inpaint, 1-pass fast SR, 1-pass Layer 1 (~0.54 MB). */
+  /** Low-end tier: 256x144 RGBA8 fast JBU, 1-pass inpaint, direct SR, no optical flow (~0.18 MB). */
   low: {
-    meshCols: 96,
-    meshRows: 54,
-    guidedFboW: 384,
-    guidedFboH: 216,
+    meshCols: 80,
+    meshRows: 45,
+    guidedFboW: 256,
+    guidedFboH: 144,
     guidedFormat: 'rgba8',
     jbuFastMode: true,
-    inpaintFboW: 192,
-    inpaintFboH: 108,
+    inpaintFboW: 128,
+    inpaintFboH: 72,
     inpaintPasses: 1,
+    enableOpticalFlow: false,
     srPasses: 1,
     srMaxTargetW: 1280,
     srMaxTargetH: 720,
@@ -65,27 +72,38 @@ export const RENDER_TIER_PRESETS: Record<
     rgssTaps: 4,
     layer0FastPath: true,
     layer1FastSr: true,
-    initialDepthMaxDim: 182,
+    layer1SrTaps: 1,
+    xrViewportScale: 0.75,
+    desktopMaxDpr: 1.0,
+    jbuCrossfadeStepThresh: 0.035,
+    preferDepth8: true,
+    initialDepthMaxDim: 168,
   },
-  /** Balanced mid-tier: 640x360 RGBA16F JBU, 320x180 2-pass inpaint, 1-pass SGSR, fast Layer 0 (~2.34 MB). */
+  /** Balanced mid-tier: 512x288 RGBA8 JBU, 256x144 1-pass inpaint, 3-tap SR, flow (~0.84 MB). */
   balanced: {
-    meshCols: 144,
-    meshRows: 81,
-    guidedFboW: 640,
-    guidedFboH: 360,
-    guidedFormat: 'rgba16f',
-    jbuFastMode: false,
-    inpaintFboW: 320,
-    inpaintFboH: 180,
-    inpaintPasses: 2,
+    meshCols: 128,
+    meshRows: 72,
+    guidedFboW: 512,
+    guidedFboH: 288,
+    guidedFormat: 'rgba8',
+    jbuFastMode: true,
+    inpaintFboW: 256,
+    inpaintFboH: 144,
+    inpaintPasses: 1,
+    enableOpticalFlow: true,
     srPasses: 1,
     srMaxTargetW: 1280,
     srMaxTargetH: 720,
     layer1Passes: 1,
     rgssTaps: 4,
     layer0FastPath: true,
-    layer1FastSr: false,
-    initialDepthMaxDim: 224,
+    layer1FastSr: true,
+    layer1SrTaps: 3,
+    xrViewportScale: 0.9,
+    desktopMaxDpr: 1.5,
+    jbuCrossfadeStepThresh: 0.02,
+    preferDepth8: false,
+    initialDepthMaxDim: 210,
   },
   /** High-tier desktop VR: 1024x576 RGBA16F JBU, 1080p EASU SR, 2-pass Layer 1, 8-tap RGSS. */
   high: {
@@ -98,6 +116,7 @@ export const RENDER_TIER_PRESETS: Record<
     inpaintFboW: 512,
     inpaintFboH: 288,
     inpaintPasses: 2,
+    enableOpticalFlow: true,
     srPasses: 2,
     srMaxTargetW: 1920,
     srMaxTargetH: 1080,
@@ -105,6 +124,11 @@ export const RENDER_TIER_PRESETS: Record<
     rgssTaps: 8,
     layer0FastPath: false,
     layer1FastSr: false,
+    layer1SrTaps: 5,
+    xrViewportScale: 1.0,
+    desktopMaxDpr: 2.0,
+    jbuCrossfadeStepThresh: 0.008,
+    preferDepth8: false,
     initialDepthMaxDim: 252,
   },
 } as const;
@@ -128,6 +152,7 @@ export const ROOFLINE_MODEL_CONSTANTS = {
   eyeSilhouetteRimFrac: 0.04,
   layer0FetchesPerPx: 4.5,
   layer0FastFetchesPerPx: 1.2,
+  layer1CoreDirectFetches: 2.0,
   layer1CoreFastSrFetches: 3.0,
   layer1CoreSinglePassFetches: 5.5,
   layer1CoreTwoPassFetches: 6.0,
@@ -245,6 +270,8 @@ export interface AdaptiveRenderTierConfig {
   inpaintFboH: number;
   /** 1 = single-pass combined directional inpaint FBO; 2 = two-pass ping-pong ray-march + diffusion. */
   inpaintPasses: 1 | 2;
+  /** False disables GPU coarse optical flow FBO allocations and passes on low-end GPUs. */
+  enableOpticalFlow: boolean;
   /** 1 = SGSR-inspired single-pass edge-directed upscaling (zero intermediate FBO write). */
   srPasses: 1 | 2;
   srMaxTargetW: number;
@@ -255,8 +282,18 @@ export interface AdaptiveRenderTierConfig {
   rgssTaps: 4 | 8;
   /** True uses direct bilinear sampling + inpaint mix on Layer 0 instead of 5-tap RCAS. */
   layer0FastPath: boolean;
-  /** True uses 3-tap diagonal anti-ringing sharpen on Layer 1 instead of 5-tap RCAS + EASU. */
+  /** True skips 5-tap RCAS + EASU on Layer 1 (uses 3-tap diagonal or 1-tap direct sample). */
   layer1FastSr: boolean;
+  /** Layer 1 color taps: 1 = direct mip-biased tap, 3 = 3-tap diagonal sharpen, 5 = full EASU+RCAS. */
+  layer1SrTaps: 1 | 3 | 5;
+  /** WebXR framebuffer viewport scale factor requested on XRView for fill-rate savings. */
+  xrViewportScale: number;
+  /** Upper devicePixelRatio clamp for desktop preview canvas. */
+  desktopMaxDpr: number;
+  /** Minimum depth crossfade delta before re-running guided JBU FBO pass. */
+  jbuCrossfadeStepThresh: number;
+  /** Prefer compact 8-bit depth maps for IPC/upload on low-end GPUs. */
+  preferDepth8: boolean;
   /** Initial WebGPU/WASM video depth long-edge dimension (multiple of 14). */
   initialDepthMaxDim: number;
 }
@@ -339,7 +376,9 @@ export function estimateRenderTierRoofline(
     (cfg.guidedFormat === 'rgba16f' ? R.rgba16fBytesPerPx : R.rgba8BytesPerPx);
   const inpaintBytes = cfg.inpaintFboW * cfg.inpaintFboH * R.rgba8BytesPerPx * cfg.inpaintPasses;
   const srBytes = cfg.srPasses === 2 ? cfg.srMaxTargetW * cfg.srMaxTargetH * R.rgba8BytesPerPx : 0;
-  const flowBytes = R.flowGridW * R.flowGridH * R.rgba8BytesPerPx * R.flowBufferCount;
+  const flowBytes = cfg.enableOpticalFlow
+    ? R.flowGridW * R.flowGridH * R.rgba8BytesPerPx * R.flowBufferCount
+    : 0;
   const offscreenVramMb = Number(
     ((guidedBytes + inpaintBytes + srBytes + flowBytes) / R.bytesPerMiB).toFixed(2),
   );
@@ -353,17 +392,20 @@ export function estimateRenderTierRoofline(
       ? R.inpaintSinglePassFetchesPerPx
       : R.inpaintFetchesPerPx * R.inpaintBufferCount);
   const srPass1Fetches = cfg.srPasses === 2 ? cfg.srMaxTargetW * cfg.srMaxTargetH * R.srPass1FetchesPerPx : 0;
-  // Dual-eye stereo screen draws covering R.eyeScreenFillFrac of eye pixels with R.eyeSilhouetteRimFrac rim
-  const screenPxBothEyes = eyeW * eyeH * 2 * R.eyeScreenFillFrac;
+  // Dual-eye stereo screen draws scaled by xrViewportScale^2 over active fill fraction
+  const vpScale = cfg.xrViewportScale;
+  const screenPxBothEyes = eyeW * eyeH * 2 * R.eyeScreenFillFrac * vpScale * vpScale;
   const layer0Fetches =
     screenPxBothEyes * (cfg.layer0FastPath ? R.layer0FastFetchesPerPx : R.layer0FetchesPerPx);
   const layer1CoreFetches =
     screenPxBothEyes *
-    (cfg.layer1FastSr
-      ? R.layer1CoreFastSrFetches
-      : cfg.srPasses === 1
-        ? R.layer1CoreSinglePassFetches
-        : R.layer1CoreTwoPassFetches);
+    (cfg.layer1SrTaps === 1
+      ? R.layer1CoreDirectFetches
+      : cfg.layer1SrTaps === 3
+        ? R.layer1CoreFastSrFetches
+        : cfg.srPasses === 1
+          ? R.layer1CoreSinglePassFetches
+          : R.layer1CoreTwoPassFetches);
   const layer1RimFetches =
     screenPxBothEyes * R.eyeSilhouetteRimFrac * (cfg.rgssTaps + R.rimBaseExtraFetches) * cfg.layer1Passes;
   const vertFetches =

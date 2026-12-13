@@ -143,6 +143,7 @@ export class SpatialOverlay {
   private xrResumeSecondTimer: number | null = null;
   private xrResumeCanPlayEl: HTMLVideoElement | null = null;
   private depthEpoch = 0;
+  private depthDecodeScratch: Uint8Array | null = null;
 
   constructor(
     target: FrameSourceInput,
@@ -1433,7 +1434,10 @@ export class SpatialOverlay {
     if (!this.inFlight && elapsedSinceDone >= minGapMs) {
       this.clearPendingDepthPump();
       this.lastDepthSentAt = now;
-      const maxDim = VIDEO_RESOLUTION_MAX_DIM[this.settings.videoResolution];
+      const userMaxDim = VIDEO_RESOLUTION_MAX_DIM[this.settings.videoResolution];
+      const renderState = this.renderer.getActiveRenderState();
+      const maxDim =
+        renderState.activeTier !== 'high' ? Math.min(userMaxDim, renderState.initialDepthMaxDim) : userMaxDim;
       void this.runSingleDepthStep(maxDim, true);
     } else {
       this.pendingVideoDepthPump = true;
@@ -1890,6 +1894,7 @@ export class SpatialOverlay {
       }
 
       const rtSpan = traceStart('AS:depth.requestRoundTrip', 'AutoSpatializer: Pipeline');
+      const preferDepth8 = isVideo && this.renderer.getActiveRenderState().preferDepth8;
       const result = (await chrome.runtime.sendMessage({
         type: 'ESTIMATE_DEPTH',
         payload: {
@@ -1903,6 +1908,7 @@ export class SpatialOverlay {
           isVideo,
           comfortMode: this.settings.comfortMode,
           temporalMultiFrame: this.settings.temporalMultiFrame,
+          preferDepth8,
         },
       })) as DepthEstimateResult;
       traceEnd(
@@ -1931,7 +1937,11 @@ export class SpatialOverlay {
         return;
       }
 
-      const depthBytes = base64ToUint8(result.depth16Base64 ?? result.depthBase64);
+      const prevScratch = this.depthDecodeScratch;
+      const depthBytes = base64ToUint8(result.depth16Base64 ?? result.depthBase64, prevScratch ?? undefined);
+      if (!prevScratch || depthBytes.buffer !== prevScratch.buffer) {
+        this.depthDecodeScratch = depthBytes;
+      }
       this.hasDepthResult = true;
       this.lastDepthInferenceMs = result.inferenceMs;
       this.stopStatusPolling();

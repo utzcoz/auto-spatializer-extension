@@ -11,6 +11,8 @@ import {
   normalizeDepthMap,
   preSharpenRgbaInPlace,
   preSharpenRgbInPlace,
+  preSharpenRgbToNchwFloat32,
+  preSharpenRgbToNchwUnitFloat32,
   resizeFloat32Bilinear,
   resizeRgbU8,
   rgbaToNchwFloat32,
@@ -69,15 +71,15 @@ import type {
 const INFERENCE_RESOLUTION_CONFIG = {
   /** ViT patch size multiple (Depth Anything V2/V3 use 14x14 tokens); dimensions round to 14x. */
   patchMultiple: 14,
-  /** WebGPU video long-edge start/bounds: 252px initial (3.1x fewer tokens than 336px), scales 182..336. */
+  /** WebGPU video long-edge start/bounds: 252px initial (3.1x fewer tokens than 336px), scales 154..336. */
   webgpuVideoInitialMaxDim: 252,
-  webgpuVideoMinMaxDim: 182,
+  webgpuVideoMinMaxDim: 154,
   webgpuVideoMaxMaxDim: 336,
   /** Step size when WebGPU video adaptive latency upgrades or downgrades resolution. */
   webgpuVideoStepPx: 28,
-  /** WASM video long-edge start/bounds: 196px initial, locked >= 182px so silhouettes keep structure. */
+  /** WASM video long-edge start/bounds: 196px initial, scales 140..224 across CPU budget headroom. */
   wasmVideoInitialMaxDim: 196,
-  wasmVideoMinMaxDim: 182,
+  wasmVideoMinMaxDim: 140,
   wasmVideoMaxMaxDim: 224,
   /** Step size when WASM CPU adaptive latency adjusts resolution. */
   wasmVideoStepPx: 14,
@@ -138,6 +140,7 @@ let srOutCtx: OffscreenCanvasRenderingContext2D | null = null;
 let reusableInputBuf: Float32Array | null = null;
 let reusableMultiFrameBuf: Float32Array | null = null;
 let reusableRgbBuf: Uint8Array | null = null;
+let reusableRawRgbDecodeBuf: Uint8Array | null = null;
 let reusableSharpRgbBuf: Uint8Array | null = null;
 let reusableSrInputBuf: Float32Array | null = null;
 
@@ -475,11 +478,7 @@ async function runDepthInference(
       const { session, backend, effectiveModelId } = await getSession(modelBaseUrl, modelId);
       activeBackend = backend;
       const existingTemporal = isVideo ? temporalStates.get(sessionId) : null;
-      const sessionLockedDim =
-        existingTemporal && existingTemporal.width > 0 && existingTemporal.height > 0
-          ? Math.min(maxDim, Math.max(existingTemporal.width, existingTemporal.height))
-          : null;
-      effectiveMaxDim = sessionLockedDim ?? resolveEffectiveMaxDim(maxDim, backend, isVideo);
+      effectiveMaxDim = resolveEffectiveMaxDim(maxDim, backend, isVideo);
       const cacheKey = isVideo
         ? null
         : [effectiveModelId, backend, effectiveMaxDim, imageDataUrl.length, hashDataUrl(imageDataUrl)].join(
@@ -517,7 +516,10 @@ async function runDepthInference(
       let curRgb: Uint8Array;
       const hasRawRgb = Boolean(payload.rawRgbBase64 && payload.rawWidth && payload.rawHeight);
       if (hasRawRgb && payload.rawRgbBase64 && payload.rawWidth && payload.rawHeight) {
-        const rawBytes = base64ToUint8(payload.rawRgbBase64);
+        const rawBytes = base64ToUint8(payload.rawRgbBase64, reusableRawRgbDecodeBuf ?? undefined);
+        if (!reusableRawRgbDecodeBuf || rawBytes.buffer !== reusableRawRgbDecodeBuf.buffer) {
+          reusableRawRgbDecodeBuf = rawBytes;
+        }
         const target = computeModelDimensions(payload.rawWidth, payload.rawHeight, effectiveMaxDim);
         width = target.width;
         height = target.height;
@@ -542,7 +544,30 @@ async function runDepthInference(
         curRgb = extractRgbU8(rgba, width, height, reusableRgbBuf);
       }
       const pixelCount = width * height;
-      const prevState = isVideo ? temporalStates.get(sessionId) : null;
+      let prevState: TemporalDepthState | null = isVideo ? (existingTemporal ?? null) : null;
+      if (prevState && (prevState.width !== width || prevState.height !== height)) {
+        prevState = {
+          width,
+          height,
+          smoothed: resizeFloat32Bilinear(
+            prevState.smoothed,
+            prevState.width,
+            prevState.height,
+            width,
+            height,
+          ),
+          lo: prevState.lo,
+          hi: prevState.hi,
+          medNorm: prevState.medNorm,
+          iqrNorm: prevState.iqrNorm,
+          floorZ: prevState.floorZ,
+          subtitleDepth: prevState.subtitleDepth,
+          rgb:
+            prevState.rgb && prevState.rgb.length === prevState.width * prevState.height * 3
+              ? resizeRgbU8(prevState.rgb, prevState.width, prevState.height, width, height)
+              : undefined,
+        };
+      }
       const rgbStats =
         isVideo && prevState?.rgb && prevState.rgb.length === pixelCount * 3
           ? computeRgbSceneStats(curRgb, prevState.rgb)
@@ -559,11 +584,14 @@ async function runDepthInference(
       const P = DEPTH_INFERENCE_PIPELINE_CONFIG;
       let inferRgb: Uint8Array | null = null;
       let inferRgba: Uint8ClampedArray | null = null;
+      let fusedRawRgbSharpen = false;
       if (hasRawRgb) {
         if (activeBounds.hasBars) {
           const activeRgb = cropRgbU8(curRgb, width, activeBounds.left, activeBounds.top, activeW, activeH);
           inferRgb = resizeRgbU8(activeRgb, activeW, activeH, inferW, inferH);
           preSharpenRgbInPlace(inferRgb, inferW, inferH, P.preSharpenStrength);
+        } else if (inferW === width && inferH === height) {
+          fusedRawRgbSharpen = true;
         } else {
           const sharpLen = width * height * 3;
           if (!reusableSharpRgbBuf || reusableSharpRgbBuf.length !== sharpLen) {
@@ -571,10 +599,7 @@ async function runDepthInference(
           }
           reusableSharpRgbBuf.set(curRgb);
           preSharpenRgbInPlace(reusableSharpRgbBuf, width, height, P.preSharpenStrength);
-          inferRgb =
-            inferW === width && inferH === height
-              ? reusableSharpRgbBuf
-              : resizeRgbU8(reusableSharpRgbBuf, width, height, inferW, inferH);
+          inferRgb = resizeRgbU8(reusableSharpRgbBuf, width, height, inferW, inferH);
         }
       } else if (rgba) {
         inferRgba = rgba;
@@ -600,13 +625,17 @@ async function runDepthInference(
         reusableInputBuf = new Float32Array(needed);
       }
       const nchwSpan = traceStart('AS:ort.rgbaToNchw', 'AutoSpatializer: Inference');
-      const inputData = inferRgb
+      const inputData = fusedRawRgbSharpen
         ? spec.inputNorm === 'zero-one'
-          ? rgbToNchwUnitFloat32(inferRgb, inferW, inferH, reusableInputBuf)
-          : rgbToNchwFloat32(inferRgb, inferW, inferH, reusableInputBuf)
-        : spec.inputNorm === 'zero-one'
-          ? rgbaToNchwUnitFloat32(inferRgba!, inferW, inferH, reusableInputBuf)
-          : rgbaToNchwFloat32(inferRgba!, inferW, inferH, reusableInputBuf);
+          ? preSharpenRgbToNchwUnitFloat32(curRgb, inferW, inferH, P.preSharpenStrength, reusableInputBuf)
+          : preSharpenRgbToNchwFloat32(curRgb, inferW, inferH, P.preSharpenStrength, reusableInputBuf)
+        : inferRgb
+          ? spec.inputNorm === 'zero-one'
+            ? rgbToNchwUnitFloat32(inferRgb, inferW, inferH, reusableInputBuf)
+            : rgbToNchwFloat32(inferRgb, inferW, inferH, reusableInputBuf)
+          : spec.inputNorm === 'zero-one'
+            ? rgbaToNchwUnitFloat32(inferRgba!, inferW, inferH, reusableInputBuf)
+            : rgbaToNchwFloat32(inferRgba!, inferW, inferH, reusableInputBuf);
       traceEnd(nchwSpan);
 
       const hardRgbCut =
@@ -819,6 +848,8 @@ async function runDepthInference(
           };
           sessionDepthScratch.set(sessionId, outReuse);
         }
+        const preferDepth8 = Boolean(payload.preferDepth8 && isVideo);
+        const needLegacyDepth8 = preferDepth8 || !isVideo || !existingTemporal || Boolean(imageDataUrl);
         const normSpan = traceStart('AS:ort.normalizeDepth', 'AutoSpatializer: Inference');
         const norm = normalizeDepthMap(rawDisparity, width, height, prevState, emaAlpha, {
           enhanceSubjects: true,
@@ -831,6 +862,7 @@ async function runDepthInference(
           outDepth16: isVideo ? outReuse?.u16 : undefined,
           outSmoothed: isVideo ? outReuse?.smoothed : undefined,
           outRgb: isVideo ? outReuse?.rgb : undefined,
+          skipDepthU8: !needLegacyDepth8,
         });
         traceEnd(normSpan);
         depthU8 = norm.depthU8;
@@ -879,12 +911,13 @@ async function runDepthInference(
       }
 
       const encSpan = traceStart('AS:ort.encodeDepthBase64', 'AutoSpatializer: Inference');
-      const needLegacyDepth8 = !isVideo || !existingTemporal || Boolean(imageDataUrl);
-      const depthBase64 = needLegacyDepth8 ? uint8ToBase64(depthU8) : '';
-      const depth16Base64 = uint8ToBase64(depth16);
+      const preferDepth8Out = Boolean(payload.preferDepth8 && isVideo);
+      const needLegacyDepth8Out = preferDepth8Out || !isVideo || !existingTemporal || Boolean(imageDataUrl);
+      const depthBase64 = needLegacyDepth8Out ? uint8ToBase64(depthU8) : '';
+      const depth16Base64 = preferDepth8Out ? undefined : uint8ToBase64(depth16);
       traceEnd(encSpan);
 
-      if (!isVideo) {
+      if (!isVideo && depth16Base64 !== undefined) {
         const activeKey = [
           effectiveModelId,
           activeBackend,

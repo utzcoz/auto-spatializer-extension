@@ -2274,6 +2274,9 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale, vec2 screenFootprint) {
   // Match tap spacing to the larger of native texel size or active screen-space mip
   // footprint so 4K 360° panoramas & 4K videos receive crisp sharpening without sub-texel no-op.
   vec2 d = max(uColorTexel, screenFootprint);
+  if (uLowEndSr > 1.5) {
+    return texture(uColorTex, uv, -0.35 * sharpenScale).rgb;
+  }
   if (uLowEndSr > 0.5) {
     vec3 dA = texture(uColorTex, uv + d * 0.75, mipBias).rgb;
     vec3 dB = texture(uColorTex, uv - d * 0.75, mipBias).rgb;
@@ -3565,6 +3568,12 @@ export class SpatialRenderer {
   private activeInpaintPasses: 1 | 2;
   private activeLayer0Fast: boolean;
   private activeLowEndSr: boolean;
+  private activeEnableOpticalFlow: boolean;
+  private activeLayer1SrTaps: 1 | 3 | 5;
+  private activeDesktopMaxDpr: number;
+  private activeJbuCrossfadeStepThresh: number;
+  private activePreferDepth8: boolean;
+  private activeInitialDepthMaxDim: number;
   private activeXrViewportScale = 1.0;
   private thermalEmaMs = RENDER_TIER_THRESHOLDS.defaultTargetFrameMs;
   private thermalDowngradeStreak = 0;
@@ -3830,17 +3839,19 @@ export class SpatialRenderer {
     this.onXrVisibilityChange = options.onXrVisibilityChange;
 
     const { platform, hardwareConcurrency } = getPlatformRuntimeInfo();
+    const isLowCpuCap =
+      platform === 'android' || hardwareConcurrency <= RENDER_TIER_THRESHOLDS.lowCapabilityMaxCores;
 
     const gl =
       this.canvas.getContext('webgl2', {
         alpha: true,
-        antialias: true,
+        antialias: !isLowCpuCap,
         powerPreference: 'high-performance',
         xrCompatible: true,
       }) ??
       this.canvas.getContext('webgl2', {
         alpha: true,
-        antialias: true,
+        antialias: !isLowCpuCap,
       });
     if (!gl) {
       throw new Error('WebGL2 context unavailable');
@@ -3864,6 +3875,13 @@ export class SpatialRenderer {
     this.activeInpaintPasses = this.renderTier.inpaintPasses;
     this.activeLayer0Fast = this.renderTier.layer0FastPath;
     this.activeLowEndSr = this.renderTier.layer1FastSr;
+    this.activeEnableOpticalFlow = this.renderTier.enableOpticalFlow;
+    this.activeLayer1SrTaps = this.renderTier.layer1SrTaps;
+    this.activeDesktopMaxDpr = this.renderTier.desktopMaxDpr;
+    this.activeJbuCrossfadeStepThresh = this.renderTier.jbuCrossfadeStepThresh;
+    this.activePreferDepth8 = this.renderTier.preferDepth8;
+    this.activeInitialDepthMaxDim = this.renderTier.initialDepthMaxDim;
+    this.activeXrViewportScale = this.renderTier.xrViewportScale;
     this.gridCols = this.renderTier.meshCols;
     this.gridRows = this.renderTier.meshRows;
     this.guidedFboW = this.renderTier.guidedFboW;
@@ -4209,17 +4227,20 @@ export class SpatialRenderer {
     this.envAmbTexB = ambB.tex;
     this.envAmbFboB = ambB.fbo;
 
-    // 128x72 GPU optical-flow buffers (TEXTURE10..13) for 90Hz moving-subject depth advection.
-    const flowRefA = createOffscreenTarget(10, FLOW_FBO_W, FLOW_FBO_H, false);
+    // 128x72 GPU optical-flow buffers (TEXTURE10..13) for 90Hz moving-subject depth advection
+    // (1x1 dummy targets when disabled on low tier).
+    const flowW = this.renderTier.enableOpticalFlow ? FLOW_FBO_W : 1;
+    const flowH = this.renderTier.enableOpticalFlow ? FLOW_FBO_H : 1;
+    const flowRefA = createOffscreenTarget(10, flowW, flowH, false);
     this.flowRefTexA = flowRefA.tex;
     this.flowRefFboA = flowRefA.fbo;
-    const flowRefB = createOffscreenTarget(11, FLOW_FBO_W, FLOW_FBO_H, false);
+    const flowRefB = createOffscreenTarget(11, flowW, flowH, false);
     this.flowRefTexB = flowRefB.tex;
     this.flowRefFboB = flowRefB.fbo;
-    const flowLive = createOffscreenTarget(12, FLOW_FBO_W, FLOW_FBO_H, false);
+    const flowLive = createOffscreenTarget(12, flowW, flowH, false);
     this.flowLiveTex = flowLive.tex;
     this.flowLiveFbo = flowLive.fbo;
-    const flowField = createOffscreenTarget(13, FLOW_FBO_W, FLOW_FBO_H, false);
+    const flowField = createOffscreenTarget(13, flowW, flowH, false);
     this.flowFieldTex = flowField.tex;
     this.flowFieldFbo = flowField.fbo;
 
@@ -4457,9 +4478,11 @@ export class SpatialRenderer {
       this.colorTexW = width;
       this.colorTexH = height;
     }
-    // Skip expensive 11-level Vulkan mipmap flush on <= 1080p live WebXR frames (2160x2160 VR
-    // eyes never minify <= 1080p!), keeping full trilinear mipmaps on 4K media & desktop/SBS.
-    const wantColorMips = !this.xrSession || width > 2048 || height > 2048;
+    // Skip expensive mipmap flushes on <= 1080p live WebXR frames (and <= 1080p low-tier frames).
+    const wantColorMips =
+      this.activeTier === 'low'
+        ? width > 1920 || height > 1920
+        : !this.xrSession || width > 2048 || height > 2048;
     if (wantColorMips !== this.colorTexMipmapped) {
       gl.texParameteri(
         gl.TEXTURE_2D,
@@ -4732,7 +4755,7 @@ export class SpatialRenderer {
    * the optical-flow reference so 90Hz depth advection tracks moving subjects seamlessly.
    */
   public captureDepthRefSnapshot(): void {
-    if (this.disposed || this.colorTexW <= 0 || this.colorTexH <= 0) {
+    if (this.disposed || !this.activeEnableOpticalFlow || this.colorTexW <= 0 || this.colorTexH <= 0) {
       return;
     }
     const gl = this.gl;
@@ -4833,6 +4856,10 @@ export class SpatialRenderer {
     activeLayer1Passes: 1 | 2;
     activeInpaintPasses: 1 | 2;
     activeJbuFastMode: boolean;
+    activeEnableOpticalFlow: boolean;
+    activeLayer1SrTaps: 1 | 3 | 5;
+    initialDepthMaxDim: number;
+    preferDepth8: boolean;
     activeXrViewportScale: number;
   } {
     return {
@@ -4842,6 +4869,10 @@ export class SpatialRenderer {
       activeLayer1Passes: this.activeLayer1Passes,
       activeInpaintPasses: this.activeInpaintPasses,
       activeJbuFastMode: this.activeJbuFastMode,
+      activeEnableOpticalFlow: this.activeEnableOpticalFlow,
+      activeLayer1SrTaps: this.activeLayer1SrTaps,
+      initialDepthMaxDim: this.activeInitialDepthMaxDim,
+      preferDepth8: this.activePreferDepth8,
       activeXrViewportScale: this.activeXrViewportScale,
     };
   }
@@ -4851,7 +4882,9 @@ export class SpatialRenderer {
     const cappedTier = rank(tier) > rank(this.renderTier.tier) ? this.renderTier.tier : tier;
     const preset = RENDER_TIER_PRESETS[cappedTier];
     const passTopologyChanged =
-      this.activeJbuFastMode !== preset.jbuFastMode || this.activeInpaintPasses !== preset.inpaintPasses;
+      this.activeJbuFastMode !== preset.jbuFastMode ||
+      this.activeInpaintPasses !== preset.inpaintPasses ||
+      this.activeEnableOpticalFlow !== preset.enableOpticalFlow;
     this.activeTier = cappedTier;
     this.activeSrPasses = preset.srPasses;
     this.activeLayer1Passes = preset.layer1Passes;
@@ -4859,10 +4892,16 @@ export class SpatialRenderer {
     this.activeInpaintPasses = preset.inpaintPasses;
     this.activeLayer0Fast = preset.layer0FastPath;
     this.activeLowEndSr = preset.layer1FastSr;
+    this.activeEnableOpticalFlow = preset.enableOpticalFlow && this.renderTier.enableOpticalFlow;
+    this.activeLayer1SrTaps = preset.layer1SrTaps;
+    this.activeDesktopMaxDpr = preset.desktopMaxDpr;
+    this.activeJbuCrossfadeStepThresh = preset.jbuCrossfadeStepThresh;
+    this.activePreferDepth8 = preset.preferDepth8;
+    this.activeInitialDepthMaxDim = preset.initialDepthMaxDim;
     this.activeXrViewportScale =
       cappedTier === 'low' && this.renderTier.tier !== 'low'
-        ? THERMAL_ADAPTATION_CONFIG.severeThermalViewportScale
-        : 1.0;
+        ? Math.min(preset.xrViewportScale, THERMAL_ADAPTATION_CONFIG.severeThermalViewportScale)
+        : preset.xrViewportScale;
     if (passTopologyChanged) {
       this.guidedBuffersDirty = true;
       this.inpaintColorDirty = true;
@@ -5105,12 +5144,13 @@ export class SpatialRenderer {
         : undefined;
     const scaleFactor = computeSafeXrScaleFactor(nativeScale, platform, maxRbSize);
 
+    const xrAntialias = this.renderTier.tier !== 'low';
     let layer: XRWebGLLayer;
     try {
       layer = new XRWebGLLayer(session, this.gl, {
         framebufferScaleFactor: scaleFactor,
         alpha: mode === 'immersive-ar',
-        antialias: true,
+        antialias: xrAntialias,
         depth: true,
       });
     } catch {
@@ -5119,7 +5159,7 @@ export class SpatialRenderer {
         layer = new XRWebGLLayer(session, this.gl, {
           framebufferScaleFactor: fallbackScale,
           alpha: mode === 'immersive-ar',
-          antialias: true,
+          antialias: xrAntialias,
           depth: true,
         });
       } catch {
@@ -6207,7 +6247,7 @@ export class SpatialRenderer {
 
   private renderDesktopFrame(): void {
     const gl = this.gl;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, this.activeDesktopMaxDpr);
     const cssW =
       this.hasObservedResize && this.cachedCssWidth >= 16 ? this.cachedCssWidth : this.canvas.clientWidth;
     const cssH =
@@ -6358,7 +6398,7 @@ export class SpatialRenderer {
     const cropKey = `${this.cropRect.x}:${this.cropRect.y}:${this.cropRect.width}:${this.cropRect.height}`;
     // Keep 90Hz depth crossfades smooth without ease-out tail snap flicker.
     const lerpChanged =
-      Math.abs(depthLerp - this.lastGuidedLerp) > 0.008 ||
+      Math.abs(depthLerp - this.lastGuidedLerp) > this.activeJbuCrossfadeStepThresh ||
       (depthLerp >= 0.999 && this.lastGuidedLerp < 0.999);
     const cropChanged = cropKey !== this.lastGuidedCropKey;
     if (!this.guidedBuffersDirty && !lerpChanged && !cropChanged) {
@@ -6379,7 +6419,8 @@ export class SpatialRenderer {
     // Optional Pass 0 (Live video only): 128x72 GPU coarse optical-flow estimation between
     // the exact depth-reference color snapshot and live `colorTex`. Runs ONLY when a fresh
     // video frame or depth reference arrives (skipping ~67% of redundant 90Hz crossfade passes!).
-    if (this.hasFlowRef && (this.flowColorDirty || cropChanged)) {
+    const flowActive = this.activeEnableOpticalFlow && this.hasFlowRef;
+    if (flowActive && (this.flowColorDirty || cropChanged)) {
       this.flowColorDirty = false;
       gl.viewport(0, 0, FLOW_FBO_W, FLOW_FBO_H);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.flowLiveFbo);
@@ -6426,7 +6467,7 @@ export class SpatialRenderer {
     gl.activeTexture(gl.TEXTURE0 + 13);
     gl.bindTexture(gl.TEXTURE_2D, this.flowFieldTex);
     gl.uniform1i(this.uJbuFlowTexLoc, 13);
-    gl.uniform1f(this.uJbuHasFlow, this.hasFlowRef ? 1.0 : 0.0);
+    gl.uniform1f(this.uJbuHasFlow, flowActive ? 1.0 : 0.0);
     gl.uniform2f(this.uJbuMaxFlowUv, 2.2 / FLOW_FBO_W, 2.2 / FLOW_FBO_H);
     gl.uniform1f(this.uJbuDepthLerp, depthLerp);
     gl.uniform2f(this.uJbuDepthTexel, this.depthTexel[0], this.depthTexel[1]);
@@ -6767,7 +6808,7 @@ export class SpatialRenderer {
     gl.uniform3f(this.uScreenBackdrop, BACKDROP_RGB[0], BACKDROP_RGB[1], BACKDROP_RGB[2]);
     gl.uniform1f(this.uArPassthrough, isArPassthrough ? 1 : 0);
     gl.uniform1f(this.uLayer0Fast, this.activeLayer0Fast ? 1 : 0);
-    gl.uniform1f(this.uLowEndSr, this.activeLowEndSr ? 1 : 0);
+    gl.uniform1f(this.uLowEndSr, this.activeLayer1SrTaps === 1 ? 2 : this.activeLayer1SrTaps === 3 ? 1 : 0);
   }
 
   private drawIblEnvironment(

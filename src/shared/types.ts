@@ -81,6 +81,8 @@ export interface DepthEstimatePayload {
   isVideo: boolean;
   comfortMode?: boolean;
   temporalMultiFrame?: boolean;
+  /** Request compact 8-bit depthBase64 payload on low-end GPUs (skips 16-bit depth16Base64). */
+  preferDepth8?: boolean;
 }
 
 export interface DepthEstimateResult {

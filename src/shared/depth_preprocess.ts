@@ -20,13 +20,23 @@ let panPrevScratch = new Float32Array(0);
 let sharpenRowPrev = new Uint8Array(0);
 let sharpenRowCur = new Uint8Array(0);
 let disparityScratch = new Float32Array(0);
+let rawDepthScratch = new Float32Array(0);
+let subtitleRowYScratch = new Int32Array(0);
+let subtitleRowMinXScratch = new Int32Array(0);
+let subtitleRowMaxXScratch = new Int32Array(0);
 let resizeX0Scratch = new Int32Array(0);
 let resizeX1Scratch = new Int32Array(0);
 let resizeWxScratch = new Float32Array(0);
 const SHAPE_LUT_SIZE = 512;
 const shapeLut = new Float32Array(SHAPE_LUT_SIZE);
-// 256-entry LUT for exp(-x) over x in [0, 8] eliminates ~600k Math.exp() calls/frame
-// in smoothNormalizedDepthInPlace with < 0.002 max error.
+// 2048-entry reciprocal LUT for 1/(2 + wSum), wSum in [0, 2], replaces fdiv in bilateral passes.
+const INV_2_PLUS_W_LUT_SIZE = 2048;
+const INV_2_PLUS_W_LUT_SCALE = (INV_2_PLUS_W_LUT_SIZE - 1) / 2;
+const INV_2_PLUS_W_LUT = new Float32Array(INV_2_PLUS_W_LUT_SIZE);
+for (let i = 0; i < INV_2_PLUS_W_LUT_SIZE; i++) {
+  INV_2_PLUS_W_LUT[i] = 1 / (2 + i / INV_2_PLUS_W_LUT_SCALE);
+}
+// 256-entry LUT for exp(-x) over x in [0, 8] (1 KB L1-resident), guarded by edge & RGB cutoffs.
 const EXP_NEG_LUT_SIZE = 256;
 /** LUT input domain `[0, 8]` for `exp(-x)`; must bound depth & RGB cutoffs safely. */
 const EXP_NEG_LUT_DOMAIN = 8;
@@ -223,6 +233,8 @@ export const RMA_AFFINE_ALIGN_CONSTANTS = {
   alignedRangeMaxMul: 3.5,
   /** Strong background anchor blend (0.8 alignedLo + 0.2 curLo); paired with capped hi extrapolation. */
   loAnchorWeight: 0.8,
+  /** Symmetric lower bound preventing RMA from collapsing alignedHi below curHi when subjects exit. */
+  alignedHiMinRangeMul: 0.92,
   /** Caps background-extrapolated alignedHi so distant extrapolation never crushes foreground subjects. */
   alignedHiMaxRangeMul: 1.08,
   /** Blend factor toward curHi when foreground enters closer vs recedes. */
@@ -250,10 +262,13 @@ export const PIXEL_EMA_CONSTANTS = {
   deltaRampSlope: 1.4,
   deltaRampCap: 0.62,
   deltaHighStart: 0.12,
-  deltaSnapMin: 0.19,
-  /** Static-camera unchanged-RGB cap: stops forest-tree noise pumping while keeping wake snaps (>=0.19). */
+  deltaSnapMin: 0.22,
+  /** Static-camera unchanged-RGB cap: damps rising halo bleed while releasing positive wake drops. */
   staticCameraRgbMax: 4,
-  staticCameraDropSnapMin: 0.19,
+  staticCameraDropSnapMin: 0.12,
+  staticWakeDropFullSnapMin: 0.22,
+  staticWakeDropAlphaBase: 0.55,
+  staticWakeDropAlphaSpan: 0.45,
   /** Sub-threshold RGB motion alpha ramp [rgbMotionRampStart .. rgbSnapDelta]. */
   rgbMotionRampStart: 7,
   rgbMotionAlphaBase: 0.68,
@@ -549,6 +564,55 @@ export function computeLumaSceneDiff(curLuma: Uint8Array, prevLuma: Uint8Array):
   return n > 0 ? sum / (n * 255) : 0;
 }
 
+function quickselectFloat32(arr: Float32Array, left: number, right: number, k: number): number {
+  let l = left;
+  let r = right;
+  while (r - l > 16) {
+    const mid = (l + r) >>> 1;
+    // Median-of-three pivot
+    if (arr[mid] < arr[l]) {
+      const t = arr[l];
+      arr[l] = arr[mid];
+      arr[mid] = t;
+    }
+    if (arr[r] < arr[l]) {
+      const t = arr[l];
+      arr[l] = arr[r];
+      arr[r] = t;
+    }
+    if (arr[mid] < arr[r]) {
+      const t = arr[mid];
+      arr[mid] = arr[r];
+      arr[r] = t;
+    }
+    const pivot = arr[r];
+    let i = l;
+    for (let j = l; j < r; j++) {
+      if (arr[j] <= pivot) {
+        const t = arr[i];
+        arr[i] = arr[j];
+        arr[j] = t;
+        i++;
+      }
+    }
+    arr[r] = arr[i];
+    arr[i] = pivot;
+    if (i === k) return arr[k];
+    if (i < k) l = i + 1;
+    else r = i - 1;
+  }
+  for (let i = l + 1; i <= r; i++) {
+    const x = arr[i];
+    let j = i - 1;
+    while (j >= l && arr[j] > x) {
+      arr[j + 1] = arr[j];
+      j--;
+    }
+    arr[j + 1] = x;
+  }
+  return arr[k];
+}
+
 /**
  * Converts positive linear ray depth `z` (smaller = closer, larger = farther, as predicted
  * by Depth Anything V3) into physically proportional optical disparity `1 / max(z, floorZ)`
@@ -597,8 +661,8 @@ export function convertLinearDepthToDisparity(
   let floorZ: number = D.minFloorZ;
   if (posN > 0) {
     const view = sampleScratch.subarray(0, posN);
-    view.sort();
-    const p01 = view[(posN * D.floorQuantile) | 0] ?? view[0];
+    const qIdx = Math.min(posN - 1, (posN * D.floorQuantile) | 0);
+    const p01 = quickselectFloat32(view, 0, posN - 1, qIdx) ?? view[0];
     floorZ = Math.max(D.minFloorZ, p01 * D.floorQuantileScale);
   }
   if (
@@ -1072,6 +1136,299 @@ export function rgbToNchwUnitFloat32(
 }
 
 /**
+ * Fused 5-tap edge-clamped pre-sharpen + ImageNet-normalized NCHW Float32 conversion in a
+ * single pass (read-only RGB input, zero intermediate copy or rolling row buffers).
+ */
+export function preSharpenRgbToNchwFloat32(
+  rgb: Uint8Array,
+  width: number,
+  height: number,
+  strength = 0.28,
+  outBuffer?: Float32Array,
+): Float32Array {
+  const pixelCount = width * height;
+  if (rgb.length < pixelCount * 3) {
+    throw new Error(`Expected at least ${pixelCount * 3} RGB bytes, got ${rgb.length}`);
+  }
+  if (width < 3 || height < 3 || strength <= 0) {
+    return rgbToNchwFloat32(rgb, width, height, outBuffer);
+  }
+  const needed = 3 * pixelCount;
+  const out =
+    outBuffer && outBuffer.length >= needed
+      ? outBuffer.length === needed
+        ? outBuffer
+        : outBuffer.subarray(0, needed)
+      : new Float32Array(needed);
+  const k = Math.min(0.45, strength);
+  const kInt = Math.round(k * 256);
+  const gOffset = pixelCount;
+  const bOffset = pixelCount * 2;
+  const rowStride = width * 3;
+
+  // Top and bottom border rows unsharpened
+  for (let x = 0, s = 0; x < width; x++, s += 3) {
+    out[x] = LUT_R[rgb[s]];
+    out[gOffset + x] = LUT_G[rgb[s + 1]];
+    out[bOffset + x] = LUT_B[rgb[s + 2]];
+  }
+  const lastRowPix = (height - 1) * width;
+  for (let x = 0, idx = lastRowPix, s = lastRowPix * 3; x < width; x++, idx++, s += 3) {
+    out[idx] = LUT_R[rgb[s]];
+    out[gOffset + idx] = LUT_G[rgb[s + 1]];
+    out[bOffset + idx] = LUT_B[rgb[s + 2]];
+  }
+
+  const endX = width - 1;
+  for (let y = 1; y < height - 1; y++) {
+    const rowPix = y * width;
+    const rowOff = y * rowStride;
+    const prevOff = rowOff - rowStride;
+    const nextOff = rowOff + rowStride;
+
+    out[rowPix] = LUT_R[rgb[rowOff]];
+    out[gOffset + rowPix] = LUT_G[rgb[rowOff + 1]];
+    out[bOffset + rowPix] = LUT_B[rgb[rowOff + 2]];
+
+    let rL = rgb[rowOff];
+    let gL = rgb[rowOff + 1];
+    let bL = rgb[rowOff + 2];
+    let rC = rgb[rowOff + 3];
+    let gC = rgb[rowOff + 4];
+    let bC = rgb[rowOff + 5];
+    for (let x = 1, idx = rowPix + 1, cOff = 3; x < endX; x++, idx++, cOff += 3) {
+      const rOff = rowOff + cOff + 3;
+      const uOff = prevOff + cOff;
+      const dOff = nextOff + cOff;
+
+      const rR = rgb[rOff];
+      const rU = rgb[uOff];
+      const rD = rgb[dOff];
+      let rOut = rC;
+      let diff = (rC << 2) - (rL + rR + rU + rD);
+      if (diff > 0) {
+        const s = rC + ((diff * kInt + 512) >> 10);
+        let hi = rC > rL ? rC : rL;
+        if (rR > hi) hi = rR;
+        if (rU > hi) hi = rU;
+        if (rD > hi) hi = rD;
+        rOut = s > hi ? hi : s;
+      } else if (diff < 0) {
+        const s = rC + ((diff * kInt + 512) >> 10);
+        let lo = rC < rL ? rC : rL;
+        if (rR < lo) lo = rR;
+        if (rU < lo) lo = rU;
+        if (rD < lo) lo = rD;
+        rOut = s < lo ? lo : s;
+      }
+      out[idx] = LUT_R[rOut];
+      rL = rC;
+      rC = rR;
+
+      const gR = rgb[rOff + 1];
+      const gU = rgb[uOff + 1];
+      const gD = rgb[dOff + 1];
+      let gOut = gC;
+      diff = (gC << 2) - (gL + gR + gU + gD);
+      if (diff > 0) {
+        const s = gC + ((diff * kInt + 512) >> 10);
+        let hi = gC > gL ? gC : gL;
+        if (gR > hi) hi = gR;
+        if (gU > hi) hi = gU;
+        if (gD > hi) hi = gD;
+        gOut = s > hi ? hi : s;
+      } else if (diff < 0) {
+        const s = gC + ((diff * kInt + 512) >> 10);
+        let lo = gC < gL ? gC : gL;
+        if (gR < lo) lo = gR;
+        if (gU < lo) lo = gU;
+        if (gD < lo) lo = gD;
+        gOut = s < lo ? lo : s;
+      }
+      out[gOffset + idx] = LUT_G[gOut];
+      gL = gC;
+      gC = gR;
+
+      const bR = rgb[rOff + 2];
+      const bU = rgb[uOff + 2];
+      const bD = rgb[dOff + 2];
+      let bOut = bC;
+      diff = (bC << 2) - (bL + bR + bU + bD);
+      if (diff > 0) {
+        const s = bC + ((diff * kInt + 512) >> 10);
+        let hi = bC > bL ? bC : bL;
+        if (bR > hi) hi = bR;
+        if (bU > hi) hi = bU;
+        if (bD > hi) hi = bD;
+        bOut = s > hi ? hi : s;
+      } else if (diff < 0) {
+        const s = bC + ((diff * kInt + 512) >> 10);
+        let lo = bC < bL ? bC : bL;
+        if (bR < lo) lo = bR;
+        if (bU < lo) lo = bU;
+        if (bD < lo) lo = bD;
+        bOut = s < lo ? lo : s;
+      }
+      out[bOffset + idx] = LUT_B[bOut];
+      bL = bC;
+      bC = bR;
+    }
+
+    const rIdx = rowPix + endX;
+    const rByte = rowOff + endX * 3;
+    out[rIdx] = LUT_R[rgb[rByte]];
+    out[gOffset + rIdx] = LUT_G[rgb[rByte + 1]];
+    out[bOffset + rIdx] = LUT_B[rgb[rByte + 2]];
+  }
+  return out;
+}
+
+/** Fused 5-tap edge-clamped pre-sharpen + `[0, 1]` NCHW Float32 conversion (MoGe-2 path). */
+export function preSharpenRgbToNchwUnitFloat32(
+  rgb: Uint8Array,
+  width: number,
+  height: number,
+  strength = 0.28,
+  outBuffer?: Float32Array,
+): Float32Array {
+  const pixelCount = width * height;
+  if (rgb.length < pixelCount * 3) {
+    throw new Error(`Expected at least ${pixelCount * 3} RGB bytes, got ${rgb.length}`);
+  }
+  if (width < 3 || height < 3 || strength <= 0) {
+    return rgbToNchwUnitFloat32(rgb, width, height, outBuffer);
+  }
+  const needed = 3 * pixelCount;
+  const out =
+    outBuffer && outBuffer.length >= needed
+      ? outBuffer.length === needed
+        ? outBuffer
+        : outBuffer.subarray(0, needed)
+      : new Float32Array(needed);
+  const k = Math.min(0.45, strength);
+  const kInt = Math.round(k * 256);
+  const inv255 = 1 / 255;
+  const gOffset = pixelCount;
+  const bOffset = pixelCount * 2;
+  const rowStride = width * 3;
+
+  for (let x = 0, s = 0; x < width; x++, s += 3) {
+    out[x] = rgb[s] * inv255;
+    out[gOffset + x] = rgb[s + 1] * inv255;
+    out[bOffset + x] = rgb[s + 2] * inv255;
+  }
+  const lastRowPix = (height - 1) * width;
+  for (let x = 0, idx = lastRowPix, s = lastRowPix * 3; x < width; x++, idx++, s += 3) {
+    out[idx] = rgb[s] * inv255;
+    out[gOffset + idx] = rgb[s + 1] * inv255;
+    out[bOffset + idx] = rgb[s + 2] * inv255;
+  }
+
+  const endX = width - 1;
+  for (let y = 1; y < height - 1; y++) {
+    const rowPix = y * width;
+    const rowOff = y * rowStride;
+    const prevOff = rowOff - rowStride;
+    const nextOff = rowOff + rowStride;
+
+    out[rowPix] = rgb[rowOff] * inv255;
+    out[gOffset + rowPix] = rgb[rowOff + 1] * inv255;
+    out[bOffset + rowPix] = rgb[rowOff + 2] * inv255;
+
+    let rL = rgb[rowOff];
+    let gL = rgb[rowOff + 1];
+    let bL = rgb[rowOff + 2];
+    let rC = rgb[rowOff + 3];
+    let gC = rgb[rowOff + 4];
+    let bC = rgb[rowOff + 5];
+    for (let x = 1, idx = rowPix + 1, cOff = 3; x < endX; x++, idx++, cOff += 3) {
+      const rOff = rowOff + cOff + 3;
+      const uOff = prevOff + cOff;
+      const dOff = nextOff + cOff;
+
+      const rR = rgb[rOff];
+      const rU = rgb[uOff];
+      const rD = rgb[dOff];
+      let rOut = rC;
+      let diff = (rC << 2) - (rL + rR + rU + rD);
+      if (diff > 0) {
+        const s = rC + ((diff * kInt + 512) >> 10);
+        let hi = rC > rL ? rC : rL;
+        if (rR > hi) hi = rR;
+        if (rU > hi) hi = rU;
+        if (rD > hi) hi = rD;
+        rOut = s > hi ? hi : s;
+      } else if (diff < 0) {
+        const s = rC + ((diff * kInt + 512) >> 10);
+        let lo = rC < rL ? rC : rL;
+        if (rR < lo) lo = rR;
+        if (rU < lo) lo = rU;
+        if (rD < lo) lo = rD;
+        rOut = s < lo ? lo : s;
+      }
+      out[idx] = rOut * inv255;
+      rL = rC;
+      rC = rR;
+
+      const gR = rgb[rOff + 1];
+      const gU = rgb[uOff + 1];
+      const gD = rgb[dOff + 1];
+      let gOut = gC;
+      diff = (gC << 2) - (gL + gR + gU + gD);
+      if (diff > 0) {
+        const s = gC + ((diff * kInt + 512) >> 10);
+        let hi = gC > gL ? gC : gL;
+        if (gR > hi) hi = gR;
+        if (gU > hi) hi = gU;
+        if (gD > hi) hi = gD;
+        gOut = s > hi ? hi : s;
+      } else if (diff < 0) {
+        const s = gC + ((diff * kInt + 512) >> 10);
+        let lo = gC < gL ? gC : gL;
+        if (gR < lo) lo = gR;
+        if (gU < lo) lo = gU;
+        if (gD < lo) lo = gD;
+        gOut = s < lo ? lo : s;
+      }
+      out[gOffset + idx] = gOut * inv255;
+      gL = gC;
+      gC = gR;
+
+      const bR = rgb[rOff + 2];
+      const bU = rgb[uOff + 2];
+      const bD = rgb[dOff + 2];
+      let bOut = bC;
+      diff = (bC << 2) - (bL + bR + bU + bD);
+      if (diff > 0) {
+        const s = bC + ((diff * kInt + 512) >> 10);
+        let hi = bC > bL ? bC : bL;
+        if (bR > hi) hi = bR;
+        if (bU > hi) hi = bU;
+        if (bD > hi) hi = bD;
+        bOut = s > hi ? hi : s;
+      } else if (diff < 0) {
+        const s = bC + ((diff * kInt + 512) >> 10);
+        let lo = bC < bL ? bC : bL;
+        if (bR < lo) lo = bR;
+        if (bU < lo) lo = bU;
+        if (bD < lo) lo = bD;
+        bOut = s < lo ? lo : s;
+      }
+      out[bOffset + idx] = bOut * inv255;
+      bL = bC;
+      bC = bR;
+    }
+
+    const rIdx = rowPix + endX;
+    const rByte = rowOff + endX * 3;
+    out[rIdx] = rgb[rByte] * inv255;
+    out[gOffset + rIdx] = rgb[rByte + 1] * inv255;
+    out[bOffset + rIdx] = rgb[rByte + 2] * inv255;
+  }
+  return out;
+}
+
+/**
  * Fast bilinear resampling of a single-channel Float32 depth map (e.g. from a fixed-size
  * 518x518 Distill-Any-Depth output back to the aspect-preserving model resolution).
  */
@@ -1136,6 +1493,8 @@ export interface DepthNormalizeOptions {
   outSmoothed?: Float32Array;
   outRgb?: Uint8Array;
   outLuma?: Uint8Array;
+  /** Skip populating legacy 8-bit `depthU8` when caller only reads 16-bit depth (`depth16`). */
+  skipDepthU8?: boolean;
 }
 
 function computeRgbStatsInBounds(
@@ -1247,7 +1606,13 @@ function stabilizeSubtitleDepthWithBox(
   const nyDownOff = 2 * rowRgbStride;
   const darkLim = S.darkOutlineMaxU8;
 
-  const detectedRows: { y: number; minX: number; maxX: number }[] = [];
+  const rowSpan = Math.max(0, yEnd - yStart);
+  if (subtitleRowYScratch.length < rowSpan) {
+    subtitleRowYScratch = new Int32Array(rowSpan);
+    subtitleRowMinXScratch = new Int32Array(rowSpan);
+    subtitleRowMaxXScratch = new Int32Array(rowSpan);
+  }
+  let detectedCount = 0;
   for (let y = yStart; y < yEnd; y++) {
     let hits = 0;
     let transitions = 0;
@@ -1261,6 +1626,13 @@ function stabilizeSubtitleDepthWithBox(
       const o = (rowBase + x) * 3;
       const r = rgb[o];
       const g = rgb[o + 1];
+      if (r < S.whiteMinCh || g < S.whiteMinCh) {
+        if (prevBright) {
+          transitions++;
+          prevBright = false;
+        }
+        continue;
+      }
       const b = rgb[o + 2];
       const hi = r > g ? (r > b ? r : b) : g > b ? g : b;
       const lo = r < g ? (r < b ? r : b) : g < b ? g : b;
@@ -1296,28 +1668,31 @@ function stabilizeSubtitleDepthWithBox(
     const centered =
       minX < left + activeW * S.centerLeftMaxFrac && maxX > left + activeW * S.centerRightMinFrac;
     if (hits >= minHits && span >= S.minSpanFrac && centered && transitions >= S.minTransitions) {
-      detectedRows.push({ y, minX, maxX });
+      subtitleRowYScratch[detectedCount] = y;
+      subtitleRowMinXScratch[detectedCount] = minX;
+      subtitleRowMaxXScratch[detectedCount] = maxX;
+      detectedCount++;
     }
   }
-  if (detectedRows.length === 0) {
+  if (detectedCount === 0) {
     return { depth: prevSubtitleDepth };
   }
 
-  let bandTop = detectedRows[0].y;
-  let bandBot = detectedRows[0].y;
-  let boxMinX = detectedRows[0].minX;
-  let boxMaxX = detectedRows[0].maxX;
-  for (let i = 1; i < detectedRows.length; i++) {
-    const row = detectedRows[i];
-    if (row.y - bandBot <= S.maxRowGapPx) {
-      bandBot = row.y;
-      if (row.minX < boxMinX) boxMinX = row.minX;
-      if (row.maxX > boxMaxX) boxMaxX = row.maxX;
+  let bandTop = subtitleRowYScratch[0];
+  let bandBot = subtitleRowYScratch[0];
+  let boxMinX = subtitleRowMinXScratch[0];
+  let boxMaxX = subtitleRowMaxXScratch[0];
+  for (let i = 1; i < detectedCount; i++) {
+    const ry = subtitleRowYScratch[i];
+    if (ry - bandBot <= S.maxRowGapPx) {
+      bandBot = ry;
+      if (subtitleRowMinXScratch[i] < boxMinX) boxMinX = subtitleRowMinXScratch[i];
+      if (subtitleRowMaxXScratch[i] > boxMaxX) boxMaxX = subtitleRowMaxXScratch[i];
     } else {
-      bandTop = row.y;
-      bandBot = row.y;
-      boxMinX = row.minX;
-      boxMaxX = row.maxX;
+      bandTop = ry;
+      bandBot = ry;
+      boxMinX = subtitleRowMinXScratch[i];
+      boxMaxX = subtitleRowMaxXScratch[i];
     }
   }
 
@@ -1340,8 +1715,8 @@ function stabilizeSubtitleDepthWithBox(
     }
   }
   const view = sampleScratch.subarray(0, sN);
-  view.sort();
-  const p75 = view[Math.min(sN - 1, Math.floor(sN * S.sampleQuantile))] ?? S.targetStdDepth;
+  const p75Idx = Math.min(sN - 1, Math.floor(sN * S.sampleQuantile));
+  const p75 = sN > 0 ? quickselectFloat32(view, 0, sN - 1, p75Idx) : S.targetStdDepth;
   const rawTarget = p75 > S.p75HighThresh ? S.targetHighDepth : S.targetStdDepth;
   const targetDepth =
     prevSubtitleDepth !== undefined
@@ -1721,6 +2096,7 @@ function evalMotionAdaptiveRgbEma(
   if (
     rgbDelta >= E.rgbSnapDelta ||
     (depthDrop >= E.wakeDropMin && rgbDelta >= E.wakeRgbDeltaMin) ||
+    depthDrop >= E.staticWakeDropFullSnapMin ||
     (delta >= E.largeDeltaMin && rgbDelta >= E.largeDeltaRgbMin)
   ) {
     return shaped;
@@ -1753,16 +2129,23 @@ function evalMotionAdaptiveRgbEma(
       ((rgbDelta - E.rgbMotionRampStart) / (E.rgbSnapDelta - E.rgbMotionRampStart)) * E.rgbMotionAlphaSpan;
     if (motionAlpha > alpha) alpha = motionAlpha;
   }
+  if (depthDrop >= E.staticCameraDropSnapMin) {
+    const dropAlpha =
+      E.staticWakeDropAlphaBase +
+      ((depthDrop - E.staticCameraDropSnapMin) / (E.staticWakeDropFullSnapMin - E.staticCameraDropSnapMin)) *
+        E.staticWakeDropAlphaSpan;
+    if (dropAlpha > alpha) alpha = dropAlpha;
+  }
   return alpha * shaped + (1 - alpha) * prevVal;
 }
 
-function fusedShapeAndHoriBilateral(
-  rawDepth: Float32Array | number[],
+function shapeHoriRow(
+  rawDepth: Float32Array,
   curRgb: Uint8Array,
-  dst: Float32Array,
-  rowW: Float32Array,
+  ring: Float32Array,
+  row: number,
+  ringOff: number,
   width: number,
-  height: number,
   lo: number,
   invRange: number,
   enhanceSubjects: boolean,
@@ -1773,75 +2156,70 @@ function fusedShapeAndHoriBilateral(
   const invRgbVarScale = (1 / (B.rgbSigmaPerChannel * B.rgbSigmaPerChannel * 3)) * EXP_NEG_LUT_SCALE;
   const maxRgbDistSq = B.maxRgbDistSq;
   const lut = EXP_NEG_LUT;
-  const lutSize = EXP_NEG_LUT_SIZE;
+  const lutLen = EXP_NEG_LUT_SIZE;
+  const invW = INV_2_PLUS_W_LUT;
+  const invWScale = INV_2_PLUS_W_LUT_SCALE;
+  const endX = width - 1;
+  const o0 = row * 3;
+  let l: number;
+  let c: number;
+  const sLut = shapeLut;
   const lutScale = SHAPE_LUT_SIZE - 1;
-  const lut0 = shapeLut[0];
-  const lutEnd = shapeLut[lutScale];
+  const lut0 = sLut[0];
+  const lutEnd = sLut[lutScale];
   const scaleToLut = invRange * lutScale;
   const shapeBias = -lo * scaleToLut + 0.5;
   const linBias = -lo * invRange;
 
-  for (let y = 0; y < height; y++) {
-    const row = y * width;
-    const endX = width - 1;
-    let l: number;
-    let c: number;
-    if (enhanceSubjects) {
-      const k0 = (rawDepth[row] * scaleToLut + shapeBias) | 0;
-      l = k0 <= 0 ? lut0 : k0 >= lutScale ? lutEnd : shapeLut[k0];
-      const k1 = (rawDepth[row + 1] * scaleToLut + shapeBias) | 0;
-      c = k1 <= 0 ? lut0 : k1 >= lutScale ? lutEnd : shapeLut[k1];
-    } else {
-      const n0 = rawDepth[row] * invRange + linBias;
-      l = n0 <= 0 ? 0 : n0 >= 1 ? 1 : n0;
-      const n1 = rawDepth[row + 1] * invRange + linBias;
-      c = n1 <= 0 ? 0 : n1 >= 1 ? 1 : n1;
+  if (enhanceSubjects) {
+    const k0 = (rawDepth[row] * scaleToLut + shapeBias) | 0;
+    l = k0 <= 0 ? lut0 : k0 >= lutScale ? lutEnd : sLut[k0];
+    const k1 = (rawDepth[row + 1] * scaleToLut + shapeBias) | 0;
+    c = k1 <= 0 ? lut0 : k1 >= lutScale ? lutEnd : sLut[k1];
+  } else {
+    const n0 = rawDepth[row] * invRange + linBias;
+    l = n0 <= 0 ? 0 : n0 >= 1 ? 1 : n0;
+    const n1 = rawDepth[row + 1] * invRange + linBias;
+    c = n1 <= 0 ? 0 : n1 >= 1 ? 1 : n1;
+  }
+  ring[ringOff] = l;
+  let rC = curRgb[o0 + 3];
+  let gC = curRgb[o0 + 4];
+  let bC = curRgb[o0 + 5];
+  let dd = l - c;
+  let dd2 = dd * dd;
+  let wl = 0;
+  if (dd2 < edgeThreshSq) {
+    const dr = curRgb[o0] - rC;
+    const dg = curRgb[o0 + 1] - gC;
+    const db = curRgb[o0 + 2] - bC;
+    const d2 = dr * dr + dg * dg + db * db;
+    if (d2 < maxRgbDistSq) {
+      const k = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
+      if (k < lutLen) wl = lut[k];
     }
-    dst[row] = l;
-    const o0 = row * 3;
-    let rC = curRgb[o0 + 3];
-    let gC = curRgb[o0 + 4];
-    let bC = curRgb[o0 + 5];
-    let wl = 0;
-    let dd = l - c;
-    let dd2 = dd * dd;
-    if (dd2 < edgeThreshSq) {
-      const dr = curRgb[o0] - rC;
-      const dg = curRgb[o0 + 1] - gC;
-      const db = curRgb[o0 + 2] - bC;
-      const d2 = dr * dr + dg * dg + db * db;
-      if (d2 < maxRgbDistSq) {
-        const e = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
-        if (e < lutSize) wl = lut[e];
-      }
-    }
+  }
+  if (enhanceSubjects) {
     for (let x = 1, idx = row + 1, oR = o0 + 6; x < endX; x++, idx++, oR += 3) {
-      let r: number;
-      if (enhanceSubjects) {
-        const kr = (rawDepth[idx + 1] * scaleToLut + shapeBias) | 0;
-        r = kr <= 0 ? lut0 : kr >= lutScale ? lutEnd : shapeLut[kr];
-      } else {
-        const nr = rawDepth[idx + 1] * invRange + linBias;
-        r = nr <= 0 ? 0 : nr >= 1 ? 1 : nr;
-      }
+      const kr = (rawDepth[idx + 1] * scaleToLut + shapeBias) | 0;
+      const r = kr <= 0 ? lut0 : kr >= lutScale ? lutEnd : sLut[kr];
       const rR = curRgb[oR];
       const gR = curRgb[oR + 1];
       const bR = curRgb[oR + 2];
-      let wr = 0;
       dd = r - c;
       dd2 = dd * dd;
+      let wr = 0;
       if (dd2 < edgeThreshSq) {
         const dr = rR - rC;
         const dg = gR - gC;
         const db = bR - bC;
         const d2 = dr * dr + dg * dg + db * db;
         if (d2 < maxRgbDistSq) {
-          const e = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
-          if (e < lutSize) wr = lut[e];
+          const k = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
+          if (k < lutLen) wr = lut[k];
         }
       }
-      const wSum = wl + wr;
-      dst[idx] = wSum === 0 ? c : (c * 2 + l * wl + r * wr) / (2 + wSum);
+      ring[ringOff + x] = (c * 2 + l * wl + r * wr) * invW[((wl + wr) * invWScale + 0.5) | 0];
       l = c;
       c = r;
       rC = rR;
@@ -1849,37 +2227,45 @@ function fusedShapeAndHoriBilateral(
       bC = bR;
       wl = wr;
     }
-    dst[row + endX] = c;
-  }
-
-  const rowRgbStride = width * 3;
-  for (let x = 0, o0 = 0, o1 = rowRgbStride; x < width; x++, o0 += 3, o1 += 3) {
-    const dd = dst[width + x] - dst[x];
-    const dd2 = dd * dd;
-    let w0 = 0;
-    if (dd2 < edgeThreshSq) {
-      const dr = curRgb[o1] - curRgb[o0];
-      const dg = curRgb[o1 + 1] - curRgb[o0 + 1];
-      const db = curRgb[o1 + 2] - curRgb[o0 + 2];
-      const d2 = dr * dr + dg * dg + db * db;
-      if (d2 < maxRgbDistSq) {
-        const e = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
-        if (e < lutSize) w0 = lut[e];
+  } else {
+    for (let x = 1, idx = row + 1, oR = o0 + 6; x < endX; x++, idx++, oR += 3) {
+      const nr = rawDepth[idx + 1] * invRange + linBias;
+      const r = nr <= 0 ? 0 : nr >= 1 ? 1 : nr;
+      const rR = curRgb[oR];
+      const gR = curRgb[oR + 1];
+      const bR = curRgb[oR + 2];
+      dd = r - c;
+      dd2 = dd * dd;
+      let wr = 0;
+      if (dd2 < edgeThreshSq) {
+        const dr = rR - rC;
+        const dg = gR - gC;
+        const db = bR - bC;
+        const d2 = dr * dr + dg * dg + db * db;
+        if (d2 < maxRgbDistSq) {
+          const k = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
+          if (k < lutLen) wr = lut[k];
+        }
       }
+      ring[ringOff + x] = (c * 2 + l * wl + r * wr) * invW[((wl + wr) * invWScale + 0.5) | 0];
+      l = c;
+      c = r;
+      rC = rR;
+      gC = gR;
+      bC = bR;
+      wl = wr;
     }
-    rowW[x] = w0;
   }
+  ring[ringOff + endX] = c;
 }
 
-function fusedVertBilateralNoEmaQuantize(
-  dst: Float32Array,
+function initRowVertWeights(
+  ring: Float32Array,
   curRgb: Uint8Array,
   rowW: Float32Array,
-  smoothed: Float32Array,
-  depthU8: Uint8Array,
-  depth16: Uint8Array,
+  off0: number,
+  off1: number,
   width: number,
-  height: number,
 ): void {
   const B = BILATERAL_SMOOTH_CONSTANTS;
   const edgeThreshSq = B.edgeDepthThresh * B.edgeDepthThresh;
@@ -1887,75 +2273,157 @@ function fusedVertBilateralNoEmaQuantize(
   const invRgbVarScale = (1 / (B.rgbSigmaPerChannel * B.rgbSigmaPerChannel * 3)) * EXP_NEG_LUT_SCALE;
   const maxRgbDistSq = B.maxRgbDistSq;
   const lut = EXP_NEG_LUT;
-  const lutSize = EXP_NEG_LUT_SIZE;
-  const lastRow = (height - 1) * width;
+  const lutLen = EXP_NEG_LUT_SIZE;
   const rowRgbStride = width * 3;
-
-  for (let x = 0, bIdx = 0; x < width; x++, bIdx += 2) {
-    const vT = dst[x];
-    smoothed[x] = vT;
-    const qT = vT <= 0 ? 0 : vT >= 1 ? 65535 : (vT * 65535 + 0.5) | 0;
-    const hiT = qT >> 8;
-    depthU8[x] = hiT;
-    depth16[bIdx] = hiT;
-    depth16[bIdx + 1] = qT & 0xff;
-    const li = lastRow + x;
-    const lb = li << 1;
-    const vB = dst[li];
-    smoothed[li] = vB;
-    const qB = vB <= 0 ? 0 : vB >= 1 ? 65535 : (vB * 65535 + 0.5) | 0;
-    const hiB = qB >> 8;
-    depthU8[li] = hiB;
-    depth16[lb] = hiB;
-    depth16[lb + 1] = qB & 0xff;
+  for (let x = 0, o0 = 0, o1 = rowRgbStride; x < width; x++, o0 += 3, o1 += 3) {
+    const dd = ring[off1 + x] - ring[off0 + x];
+    const dd2 = dd * dd;
+    let w = 0;
+    if (dd2 < edgeThreshSq) {
+      const dr = curRgb[o1] - curRgb[o0];
+      const dg = curRgb[o1 + 1] - curRgb[o0 + 1];
+      const db = curRgb[o1 + 2] - curRgb[o0 + 2];
+      const d2 = dr * dr + dg * dg + db * db;
+      if (d2 < maxRgbDistSq) {
+        const k = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
+        if (k < lutLen) w = lut[k];
+      }
+    }
+    rowW[x] = w;
   }
+}
+
+function quantizeSmoothedToDepth16Bytes(smoothed: Float32Array, depth16: Uint8Array, count: number): void {
+  for (let i = 0, b = 0; i < count; i++, b += 2) {
+    const v = smoothed[i];
+    const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
+    depth16[b] = q16 >> 8;
+    depth16[b + 1] = q16 & 0xff;
+  }
+}
+
+/** Quantizes one L1-hot row into `depthU8` and/or `depth16` without per-pixel branch checks. */
+function quantizeSmoothedRow(
+  smoothed: Float32Array,
+  depthU8: Uint8Array,
+  d16Words: Uint16Array | null,
+  rowBase: number,
+  width: number,
+  skipDepthU8: boolean,
+): void {
+  const end = rowBase + width;
+  if (d16Words) {
+    if (skipDepthU8) {
+      for (let i = rowBase; i < end; i++) {
+        const v = smoothed[i];
+        const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
+        d16Words[i] = (q16 >> 8) | ((q16 & 0xff) << 8);
+      }
+    } else {
+      for (let i = rowBase; i < end; i++) {
+        const v = smoothed[i];
+        const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
+        const hi8 = q16 >> 8;
+        depthU8[i] = hi8;
+        d16Words[i] = hi8 | ((q16 & 0xff) << 8);
+      }
+    }
+  } else if (!skipDepthU8) {
+    for (let i = rowBase; i < end; i++) {
+      const v = smoothed[i];
+      const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
+      depthU8[i] = q16 >> 8;
+    }
+  }
+}
+
+function fusedStreamBilateralNoEmaQuantize(
+  rawDepth: Float32Array,
+  curRgb: Uint8Array,
+  ring: Float32Array,
+  rowW: Float32Array,
+  smoothed: Float32Array,
+  depthU8: Uint8Array,
+  depth16: Uint8Array,
+  width: number,
+  height: number,
+  lo: number,
+  invRange: number,
+  enhanceSubjects: boolean,
+  skipDepthU8: boolean,
+): void {
+  const B = BILATERAL_SMOOTH_CONSTANTS;
+  const edgeThreshSq = B.edgeDepthThresh * B.edgeDepthThresh;
+  const invDepthVarScale = (1 / (B.depthSigma * B.depthSigma)) * EXP_NEG_LUT_SCALE;
+  const invRgbVarScale = (1 / (B.rgbSigmaPerChannel * B.rgbSigmaPerChannel * 3)) * EXP_NEG_LUT_SCALE;
+  const maxRgbDistSq = B.maxRgbDistSq;
+  const lut = EXP_NEG_LUT;
+  const lutLen = EXP_NEG_LUT_SIZE;
+  const invW = INV_2_PLUS_W_LUT;
+  const invWScale = INV_2_PLUS_W_LUT_SCALE;
+  const rowRgbStride = width * 3;
+  const d16Words =
+    IS_LITTLE_ENDIAN && (depth16.byteOffset & 1) === 0
+      ? new Uint16Array(depth16.buffer, depth16.byteOffset, depth16.byteLength >> 1)
+      : null;
+
+  let offU = 0;
+  let offC = width;
+  let offD = width * 2;
+  shapeHoriRow(rawDepth, curRgb, ring, 0, offU, width, lo, invRange, enhanceSubjects);
+  shapeHoriRow(rawDepth, curRgb, ring, width, offC, width, lo, invRange, enhanceSubjects);
+  initRowVertWeights(ring, curRgb, rowW, offU, offC, width);
+  smoothed.set(ring.subarray(offU, offU + width), 0);
+  quantizeSmoothedRow(smoothed, depthU8, d16Words, 0, width, skipDepthU8);
+
   for (let y = 1; y < height - 1; y++) {
     const row = y * width;
-    let uIdx = row - width;
+    shapeHoriRow(rawDepth, curRgb, ring, row + width, offD, width, lo, invRange, enhanceSubjects);
     let idx = row;
-    let dIdx = row + width;
     let oC = row * 3;
     let oD = oC + rowRgbStride;
-    let bIdx = row << 1;
-    for (let x = 0; x < width; x++, uIdx++, idx++, dIdx++, oC += 3, oD += 3, bIdx += 2) {
-      const c = dst[idx];
-      const u = dst[uIdx];
-      const d = dst[dIdx];
+    for (let x = 0; x < width; x++, idx++, oC += 3, oD += 3) {
+      const c = ring[offC + x];
+      const u = ring[offU + x];
+      const d = ring[offD + x];
       const wu = rowW[x];
-      let wd = 0;
       const dd = d - c;
       const dd2 = dd * dd;
+      let wd = 0;
       if (dd2 < edgeThreshSq) {
         const dr = curRgb[oD] - curRgb[oC];
         const dg = curRgb[oD + 1] - curRgb[oC + 1];
         const db = curRgb[oD + 2] - curRgb[oC + 2];
         const d2 = dr * dr + dg * dg + db * db;
         if (d2 < maxRgbDistSq) {
-          const e = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
-          if (e < lutSize) wd = lut[e];
+          const k = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
+          if (k < lutLen) wd = lut[k];
         }
       }
       rowW[x] = wd;
-      const wSum = wu + wd;
-      const v = wSum === 0 ? c : (c * 2 + u * wu + d * wd) / (2 + wSum);
-      smoothed[idx] = v;
-      const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
-      const hi8 = q16 >> 8;
-      depthU8[idx] = hi8;
-      depth16[bIdx] = hi8;
-      depth16[bIdx + 1] = q16 & 0xff;
+      smoothed[idx] = (c * 2 + u * wu + d * wd) * invW[((wu + wd) * invWScale + 0.5) | 0];
     }
+    quantizeSmoothedRow(smoothed, depthU8, d16Words, row, width, skipDepthU8);
+    const tmp = offU;
+    offU = offC;
+    offC = offD;
+    offD = tmp;
+  }
+  const lastRow = (height - 1) * width;
+  smoothed.set(ring.subarray(offC, offC + width), lastRow);
+  quantizeSmoothedRow(smoothed, depthU8, d16Words, lastRow, width, skipDepthU8);
+  if (!d16Words) {
+    quantizeSmoothedToDepth16Bytes(smoothed, depth16, width * height);
   }
 }
 
-function quantizeEmaBorderRow(
-  dst: Float32Array,
+function evalEmaRow(
+  ring: Float32Array,
+  ringOff: number,
   curRgb: Uint8Array,
   prevSmoothed: Float32Array,
   activePrevRgb: Uint8Array,
   smoothed: Float32Array,
-  depthU8: Uint8Array,
-  depth16: Uint8Array,
   rowBase: number,
   width: number,
   emaAlpha: number,
@@ -1965,20 +2433,14 @@ function quantizeEmaBorderRow(
   visualConfirmsSameShot: boolean,
 ): void {
   const E = PIXEL_EMA_CONSTANTS;
-  for (
-    let x = 0, idx = rowBase, o = rowBase * 3, bIdx = rowBase << 1;
-    x < width;
-    x++, idx++, o += 3, bIdx += 2
-  ) {
-    const shaped = dst[idx];
+  for (let x = 0, idx = rowBase, o = rowBase * 3; x < width; x++, idx++, o += 3) {
+    const shaped = ring[ringOff + x];
     const prevVal = prevSmoothed[idx];
     const pdr = curRgb[o] - activePrevRgb[o];
     const pdg = curRgb[o + 1] - activePrevRgb[o + 1];
     const pdb = curRgb[o + 2] - activePrevRgb[o + 2];
-    const depthDrop = prevVal - shaped;
-    const delta = depthDrop >= 0 ? depthDrop : -depthDrop;
-    const blended =
-      (pdr | pdg | pdb) === 0 && delta <= E.deltaStaticMax
+    smoothed[idx] =
+      (pdr | pdg | pdb) === 0 && Math.abs(prevVal - shaped) <= E.deltaStaticMax
         ? staticAlpha * shaped + oneMinusStatic * prevVal
         : evalMotionAdaptiveRgbEma(
             shaped,
@@ -1992,28 +2454,27 @@ function quantizeEmaBorderRow(
             mildAlpha,
             visualConfirmsSameShot,
           );
-    smoothed[idx] = blended;
-    const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
-    const hi8 = q16 >> 8;
-    depthU8[idx] = hi8;
-    depth16[bIdx] = hi8;
-    depth16[bIdx + 1] = q16 & 0xff;
   }
 }
 
-function fusedVertBilateralRgbEmaQuantize(
-  dst: Float32Array,
+function fusedStreamBilateralRgbEmaQuantize(
+  rawDepth: Float32Array,
   curRgb: Uint8Array,
   prevSmoothed: Float32Array,
   activePrevRgb: Uint8Array,
+  ring: Float32Array,
   rowW: Float32Array,
   smoothed: Float32Array,
   depthU8: Uint8Array,
   depth16: Uint8Array,
   width: number,
   height: number,
+  lo: number,
+  invRange: number,
+  enhanceSubjects: boolean,
   emaAlpha: number,
   visualConfirmsSameShot: boolean,
+  skipDepthU8: boolean,
 ): void {
   const B = BILATERAL_SMOOTH_CONSTANTS;
   const E = PIXEL_EMA_CONSTANTS;
@@ -2022,22 +2483,33 @@ function fusedVertBilateralRgbEmaQuantize(
   const invRgbVarScale = (1 / (B.rgbSigmaPerChannel * B.rgbSigmaPerChannel * 3)) * EXP_NEG_LUT_SCALE;
   const maxRgbDistSq = B.maxRgbDistSq;
   const lut = EXP_NEG_LUT;
-  const lutSize = EXP_NEG_LUT_SIZE;
+  const lutLen = EXP_NEG_LUT_SIZE;
+  const invW = INV_2_PLUS_W_LUT;
+  const invWScale = INV_2_PLUS_W_LUT_SCALE;
   const staticAlpha = Math.max(E.staticAlphaMin, emaAlpha * E.staticAlphaScale);
   const oneMinusStatic = 1 - staticAlpha;
   const mildAlpha = Math.max(E.mildAlphaMin, emaAlpha * E.mildAlphaScale);
   const deltaStaticMax = E.deltaStaticMax;
   const lastRow = (height - 1) * width;
   const rowRgbStride = width * 3;
+  const d16Words =
+    IS_LITTLE_ENDIAN && (depth16.byteOffset & 1) === 0
+      ? new Uint16Array(depth16.buffer, depth16.byteOffset, depth16.byteLength >> 1)
+      : null;
 
-  quantizeEmaBorderRow(
-    dst,
+  let offU = 0;
+  let offC = width;
+  let offD = width * 2;
+  shapeHoriRow(rawDepth, curRgb, ring, 0, offU, width, lo, invRange, enhanceSubjects);
+  shapeHoriRow(rawDepth, curRgb, ring, width, offC, width, lo, invRange, enhanceSubjects);
+  initRowVertWeights(ring, curRgb, rowW, offU, offC, width);
+  evalEmaRow(
+    ring,
+    offU,
     curRgb,
     prevSmoothed,
     activePrevRgb,
     smoothed,
-    depthU8,
-    depth16,
     0,
     width,
     emaAlpha,
@@ -2046,63 +2518,43 @@ function fusedVertBilateralRgbEmaQuantize(
     mildAlpha,
     visualConfirmsSameShot,
   );
-  quantizeEmaBorderRow(
-    dst,
-    curRgb,
-    prevSmoothed,
-    activePrevRgb,
-    smoothed,
-    depthU8,
-    depth16,
-    lastRow,
-    width,
-    emaAlpha,
-    staticAlpha,
-    oneMinusStatic,
-    mildAlpha,
-    visualConfirmsSameShot,
-  );
+  quantizeSmoothedRow(smoothed, depthU8, d16Words, 0, width, skipDepthU8);
 
   for (let y = 1; y < height - 1; y++) {
     const row = y * width;
-    let uIdx = row - width;
+    shapeHoriRow(rawDepth, curRgb, ring, row + width, offD, width, lo, invRange, enhanceSubjects);
     let idx = row;
-    let dIdx = row + width;
     let oC = row * 3;
     let oD = oC + rowRgbStride;
-    let bIdx = row << 1;
-    for (let x = 0; x < width; x++, uIdx++, idx++, dIdx++, oC += 3, oD += 3, bIdx += 2) {
-      const c = dst[idx];
-      const u = dst[uIdx];
-      const d = dst[dIdx];
+    for (let x = 0; x < width; x++, idx++, oC += 3, oD += 3) {
+      const c = ring[offC + x];
+      const u = ring[offU + x];
+      const d = ring[offD + x];
       const wu = rowW[x];
       const rC = curRgb[oC];
       const gC = curRgb[oC + 1];
       const bC = curRgb[oC + 2];
-      let wd = 0;
       const dd = d - c;
       const dd2 = dd * dd;
+      let wd = 0;
       if (dd2 < edgeThreshSq) {
         const dr = curRgb[oD] - rC;
         const dg = curRgb[oD + 1] - gC;
         const db = curRgb[oD + 2] - bC;
         const d2 = dr * dr + dg * dg + db * db;
         if (d2 < maxRgbDistSq) {
-          const e = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
-          if (e < lutSize) wd = lut[e];
+          const k = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
+          if (k < lutLen) wd = lut[k];
         }
       }
       rowW[x] = wd;
-      const wSum = wu + wd;
-      const shaped = wSum === 0 ? c : (c * 2 + u * wu + d * wd) / (2 + wSum);
+      const shaped = (c * 2 + u * wu + d * wd) * invW[((wu + wd) * invWScale + 0.5) | 0];
       const prevVal = prevSmoothed[idx];
       const pdr = rC - activePrevRgb[oC];
       const pdg = gC - activePrevRgb[oC + 1];
       const pdb = bC - activePrevRgb[oC + 2];
-      const depthDrop = prevVal - shaped;
-      const delta = depthDrop >= 0 ? depthDrop : -depthDrop;
-      const blended =
-        (pdr | pdg | pdb) === 0 && delta <= deltaStaticMax
+      smoothed[idx] =
+        (pdr | pdg | pdb) === 0 && Math.abs(prevVal - shaped) <= deltaStaticMax
           ? staticAlpha * shaped + oneMinusStatic * prevVal
           : evalMotionAdaptiveRgbEma(
               shaped,
@@ -2116,27 +2568,51 @@ function fusedVertBilateralRgbEmaQuantize(
               mildAlpha,
               visualConfirmsSameShot,
             );
-      smoothed[idx] = blended;
-      const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
-      const hi8 = q16 >> 8;
-      depthU8[idx] = hi8;
-      depth16[bIdx] = hi8;
-      depth16[bIdx + 1] = q16 & 0xff;
     }
+    quantizeSmoothedRow(smoothed, depthU8, d16Words, row, width, skipDepthU8);
+    const tmp = offU;
+    offU = offC;
+    offC = offD;
+    offD = tmp;
+  }
+
+  evalEmaRow(
+    ring,
+    offC,
+    curRgb,
+    prevSmoothed,
+    activePrevRgb,
+    smoothed,
+    lastRow,
+    width,
+    emaAlpha,
+    staticAlpha,
+    oneMinusStatic,
+    mildAlpha,
+    visualConfirmsSameShot,
+  );
+  quantizeSmoothedRow(smoothed, depthU8, d16Words, lastRow, width, skipDepthU8);
+  if (!d16Words) {
+    quantizeSmoothedToDepth16Bytes(smoothed, depth16, width * height);
   }
 }
 
-function fusedVertBilateralPlainEmaQuantize(
-  dst: Float32Array,
+function fusedStreamBilateralPlainEmaQuantize(
+  rawDepth: Float32Array,
   curRgb: Uint8Array,
   prevSmoothed: Float32Array,
+  ring: Float32Array,
   rowW: Float32Array,
   smoothed: Float32Array,
   depthU8: Uint8Array,
   depth16: Uint8Array,
   width: number,
   height: number,
+  lo: number,
+  invRange: number,
+  enhanceSubjects: boolean,
   emaAlpha: number,
+  skipDepthU8: boolean,
 ): void {
   const B = BILATERAL_SMOOTH_CONSTANTS;
   const edgeThreshSq = B.edgeDepthThresh * B.edgeDepthThresh;
@@ -2144,66 +2620,69 @@ function fusedVertBilateralPlainEmaQuantize(
   const invRgbVarScale = (1 / (B.rgbSigmaPerChannel * B.rgbSigmaPerChannel * 3)) * EXP_NEG_LUT_SCALE;
   const maxRgbDistSq = B.maxRgbDistSq;
   const lut = EXP_NEG_LUT;
-  const lutSize = EXP_NEG_LUT_SIZE;
+  const lutLen = EXP_NEG_LUT_SIZE;
+  const invW = INV_2_PLUS_W_LUT;
+  const invWScale = INV_2_PLUS_W_LUT_SCALE;
   const keep = 1 - emaAlpha;
   const lastRow = (height - 1) * width;
   const rowRgbStride = width * 3;
+  const d16Words =
+    IS_LITTLE_ENDIAN && (depth16.byteOffset & 1) === 0
+      ? new Uint16Array(depth16.buffer, depth16.byteOffset, depth16.byteLength >> 1)
+      : null;
 
-  for (let x = 0, bIdx = 0; x < width; x++, bIdx += 2) {
-    const vT = emaAlpha * dst[x] + keep * prevSmoothed[x];
-    smoothed[x] = vT;
-    const qT = vT <= 0 ? 0 : vT >= 1 ? 65535 : (vT * 65535 + 0.5) | 0;
-    const hiT = qT >> 8;
-    depthU8[x] = hiT;
-    depth16[bIdx] = hiT;
-    depth16[bIdx + 1] = qT & 0xff;
-    const li = lastRow + x;
-    const lb = li << 1;
-    const vB = emaAlpha * dst[li] + keep * prevSmoothed[li];
-    smoothed[li] = vB;
-    const qB = vB <= 0 ? 0 : vB >= 1 ? 65535 : (vB * 65535 + 0.5) | 0;
-    const hiB = qB >> 8;
-    depthU8[li] = hiB;
-    depth16[lb] = hiB;
-    depth16[lb + 1] = qB & 0xff;
+  let offU = 0;
+  let offC = width;
+  let offD = width * 2;
+  shapeHoriRow(rawDepth, curRgb, ring, 0, offU, width, lo, invRange, enhanceSubjects);
+  shapeHoriRow(rawDepth, curRgb, ring, width, offC, width, lo, invRange, enhanceSubjects);
+  initRowVertWeights(ring, curRgb, rowW, offU, offC, width);
+
+  for (let x = 0; x < width; x++) {
+    smoothed[x] = emaAlpha * ring[offU + x] + keep * prevSmoothed[x];
   }
+  quantizeSmoothedRow(smoothed, depthU8, d16Words, 0, width, skipDepthU8);
+
   for (let y = 1; y < height - 1; y++) {
     const row = y * width;
-    let uIdx = row - width;
+    shapeHoriRow(rawDepth, curRgb, ring, row + width, offD, width, lo, invRange, enhanceSubjects);
     let idx = row;
-    let dIdx = row + width;
     let oC = row * 3;
     let oD = oC + rowRgbStride;
-    let bIdx = row << 1;
-    for (let x = 0; x < width; x++, uIdx++, idx++, dIdx++, oC += 3, oD += 3, bIdx += 2) {
-      const c = dst[idx];
-      const u = dst[uIdx];
-      const d = dst[dIdx];
+    for (let x = 0; x < width; x++, idx++, oC += 3, oD += 3) {
+      const c = ring[offC + x];
+      const u = ring[offU + x];
+      const d = ring[offD + x];
       const wu = rowW[x];
-      let wd = 0;
       const dd = d - c;
       const dd2 = dd * dd;
+      let wd = 0;
       if (dd2 < edgeThreshSq) {
         const dr = curRgb[oD] - curRgb[oC];
         const dg = curRgb[oD + 1] - curRgb[oC + 1];
         const db = curRgb[oD + 2] - curRgb[oC + 2];
         const d2 = dr * dr + dg * dg + db * db;
         if (d2 < maxRgbDistSq) {
-          const e = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
-          if (e < lutSize) wd = lut[e];
+          const k = (dd2 * invDepthVarScale + d2 * invRgbVarScale) | 0;
+          if (k < lutLen) wd = lut[k];
         }
       }
       rowW[x] = wd;
-      const wSum = wu + wd;
-      const shaped = wSum === 0 ? c : (c * 2 + u * wu + d * wd) / (2 + wSum);
-      const blended = emaAlpha * shaped + keep * prevSmoothed[idx];
-      smoothed[idx] = blended;
-      const q16 = blended <= 0 ? 0 : blended >= 1 ? 65535 : (blended * 65535 + 0.5) | 0;
-      const hi8 = q16 >> 8;
-      depthU8[idx] = hi8;
-      depth16[bIdx] = hi8;
-      depth16[bIdx + 1] = q16 & 0xff;
+      const shaped = (c * 2 + u * wu + d * wd) * invW[((wu + wd) * invWScale + 0.5) | 0];
+      smoothed[idx] = emaAlpha * shaped + keep * prevSmoothed[idx];
     }
+    quantizeSmoothedRow(smoothed, depthU8, d16Words, row, width, skipDepthU8);
+    const tmp = offU;
+    offU = offC;
+    offC = offD;
+    offD = tmp;
+  }
+  for (let x = 0, li = lastRow; x < width; x++, li++) {
+    smoothed[li] = emaAlpha * ring[offC + x] + keep * prevSmoothed[li];
+  }
+  quantizeSmoothedRow(smoothed, depthU8, d16Words, lastRow, width, skipDepthU8);
+  if (!d16Words) {
+    quantizeSmoothedToDepth16Bytes(smoothed, depth16, width * height);
   }
 }
 
@@ -2224,6 +2703,16 @@ export function normalizeDepthMap(
   if (rawDepth.length < count) {
     throw new Error(`Expected ${count} depth samples, got ${rawDepth.length}`);
   }
+  const rawF32 =
+    rawDepth instanceof Float32Array
+      ? rawDepth
+      : (() => {
+          if (rawDepthScratch.length < count) {
+            rawDepthScratch = new Float32Array(count);
+          }
+          for (let i = 0; i < count; i++) rawDepthScratch[i] = rawDepth[i];
+          return rawDepthScratch;
+        })();
 
   const activeBounds = options?.activeBounds;
   const hasBars = Boolean(activeBounds?.hasBars);
@@ -2247,7 +2736,7 @@ export function normalizeDepthMap(
     for (let y = actT; y < actB; y += step) {
       const rowBase = y * width;
       for (let x = actL; x < actR; x += step) {
-        const val = rawDepth[rowBase + x];
+        const val = rawF32[rowBase + x];
         sampleScratch[sampleCount++] = Number.isFinite(val) ? val : 0;
       }
     }
@@ -2258,22 +2747,26 @@ export function normalizeDepthMap(
       sampleScratch = new Float32Array(sampleCount);
     }
     for (let i = 0, s = 0; i < count; i += sampleStride, s++) {
-      const val = rawDepth[i];
+      const val = rawF32[i];
       sampleScratch[s] = Number.isFinite(val) ? val : 0;
     }
   }
 
   const sampleView = sampleScratch.subarray(0, sampleCount);
-  sampleView.sort();
-  const curLo = sampleView[(sampleCount * Q.loQuantile) | 0] ?? 0;
-  const curP25 = sampleView[(sampleCount * Q.p25Quantile) | 0] ?? curLo;
-  const curMed = sampleView[(sampleCount * Q.medQuantile) | 0] ?? curLo;
-  const curP75 = sampleView[(sampleCount * Q.p75Quantile) | 0] ?? curMed;
-  // Tukey-fenced 99.8th percentile upper bound: preserves foreground face/nose relief in medium-shot
-  // videos while capping isolated 2%-tail depth outlier spikes so they never pump or trigger false cuts.
-  const curP98 = sampleView[Math.max(0, Math.ceil(sampleCount * Q.p98Quantile) - 1)] ?? curLo;
-  const curP998 =
-    sampleView[Math.max(0, sampleCount - 1 - Math.floor(sampleCount * Q.p998TailFrac))] ?? curP98;
+  const lastIdx = sampleCount - 1;
+  const iLo = Math.min(lastIdx, (sampleCount * Q.loQuantile) | 0);
+  const iP25 = Math.min(lastIdx, (sampleCount * Q.p25Quantile) | 0);
+  const iMed = Math.min(lastIdx, (sampleCount * Q.medQuantile) | 0);
+  const iP75 = Math.min(lastIdx, (sampleCount * Q.p75Quantile) | 0);
+  const iP98 = Math.min(lastIdx, Math.max(0, Math.ceil(sampleCount * Q.p98Quantile) - 1));
+  const iP998 = Math.max(iP98, Math.max(0, lastIdx - Math.floor(sampleCount * Q.p998TailFrac)));
+  const curLo = sampleCount > 0 ? quickselectFloat32(sampleView, 0, lastIdx, iLo) : 0;
+  const curP25 = sampleCount > 0 ? quickselectFloat32(sampleView, iLo, lastIdx, iP25) : curLo;
+  const curMed = sampleCount > 0 ? quickselectFloat32(sampleView, iP25, lastIdx, iMed) : curLo;
+  const curP75 = sampleCount > 0 ? quickselectFloat32(sampleView, iMed, lastIdx, iP75) : curMed;
+  // Tukey-fenced 99.8th percentile upper bound preserves face relief while capping 2%-tail spikes.
+  const curP98 = sampleCount > 0 ? quickselectFloat32(sampleView, iP75, lastIdx, iP98) : curLo;
+  const curP998 = sampleCount > 0 ? quickselectFloat32(sampleView, iP98, lastIdx, iP998) : curP98;
   const curHi = Math.min(curP998, curP98 + Math.max(0, curP98 - curLo) * Q.tukeyUpperHeadroomFrac);
   const curRange = curHi - curLo;
   const curMedNorm =
@@ -2287,6 +2780,7 @@ export function normalizeDepthMap(
     options?.outSmoothed && options.outSmoothed.length === count
       ? options.outSmoothed
       : new Float32Array(count);
+  const skipDepthU8 = Boolean(options?.skipDepthU8);
   const depthU8 =
     options?.outDepthU8 && options.outDepthU8.length === count ? options.outDepthU8 : new Uint8Array(count);
   const depth16 =
@@ -2478,7 +2972,10 @@ export function normalizeDepthMap(
               alignedRange < curRange * A.alignedRangeMaxMul
             ) {
               lo = alignedLo * A.loAnchorWeight + curLo * (1 - A.loAnchorWeight);
-              const clampedAlignedHi = Math.min(alignedHi, curLo + curRange * A.alignedHiMaxRangeMul);
+              const clampedAlignedHi = Math.max(
+                curLo + curRange * A.alignedHiMinRangeMul,
+                Math.min(alignedHi, curLo + curRange * A.alignedHiMaxRangeMul),
+              );
               const hiExpand = curHi > clampedAlignedHi ? A.hiExpandWhenApproaching : A.hiExpandDefault;
               hi = clampedAlignedHi * (1 - hiExpand) + curHi * hiExpand;
               if (hi <= lo + 1e-4) {
@@ -2554,61 +3051,66 @@ export function normalizeDepthMap(
       (!prevSmoothed || !motionAdaptive || Boolean(activePrevRgb));
 
     if (canFuseSteady && curRgb) {
-      if (smoothScratch.length < count) {
-        smoothScratch = new Float32Array(count);
+      const ringNeed = width * 3;
+      if (smoothScratch.length < ringNeed) {
+        smoothScratch = new Float32Array(ringNeed);
       }
       if (smoothRowWScratch.length < width) {
         smoothRowWScratch = new Float32Array(width);
       }
-      fusedShapeAndHoriBilateral(
-        rawDepth,
-        curRgb,
-        smoothScratch,
-        smoothRowWScratch,
-        width,
-        height,
-        lo,
-        invRange,
-        enhanceSubjects,
-      );
       if (!prevSmoothed) {
-        fusedVertBilateralNoEmaQuantize(
-          smoothScratch,
+        fusedStreamBilateralNoEmaQuantize(
+          rawF32,
           curRgb,
+          smoothScratch,
           smoothRowWScratch,
           smoothed,
           depthU8,
           depth16,
           width,
           height,
+          lo,
+          invRange,
+          enhanceSubjects,
+          skipDepthU8,
         );
       } else if (motionAdaptive && activePrevRgb) {
-        fusedVertBilateralRgbEmaQuantize(
-          smoothScratch,
+        fusedStreamBilateralRgbEmaQuantize(
+          rawF32,
           curRgb,
           prevSmoothed,
           activePrevRgb,
+          smoothScratch,
           smoothRowWScratch,
           smoothed,
           depthU8,
           depth16,
           width,
           height,
+          lo,
+          invRange,
+          enhanceSubjects,
           emaAlpha,
           visualConfirmsSameShot,
+          skipDepthU8,
         );
       } else {
-        fusedVertBilateralPlainEmaQuantize(
-          smoothScratch,
+        fusedStreamBilateralPlainEmaQuantize(
+          rawF32,
           curRgb,
           prevSmoothed,
+          smoothScratch,
           smoothRowWScratch,
           smoothed,
           depthU8,
           depth16,
           width,
           height,
+          lo,
+          invRange,
+          enhanceSubjects,
           emaAlpha,
+          skipDepthU8,
         );
       }
       alreadyQuantized = true;
@@ -2672,6 +3174,10 @@ export function normalizeDepthMap(
         const deltaRampCap = E.deltaRampCap;
         const staticCameraRgbMax = E.staticCameraRgbMax;
         const staticCameraDropSnapMin = E.staticCameraDropSnapMin;
+        const staticWakeDropFullSnapMin = E.staticWakeDropFullSnapMin;
+        const staticWakeDropAlphaBase = E.staticWakeDropAlphaBase;
+        const staticWakeDropAlphaSpan = E.staticWakeDropAlphaSpan;
+        const staticWakeDropSpan = staticWakeDropFullSnapMin - staticCameraDropSnapMin;
         const rgbMotionRampStart = E.rgbMotionRampStart;
         const rgbMotionAlphaBase = E.rgbMotionAlphaBase;
         const rgbMotionAlphaSpan = E.rgbMotionAlphaSpan;
@@ -2698,6 +3204,7 @@ export function normalizeDepthMap(
             if (
               rgbDelta >= rgbSnapDelta ||
               (depthDrop >= wakeDropMin && rgbDelta >= wakeRgbDeltaMin) ||
+              depthDrop >= staticWakeDropFullSnapMin ||
               (delta >= largeDeltaMin && rgbDelta >= largeDeltaRgbMin)
             ) {
               blended = shaped;
@@ -2726,6 +3233,12 @@ export function normalizeDepthMap(
                 const motionAlpha =
                   rgbMotionAlphaBase + ((rgbDelta - rgbMotionRampStart) / rgbRampSpan) * rgbMotionAlphaSpan;
                 if (motionAlpha > alpha) alpha = motionAlpha;
+              }
+              if (depthDrop >= staticCameraDropSnapMin) {
+                const dropAlpha =
+                  staticWakeDropAlphaBase +
+                  ((depthDrop - staticCameraDropSnapMin) / staticWakeDropSpan) * staticWakeDropAlphaSpan;
+                if (dropAlpha > alpha) alpha = dropAlpha;
               }
               blended = alpha * shaped + (1 - alpha) * prevVal;
             }
@@ -2829,7 +3342,7 @@ export function normalizeDepthMap(
       const v = smoothed[i];
       const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
       const hi8 = q16 >> 8;
-      depthU8[i] = hi8;
+      if (!skipDepthU8) depthU8[i] = hi8;
       depth16[b] = hi8;
       depth16[b + 1] = q16 & 0xff;
     }
@@ -2842,7 +3355,7 @@ export function normalizeDepthMap(
         const q16 = v <= 0 ? 0 : v >= 1 ? 65535 : (v * 65535 + 0.5) | 0;
         const hi8 = q16 >> 8;
         const b = i << 1;
-        depthU8[i] = hi8;
+        if (!skipDepthU8) depthU8[i] = hi8;
         depth16[b] = hi8;
         depth16[b + 1] = q16 & 0xff;
       }
@@ -2852,7 +3365,9 @@ export function normalizeDepthMap(
   let nextLuma: Uint8Array | undefined;
   if (curLuma) {
     if (options?.outLuma && options.outLuma.length === curLuma.length) {
-      options.outLuma.set(curLuma);
+      if (options.outLuma !== curLuma) {
+        options.outLuma.set(curLuma);
+      }
       nextLuma = options.outLuma;
     } else {
       nextLuma = new Uint8Array(curLuma);
@@ -2861,7 +3376,9 @@ export function normalizeDepthMap(
   let nextRgb: Uint8Array | undefined;
   if (curRgb) {
     if (options?.outRgb && options.outRgb.length === curRgb.length) {
-      options.outRgb.set(curRgb);
+      if (options.outRgb !== curRgb) {
+        options.outRgb.set(curRgb);
+      }
       nextRgb = options.outRgb;
     } else {
       nextRgb = new Uint8Array(curRgb);
@@ -2933,15 +3450,29 @@ export function uint8ToBase64(bytes: Uint8Array): string {
   return chunks.join('');
 }
 
-export function base64ToUint8(base64: string): Uint8Array {
+export function base64ToUint8(base64: string, scratch?: Uint8Array): Uint8Array {
   const len = base64.length;
   if (len === 0) {
     return new Uint8Array(0);
   }
   if (typeof atob === 'function') {
     const bin = atob(base64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
+    const n = bin.length;
+    const out =
+      scratch && scratch.length >= n
+        ? scratch.length === n
+          ? scratch
+          : scratch.subarray(0, n)
+        : new Uint8Array(n);
+    const n4 = n & ~3;
+    let i = 0;
+    for (; i < n4; i += 4) {
+      out[i] = bin.charCodeAt(i);
+      out[i + 1] = bin.charCodeAt(i + 1);
+      out[i + 2] = bin.charCodeAt(i + 2);
+      out[i + 3] = bin.charCodeAt(i + 3);
+    }
+    for (; i < n; i++) {
       out[i] = bin.charCodeAt(i);
     }
     return out;
@@ -2950,7 +3481,12 @@ export function base64ToUint8(base64: string): Uint8Array {
   if (base64.charCodeAt(len - 1) === 61) pad++;
   if (len > 1 && base64.charCodeAt(len - 2) === 61) pad++;
   const outLen = ((len * 3) >> 2) - pad;
-  const out = new Uint8Array(outLen);
+  const out =
+    scratch && scratch.length >= outLen
+      ? scratch.length === outLen
+        ? scratch
+        : scratch.subarray(0, outLen)
+      : new Uint8Array(outLen);
 
   let outIdx = 0;
   const mainEnd = pad > 0 ? len - 4 : len;

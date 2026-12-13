@@ -111,6 +111,7 @@ class MockWebGL2 {
   public currentDepthMask = true;
   public projFirstElemByProgram = new Map<string, number>();
   public samplersByProgram = new Map<string, Record<string, number>>();
+  public floatsByProgram = new Map<string, Record<string, number>>();
   public clearEvents: Array<{ scissorTest: boolean; blend: boolean }> = [];
   public drawCalls: DrawCallRecord[] = [];
   public textureUploads: Array<{ unit: number; texId: number | null; kind: string }> = [];
@@ -134,6 +135,7 @@ class MockWebGL2 {
     const name = this.programNames[this.nextProgramId] ?? `prog_${this.nextProgramId}`;
     this.nextProgramId++;
     this.samplersByProgram.set(name, {});
+    this.floatsByProgram.set(name, {});
     return { name };
   }
   attachShader(): void {}
@@ -226,7 +228,12 @@ class MockWebGL2 {
     map[loc.uniform] = value;
     this.samplersByProgram.set(loc.prog, map);
   }
-  uniform1f(): void {}
+  uniform1f(loc: { prog: string; uniform: string } | null, value: number): void {
+    if (!loc) return;
+    const map = this.floatsByProgram.get(loc.prog) ?? {};
+    map[loc.uniform] = value;
+    this.floatsByProgram.set(loc.prog, map);
+  }
   uniform2f(): void {}
   uniform3f(): void {}
   uniform4f(): void {}
@@ -2045,12 +2052,14 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(recovered.activeXrViewportScale).toBe(1.0);
     hi480.renderer.dispose();
 
-    // Balanced 6-core 480p WebXR frame: 0 mipmap flushes, 0 EASU (1-pass SR), 2 inpaint, 4 screen draws.
+    // Balanced 6-core 480p WebXR frame: 0 mipmap flushes, 0 EASU, 1 inpaint pass, 4 screen draws.
     const bal480 = await runXrTelemetryCase(6, 854, 480);
     expect(bal480.metrics.mipmaps).toBe(0);
     expect(bal480.metrics.easu).toBe(0);
-    expect(bal480.metrics.inpaint).toBe(2);
+    expect(bal480.metrics.inpaint).toBe(1);
     expect(bal480.metrics.screen).toBe(4);
+    expect(bal480.gl.floatsByProgram.get('screen')?.uLowEndSr).toBe(1);
+    expect(bal480.renderer.getActiveRenderState().activeXrViewportScale).toBe(0.9);
     // Crossfade inpaint throttling on balanced tier: small tick refreshes JBU while skipping inpaint.
     let fakeNow = 1000;
     const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
@@ -2067,12 +2076,23 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     }
     bal480.renderer.dispose();
 
-    // Low-end 4-core 480p WebXR frame: 0 mipmap flushes, 0 EASU, 1 inpaint pass, 4 screen draws.
+    // Low-end 4-core 480p WebXR frame: 0 mipmap flushes, 0 flow, 0 EASU, 1 inpaint, 4 screen draws.
     const lo480 = await runXrTelemetryCase(4, 854, 480);
+    lo480.renderer.captureDepthRefSnapshot();
+    lo480.renderer.updateDepthMap(new Uint8Array(64 * 36).fill(170), 64, 36, 0, {
+      commitRefSnapshot: true,
+    });
+    lo480.gl.drawCalls = [];
+    lo480.xrRaf(40, lo480.frame);
     expect(lo480.metrics.mipmaps).toBe(0);
     expect(lo480.metrics.easu).toBe(0);
     expect(lo480.metrics.inpaint).toBe(1);
     expect(lo480.metrics.screen).toBe(4);
+    expect(lo480.gl.drawCalls.filter((c) => c.program === 'flow').length).toBe(0);
+    expect(lo480.gl.floatsByProgram.get('screen')?.uLowEndSr).toBe(2);
+    expect(lo480.renderer.getActiveRenderState().activeEnableOpticalFlow).toBe(false);
+    expect(lo480.renderer.getActiveRenderState().preferDepth8).toBe(true);
+    expect(lo480.renderer.getActiveRenderState().activeXrViewportScale).toBe(0.75);
     lo480.renderer.dispose();
   });
 });

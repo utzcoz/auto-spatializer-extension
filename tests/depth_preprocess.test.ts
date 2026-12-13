@@ -15,6 +15,9 @@ import {
   normalizeDepthMap,
   preSharpenRgbaInPlace,
   preSharpenRgbInPlace,
+  preSharpenRgbToNchwFloat32,
+  preSharpenRgbToNchwUnitFloat32,
+  RMA_AFFINE_ALIGN_CONSTANTS,
   resizeFloat32Bilinear,
   resizeRgbU8,
   rgbaToNchwFloat32,
@@ -815,5 +818,163 @@ describe('base64 and raw RGB transport helpers', () => {
       expect(Number.isFinite(smoothed[i])).toBe(true);
       expect(u8[i]).toBe(u16[i * 2]);
     }
+  });
+
+  it('matches fused preSharpenRgbToNchw parity, scratch base64 decode, skipDepthU8, and wake snap', () => {
+    const w = 18;
+    const h = 14;
+    const count = w * h;
+    const rgb = new Uint8Array(count * 3);
+    for (let i = 0; i < rgb.length; i++) {
+      rgb[i] = (i * 41 + (i % 7) * 19) & 0xff;
+    }
+    const rgbCopy = new Uint8Array(rgb);
+    preSharpenRgbInPlace(rgbCopy, w, h, 0.28);
+    const refNchw = rgbToNchwFloat32(rgbCopy, w, h);
+    const fusedNchw = preSharpenRgbToNchwFloat32(rgb, w, h, 0.28);
+    expect(fusedNchw).toEqual(refNchw);
+
+    const refUnit = rgbToNchwUnitFloat32(rgbCopy, w, h);
+    const fusedUnit = preSharpenRgbToNchwUnitFloat32(rgb, w, h, 0.28);
+    expect(fusedUnit).toEqual(refUnit);
+
+    const scratch = new Uint8Array(32000);
+    const largeBytes = new Uint8Array(18013);
+    for (let i = 0; i < largeBytes.length; i++) largeBytes[i] = (i * 13) & 0xff;
+    const b64 = uint8ToBase64(largeBytes);
+    const decView = base64ToUint8(b64, scratch);
+    expect(decView.buffer).toBe(scratch.buffer);
+    expect(areUint8ArraysEqual(largeBytes, decView)).toBe(true);
+
+    // skipDepthU8 keeps outDepthU8 untouched while writing outDepth16
+    const u8Untouched = new Uint8Array(count).fill(77);
+    const raw = new Float32Array(count).fill(10);
+    for (let y = 3; y < 11; y++) {
+      for (let x = 5; x < 13; x++) raw[y * w + x] = 80;
+    }
+    const skipRes = normalizeDepthMap(raw, w, h, null, 0.25, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb,
+      outDepthU8: u8Untouched,
+      skipDepthU8: true,
+    });
+    expect(skipRes.depthU8.every((v) => v === 77)).toBe(true);
+    expect(skipRes.depth16.some((v) => v > 100)).toBe(true);
+
+    // Wake release: subtle dark-on-dark wake (rgbDelta=4, depthDrop>=0.08) snaps immediately
+    // while static pixels (delta<=0.02, rgbDelta=4) remain locked.
+    const w0 = new Float32Array(count).fill(0.2);
+    const c0 = new Uint8Array(count * 3).fill(50);
+    for (let y = 3; y < 11; y++) {
+      for (let x = 4; x < 9; x++) {
+        w0[y * w + x] = 0.85;
+        const o = (y * w + x) * 3;
+        c0[o] = 54;
+        c0[o + 1] = 54;
+        c0[o + 2] = 54;
+      }
+    }
+    const s0 = normalizeDepthMap(w0, w, h, null, 0.25, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb: c0,
+    });
+    const w1 = new Float32Array(count).fill(0.2);
+    const c1 = new Uint8Array(count * 3).fill(50);
+    for (let y = 3; y < 11; y++) {
+      for (let x = 10; x < 15; x++) {
+        w1[y * w + x] = 0.85;
+        const o = (y * w + x) * 3;
+        c1[o] = 54;
+        c1[o + 1] = 54;
+        c1[o + 2] = 54;
+      }
+    }
+    const s1 = normalizeDepthMap(w1, w, h, s0.nextState, 0.25, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb: c1,
+    });
+    expect(s1.nextState.smoothed[7 * w + 6]).toBeLessThan(0.15);
+
+    // Zero-RGB-delta ViT halo wake drop (depthDrop=0.08..0.11, rgbDelta=0) releases rapidly
+    // while rising bleed (depthDrop=-0.09, rgbDelta=0) stays damped by mildAlpha.
+    const staticRgb = new Uint8Array(count * 3).fill(80);
+    const halo0 = new Float32Array(count).fill(0.2);
+    for (let y = 4; y < 10; y++) {
+      for (let x = 5; x < 13; x++) halo0[y * w + x] = 0.285;
+    }
+    const hs0 = normalizeDepthMap(halo0, w, h, null, 0.25, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      spatialSmooth: false,
+      rgb: staticRgb,
+    });
+    const prevDropVal = hs0.nextState.smoothed[7 * w + 7];
+    const halo1 = new Float32Array(count).fill(0.2);
+    for (let y = 4; y < 10; y++) {
+      for (let x = 10; x < 16; x++) halo1[y * w + x] = 0.295;
+    }
+    const hs1 = normalizeDepthMap(halo1, w, h, hs0.nextState, 0.25, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      spatialSmooth: false,
+      rgb: staticRgb,
+    });
+    const dropResidual = hs1.nextState.smoothed[7 * w + 7] - hs1.nextState.smoothed[1 * w + 1];
+    const riseDelta = hs1.nextState.smoothed[7 * w + 14] - hs0.nextState.smoothed[7 * w + 14];
+    expect(prevDropVal).toBeGreaterThan(0.7);
+    expect(dropResidual).toBeLessThan(0.25);
+    expect(riseDelta).toBeLessThan(0.15);
+  });
+
+  it('prevents RMA alignment from collapsing hi below curLo + alignedHiMinRangeMul * curRange', () => {
+    const w = 24;
+    const h = 16;
+    const count = w * h;
+    const rgb = new Uint8Array(count * 3).fill(70);
+    // Static background ramp across columns (varX > minVarX, R^2 ~ 1.0) plus a small near patch.
+    const f1 = new Float32Array(count);
+    const f2 = new Float32Array(count);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const isFg = x >= 20 && x <= 22 && y >= 5 && y <= 10;
+        const t = x / (w - 1);
+        f1[y * w + x] = isFg ? 1.0 : 0.1 + 0.3 * t;
+        // Frame 2 inflates static background gradient toward 0.1..0.55 while fg stays at 1.0,
+        // making RMA regression slope s < 1 without enough range unless clamped from below.
+        f2[y * w + x] = isFg ? 1.0 : 0.1 + 0.55 * t;
+      }
+    }
+    const r1 = normalizeDepthMap(f1, w, h, null, 0.25, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      spatialSmooth: false,
+      rgb,
+    });
+    const r2NoEma = normalizeDepthMap(f2, w, h, null, 0, {
+      enhanceSubjects: false,
+      motionAdaptive: false,
+      spatialSmooth: false,
+      rgb,
+    });
+    const r2 = normalizeDepthMap(f2, w, h, r1.nextState, 0.25, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      spatialSmooth: false,
+      rgb,
+    });
+    const curLo = r2NoEma.nextState.lo ?? 0;
+    const curHi = r2NoEma.nextState.hi ?? 1;
+    const curRange = curHi - curLo;
+    const minClampedHi = curLo + curRange * RMA_AFFINE_ALIGN_CONSTANTS.alignedHiMinRangeMul;
+    const expectedMinHi =
+      minClampedHi * (1 - RMA_AFFINE_ALIGN_CONSTANTS.hiExpandDefault) +
+      curHi * RMA_AFFINE_ALIGN_CONSTANTS.hiExpandDefault;
+    expect(r2.nextState.hi).toBeGreaterThanOrEqual(expectedMinHi - 1e-4);
   });
 });
