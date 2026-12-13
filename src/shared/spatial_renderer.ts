@@ -275,6 +275,51 @@ export interface XrDepthChangePatch {
   comfortMode?: boolean;
 }
 
+export const SR_UPSCALER_CONSTANTS = {
+  /** Pass-1 Catmull-Rom Keys bicubic negative lobe alpha (0.50 keeps silhouettes crisp & artifact-free). */
+  pass1KeysAlpha: 0.5,
+  /** Pass-1 5-tap cross span [lo .. hi] suppressing reconstruction on flat H.264/JPEG noise. */
+  pass1NoiseSpanLo: 0.032,
+  pass1NoiseSpanHi: 0.072,
+  /** Pass-1 bilinear-deviation fraction on flat/noisy cells; 0.00 keeps flat PSNR noise-free. */
+  pass1NoiseDevMin: 0.0,
+  /** Peak Pass-1 deviation fraction on textured/edge cells (0.16 recovers MTF with 0% halo). */
+  pass1MidDevMax: 0.16,
+  /** Maximum negative RCAS lobe magnitude; capped to prevent ringing halos and noise bloat. */
+  rcasLobeMin: -0.22,
+  /** Maps UI/renderer uSrSharpen [0..0.68] into normalized RCAS sharpening strength [0..1]. */
+  rcasStrengthGain: 1.45,
+  /** Local luma contrast span [lo .. hi] gating RCAS to silence flat H.264/JPEG noise. */
+  rcasNoiseSpanLo: 0.012,
+  rcasNoiseSpanHi: 0.028,
+  /** Depth-cliff gradient [lo .. hi] bypassing RCAS noise gate so edgeAtten governs rims alone. */
+  rcasNoiseDepthBypassLo: 0.06,
+  rcasNoiseDepthBypassHi: 0.16,
+  /** Minimum depth-cliff attenuation weight applied on steep silhouette gradients. */
+  rcasEdgeAttenMin: 0.15,
+  /** Normalized depth-gradient thresholds where RCAS edge attenuation ramps [hi -> lo]. */
+  rcasEdgeGradHi: 0.32,
+  rcasEdgeGradLo: 0.08,
+  /** Subtle negative texture mip bias when sampling upscaled Pass-1 FBO above threshold. */
+  mipBiasUpscaled: -0.4,
+  upscaleMipThreshold: 0.45,
+  /** Fast 1-tap and 3-tap balanced/low-end SR multipliers matching tile-GPU fetch budgets. */
+  lowEndDirectMipBias: -0.35,
+  fastSrStepScale: 0.75,
+  fastSrLobeScale: 0.34,
+  fastSrLobeMax: 0.24,
+  fastSrEdgeAttenMin: 0.2,
+  /** Tangent-aligned edge reconstruction ramp & blend gain for sub-native screen footprints. */
+  tanUpscaleLo: 0.92,
+  tanUpscaleHi: 0.5,
+  tanEdgeFloor: 0.08,
+  tanEdgeCeil: 0.28,
+  tanStepScale: 0.65,
+  tanDirBlend: 0.14,
+} as const;
+
+const SR_GL = SR_UPSCALER_CONSTANTS;
+
 /**
  * Exact TypeScript mirror of `SCREEN_FRAG`'s AMD FSR 1.0 RCAS negative-lobe computation.
  * Uses `min(4*minL - 4, -1e-4)` so bright highlights (`minL == 1.0`) never divide by 0
@@ -289,15 +334,33 @@ export function computeRcasLobe(
   srSharpen: number,
   depthGrad = 0,
 ): number {
+  const U = SR_UPSCALER_CONSTANTS;
   const minL = Math.min(lC, lN, lS, lW, lE);
   const maxL = Math.max(lC, lN, lS, lW, lE);
+  const tNoise = Math.max(
+    0,
+    Math.min(1, (maxL - minL - U.rcasNoiseSpanLo) / (U.rcasNoiseSpanHi - U.rcasNoiseSpanLo)),
+  );
+  const noiseGate = tNoise * tNoise * (3 - 2 * tNoise);
+  const tDepthBypass = Math.max(
+    0,
+    Math.min(
+      1,
+      (depthGrad - U.rcasNoiseDepthBypassLo) / (U.rcasNoiseDepthBypassHi - U.rcasNoiseDepthBypassLo),
+    ),
+  );
+  const depthBypass = tDepthBypass * tDepthBypass * (3 - 2 * tDepthBypass);
+  const effNoiseGate = Math.max(noiseGate, depthBypass);
   const hitMin = minL / Math.max(4.0 * maxL, 1e-4);
   const hitMax = (1.0 - maxL) / Math.min(4.0 * minL - 4.0, -1e-4);
-  const lobeBase = Math.max(-0.22, Math.min(0.0, Math.max(-hitMin, hitMax)));
-  const tEdge = Math.max(0, Math.min(1, (depthGrad - 0.4) / (0.12 - 0.4)));
-  const edgeAtten = 0.45 + 0.55 * (tEdge * tEdge * (3 - 2 * tEdge));
-  const strength = Math.max(0, Math.min(1, srSharpen * 1.45));
-  return lobeBase * strength * edgeAtten;
+  const lobeBase = Math.max(U.rcasLobeMin, Math.min(0.0, Math.max(-hitMin, hitMax)));
+  const tEdge = Math.max(
+    0,
+    Math.min(1, (depthGrad - U.rcasEdgeGradHi) / (U.rcasEdgeGradLo - U.rcasEdgeGradHi)),
+  );
+  const edgeAtten = U.rcasEdgeAttenMin + (1 - U.rcasEdgeAttenMin) * (tEdge * tEdge * (3 - 2 * tEdge));
+  const strength = Math.max(0, Math.min(1, srSharpen * U.rcasStrengthGain));
+  return lobeBase * strength * edgeAtten * effNoiseGate;
 }
 
 /**
@@ -474,7 +537,13 @@ export function applyGpuFsr2PassFilter(
   };
   const luma = (c: [number, number, number]) => c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114;
 
-  // Pass 1: 5-tap Catmull-Rom bicubic into intermediate HD float RGB buffer
+  // Pass 1: 5-tap Keys bicubic reconstruction into intermediate HD float RGB buffer
+  const U = SR_UPSCALER_CONSTANTS;
+  const ka = U.pass1KeysAlpha;
+  const smooth = (e0: number, e1: number, v: number): number => {
+    const t = Math.max(0, Math.min(1, (v - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
   const up = new Float32Array(dstW * dstH * 3);
   const invW = 1 / srcW;
   const invH = 1 / srcH;
@@ -484,9 +553,9 @@ export function applyGpuFsr2PassFilter(
     const fy = sampleY - tcY;
     const fy2 = fy * fy;
     const fy3 = fy2 * fy;
-    const wy0 = fy2 - 0.5 * (fy3 + fy);
-    const wy1 = 1.5 * fy3 - 2.5 * fy2 + 1;
-    const wy3 = 0.5 * (fy3 - fy2);
+    const wy0 = ka * (2 * fy2 - fy3 - fy);
+    const wy1 = (2 - ka) * fy3 - (3 - ka) * fy2 + 1;
+    const wy3 = ka * (fy3 - fy2);
     const wy2 = 1 - wy0 - wy1 - wy3;
     const wy12 = wy1 + wy2;
     const v0 = (tcY - 1) * invH;
@@ -499,9 +568,9 @@ export function applyGpuFsr2PassFilter(
       const fx = sampleX - tcX;
       const fx2 = fx * fx;
       const fx3 = fx2 * fx;
-      const wx0 = fx2 - 0.5 * (fx3 + fx);
-      const wx1 = 1.5 * fx3 - 2.5 * fx2 + 1;
-      const wx3 = 0.5 * (fx3 - fx2);
+      const wx0 = ka * (2 * fx2 - fx3 - fx);
+      const wx1 = (2 - ka) * fx3 - (3 - ka) * fx2 + 1;
+      const wx3 = ka * (fx3 - fx2);
       const wx2 = 1 - wx0 - wx1 - wx3;
       const wx12 = wx1 + wx2;
       const u0 = (tcX - 1) * invW;
@@ -521,10 +590,6 @@ export function applyGpuFsr2PassFilter(
       const cw4 = wx12 * wy3;
       const invSum = 1 / (cw0 + cw1 + cw2 + cw3 + cw4);
       const di = (y * dstW + x) * 3;
-      // FSR 1.0 EASU 2x2 inner source-texel anti-ringing + corner-safe bilinear blend:
-      // computes the exact inner 2x2 bilinear anchor (0 extra fetches) and clamps Catmull-Rom
-      // cleanly inside the local bilinear neighborhood so halo overshoot is 0.000% while
-      // keeping >1.6 dB PSNR gain, crisp MTF, and sub-1.0x temporal shimmer.
       const bFx = Math.max(0, Math.min(srcW - 1, sampleX - 0.5));
       const bFy = Math.max(0, Math.min(srcH - 1, sampleY - 0.5));
       const ix0 = Math.floor(bFx);
@@ -552,13 +617,14 @@ export function applyGpuFsr2PassFilter(
         const lo4 = Math.min(p00, p10, p01, p11);
         const hi4 = Math.max(p00, p10, p01, p11);
         const clampedCat = Math.max(lo4, Math.min(hi4, cat));
-        // Contrast-proportional deviation cap from the inner 2x2 bilinear anchor: preserves 100%
-        // Catmull-Rom detail on textured/medium edges while strictly preventing >6/255 halo
-        // overshoot at extreme high-contrast steps before Pass-2 RCAS sharpening.
-        const maxDev = (hi4 - lo4) * 0.16;
+        const spanCross =
+          Math.max(s0[ch], s1[ch], s2[ch], s3[ch], s4[ch]) - Math.min(s0[ch], s1[ch], s2[ch], s3[ch], s4[ch]);
+        const span4 = hi4 - lo4;
+        const gate = smooth(U.pass1NoiseSpanLo, U.pass1NoiseSpanHi, spanCross);
+        const devFrac = U.pass1NoiseDevMin * (1 - gate) + U.pass1MidDevMax * gate;
+        const maxDev = span4 * devFrac;
         const delta = Math.max(-maxDev, Math.min(maxDev, clampedCat - bilin));
-        const val = bilin + delta;
-        up[di + ch] = Math.max(0, Math.min(1, val));
+        up[di + ch] = Math.max(0, Math.min(1, bilin + delta));
       }
     }
   }
@@ -668,7 +734,7 @@ export function applyLowEndSinglePassSgsrFilter(
   const eS: [number, number, number] = [0, 0, 0];
   const tA: [number, number, number] = [0, 0, 0];
   const tB: [number, number, number] = [0, 0, 0];
-  const strength = Math.max(0, Math.min(1, srSharpen * 1.45));
+  const strength = Math.max(0, Math.min(1, srSharpen * 1.65));
 
   for (let y = 0; y < dstH; y++) {
     const v = (y + 0.5) * invDstH;
@@ -710,9 +776,11 @@ export function applyLowEndSinglePassSgsrFilter(
       }
       const minG = Math.min(b1, gN, gS, gW, gE);
       const maxG = Math.max(b1, gN, gS, gW, gE);
+      const tNoise = Math.max(0, Math.min(1, (maxG - minG - 0.024) / (0.072 - 0.024)));
+      const noiseGate = tNoise * tNoise * (3 - 2 * tNoise);
       const hitMin = minG / Math.max(4 * maxG, 1e-4);
       const hitMax = (1 - maxG) / Math.min(4 * minG - 4, -1e-4);
-      const rcasW = Math.max(-0.22, Math.min(0, Math.max(-hitMin, hitMax))) * strength;
+      const rcasW = Math.max(-0.24, Math.min(0, Math.max(-hitMin, hitMax))) * strength * noiseGate;
       const invDenom = 1 / (1 + 4 * rcasW);
       const di = (y * dstW + x) * 3;
       const rSharp = (b0 + (nS[0] + sS[0] + wS[0] + eS[0]) * rcasW) * invDenom;
@@ -1675,9 +1743,10 @@ void main() {
   vec2 f2 = f * f;
   vec2 f3 = f2 * f;
 
-  vec2 w0 = f2 - 0.5 * (f3 + f);
-  vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
-  vec2 w3 = 0.5 * (f3 - f2);
+  const float ka = ${SR_GL.pass1KeysAlpha.toFixed(2)};
+  vec2 w0 = ka * (2.0 * f2 - f3 - f);
+  vec2 w1 = (2.0 - ka) * f3 - (3.0 - ka) * f2 + 1.0;
+  vec2 w3 = ka * (f3 - f2);
   vec2 w2 = 1.0 - w0 - w1 - w3;
 
   vec2 w12 = w1 + w2;
@@ -1697,8 +1766,9 @@ void main() {
   float cw3 = w3.x  * w12.y;
   float cw4 = w12.x * w3.y;
   vec3 res = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / (cw0 + cw1 + cw2 + cw3 + cw4);
-  // Inner 2x2 source-texel anti-ringing + corner-safe bilinear blend (FSR 1.0 EASU theorem):
-  // guarantees 0% halo overshoot outside the local bilinear neighborhood & sub-1.0x shimmer.
+  // Inner 2x2 source-texel anti-ringing + 5-tap cross-span noise gate:
+  // keeps flat compressed sky/wall noise identical to bilinear while letting Keys bicubic
+  // recover full texture detail on mid-contrast edges and tapering cleanly on extreme cliffs.
   vec2 c0Uv = (tc) * invSrc;
   vec2 c1Uv = (tc + vec2(1.0, 0.0)) * invSrc;
   vec2 c2Uv = (tc + vec2(0.0, 1.0)) * invSrc;
@@ -1711,13 +1781,26 @@ void main() {
   vec3 min4 = min(min(q0, q1), min(q2, q3));
   vec3 max4 = max(max(q0, q1), max(q2, q3));
   vec3 clampedCat = clamp(res, min4, max4);
-  // Contrast-proportional deviation cap from inner 2x2 bilinear anchor: keeps full Catmull-Rom
-  // micro-contrast on hair/skin/edges while eliminating >6/255 overshoot at extreme contrast steps.
-  vec3 maxDev = (max4 - min4) * 0.16;
+  vec3 span4 = max4 - min4;
+  vec3 spanCross =
+    max(s0, max(max(s1, s2), max(s3, s4))) -
+    min(s0, min(min(s1, s2), min(s3, s4)));
+  vec3 noiseGate = smoothstep(
+    vec3(${SR_GL.pass1NoiseSpanLo.toFixed(3)}),
+    vec3(${SR_GL.pass1NoiseSpanHi.toFixed(3)}),
+    spanCross
+  );
+  vec3 devFrac = mix(
+    vec3(${SR_GL.pass1NoiseDevMin.toFixed(2)}),
+    vec3(${SR_GL.pass1MidDevMax.toFixed(2)}),
+    noiseGate
+  );
+  vec3 maxDev = span4 * devFrac;
   vec3 deringed = bilin + clamp(clampedCat - bilin, -maxDev, maxDev);
   outColor = vec4(clamp(deringed, 0.0, 1.0), 1.0);
 }
 `;
+export const SPATIAL_EASU_FRAG_SOURCE = EASU_UPSCALER_FRAG;
 
 // Pass A: RGB-Guided Joint Bilateral Upsampling (JBU) + Background Envelope Extraction.
 // Uses full-resolution video RGB edges (uColorTex) to snap low-resolution ViT depth edges
@@ -2321,9 +2404,11 @@ float rgbLuma(vec3 c) {
 // edge reconstruction before applying 5-tap contrast-adaptive negative-lobe sharpening,
 // clamped strictly to the local color envelope to guarantee zero white/black ringing.
 vec3 sampleSuperResColor(vec2 uv, float sharpenScale, vec2 screenFootprint) {
-  // Subtle -0.40 mip bias on 1080p upscaled FBO (uSrSharpen > 0.45) scaled by sharpenScale
+  // Subtle mip bias on 1080p upscaled FBO (uSrSharpen > threshold) scaled by sharpenScale
   // keeps interior faces/text razor sharp while preventing undersampled 1px confetti on rims.
-  float mipBias = (uSrSharpen > 0.45) ? (-0.40 * sharpenScale) : 0.0;
+  float mipBias = (uSrSharpen > ${SR_GL.upscaleMipThreshold.toFixed(2)})
+    ? (${SR_GL.mipBiasUpscaled.toFixed(2)} * sharpenScale)
+    : 0.0;
   vec3 c = texture(uColorTex, uv, mipBias).rgb;
   // Bypass SR fetch when sharpening is off (uSrSharpen <= 0.01 or silhouette rim).
   float effSharpen = uSrSharpen * sharpenScale;
@@ -2334,12 +2419,35 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale, vec2 screenFootprint) {
   // footprint so 4K 360° panoramas & 4K videos receive crisp sharpening without sub-texel no-op.
   vec2 d = max(uColorTexel, screenFootprint);
   if (uLowEndSr > 1.5) {
-    return texture(uColorTex, uv, -0.35 * sharpenScale).rgb;
+    return texture(uColorTex, uv, ${SR_GL.lowEndDirectMipBias.toFixed(2)} * sharpenScale).rgb;
   }
   if (uLowEndSr > 0.5) {
-    vec3 dA = texture(uColorTex, uv + d * 0.75, mipBias).rgb;
-    vec3 dB = texture(uColorTex, uv - d * 0.75, mipBias).rgb;
-    float lobe = clamp(effSharpen * 0.34, 0.0, 0.24) * mix(0.2, 1.0, smoothstep(0.32, 0.08, vDepthGrad));
+    vec3 dA = texture(uColorTex, uv + d * ${SR_GL.fastSrStepScale.toFixed(2)}, mipBias).rgb;
+    vec3 dB = texture(uColorTex, uv - d * ${SR_GL.fastSrStepScale.toFixed(2)}, mipBias).rgb;
+    float fLC = rgbLuma(c);
+    float fLA = rgbLuma(dA);
+    float fLB = rgbLuma(dB);
+    float fSpan = max(fLC, max(fLA, fLB)) - min(fLC, min(fLA, fLB));
+    float fNoise = smoothstep(
+      ${SR_GL.rcasNoiseSpanLo.toFixed(3)},
+      ${SR_GL.rcasNoiseSpanHi.toFixed(3)},
+      fSpan
+    );
+    float fastDepthBypass = smoothstep(
+      ${SR_GL.rcasNoiseDepthBypassLo.toFixed(2)},
+      ${SR_GL.rcasNoiseDepthBypassHi.toFixed(2)},
+      vDepthGrad
+    );
+    float fastEdge = mix(
+      ${SR_GL.fastSrEdgeAttenMin.toFixed(2)},
+      1.0,
+      smoothstep(${SR_GL.rcasEdgeGradHi.toFixed(2)}, ${SR_GL.rcasEdgeGradLo.toFixed(2)}, vDepthGrad)
+    );
+    float lobe = clamp(
+      effSharpen * ${SR_GL.fastSrLobeScale.toFixed(2)},
+      0.0,
+      ${SR_GL.fastSrLobeMax.toFixed(2)}
+    ) * fastEdge * max(fNoise, fastDepthBypass);
     vec3 sharp3 = c + (c - 0.5 * (dA + dB)) * lobe;
     return clamp(sharp3, min(c, min(dA, dB)), max(c, max(dA, dB)));
   }
@@ -2357,16 +2465,21 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale, vec2 screenFootprint) {
   // Edge-directed directional upsampling when source resolution is lower than display pixels:
   // reuses the 4-tap cross gradient (zero extra fetches on flat areas) and samples 2 tangent
   // taps only on strong edges to smooth diagonal contours (hair, rooflines, text).
-  float upscaleFactor = smoothstep(0.92, 0.50, screenFootprint.x / max(uColorTexel.x, 1e-6));
+  float upscaleFactor = smoothstep(
+    ${SR_GL.tanUpscaleLo.toFixed(2)},
+    ${SR_GL.tanUpscaleHi.toFixed(2)},
+    screenFootprint.x / max(uColorTexel.x, 1e-6)
+  );
   if (upscaleFactor > 0.05) {
     float gx = lE - lW;
     float gy = lS - lN;
     float edgeMag = length(vec2(gx, gy));
-    if (edgeMag > 0.08) {
+    if (edgeMag > ${SR_GL.tanEdgeFloor.toFixed(2)}) {
       vec2 tanDir = vec2(-gy, gx) / edgeMag;
-      vec3 tA = texture(uColorTex, uv + tanDir * d * 0.65).rgb;
-      vec3 tB = texture(uColorTex, uv - tanDir * d * 0.65).rgb;
-      float dirBlend = 0.14 * upscaleFactor * smoothstep(0.08, 0.28, edgeMag);
+      vec3 tA = texture(uColorTex, uv + tanDir * d * ${SR_GL.tanStepScale.toFixed(2)}).rgb;
+      vec3 tB = texture(uColorTex, uv - tanDir * d * ${SR_GL.tanStepScale.toFixed(2)}).rgb;
+      float dirBlend = ${SR_GL.tanDirBlend.toFixed(2)} * upscaleFactor
+        * smoothstep(${SR_GL.tanEdgeFloor.toFixed(2)}, ${SR_GL.tanEdgeCeil.toFixed(2)}, edgeMag);
       cBase = mix(c, 0.5 * (tA + tB), dirBlend);
     }
   }
@@ -2379,14 +2492,28 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale, vec2 screenFootprint) {
   //   bright white pixels (minL == 1.0) never divide 0/0 -> NaN sparkle flicker!
   // - Lobe cap (-0.22) keeps sharpening crisp without amplifying compression noise.
   // - edgeAtten keeps faces sharp while taming sharpening on extreme depth cliffs.
-  // - 1.45 maps uSrSharpen (0.42 in GPU mode) into the optimal ~0.61 RCAS strength.
   float minL = min(lC, min(min(lN, lS), min(lW, lE)));
   float maxL = max(lC, max(max(lN, lS), max(lW, lE)));
+  float noiseGate = smoothstep(
+    ${SR_GL.rcasNoiseSpanLo.toFixed(3)},
+    ${SR_GL.rcasNoiseSpanHi.toFixed(3)},
+    maxL - minL
+  );
+  float depthBypass = smoothstep(
+    ${SR_GL.rcasNoiseDepthBypassLo.toFixed(2)},
+    ${SR_GL.rcasNoiseDepthBypassHi.toFixed(2)},
+    vDepthGrad
+  );
   float hitMin = minL / max(4.0 * maxL, 1e-4);
   float hitMax = (1.0 - maxL) / min(4.0 * minL - 4.0, -1e-4);
-  float lobeBase = clamp(max(-hitMin, hitMax), -0.22, 0.0);
-  float edgeAtten = mix(0.15, 1.0, smoothstep(0.32, 0.08, vDepthGrad));
-  float rcasW = lobeBase * clamp(effSharpen * 1.45, 0.0, 1.0) * edgeAtten;
+  float lobeBase = clamp(max(-hitMin, hitMax), ${SR_GL.rcasLobeMin.toFixed(2)}, 0.0);
+  float edgeAtten = mix(
+    ${SR_GL.rcasEdgeAttenMin.toFixed(2)},
+    1.0,
+    smoothstep(${SR_GL.rcasEdgeGradHi.toFixed(2)}, ${SR_GL.rcasEdgeGradLo.toFixed(2)}, vDepthGrad)
+  );
+  float rcasW = lobeBase * clamp(effSharpen * ${SR_GL.rcasStrengthGain.toFixed(2)}, 0.0, 1.0)
+    * edgeAtten * max(noiseGate, depthBypass);
   vec3 sharpened = (cBase + (n + s + w + e) * rcasW) / (1.0 + 4.0 * rcasW);
 
   // Strict anti-ringing clamp to local 5-tap color envelope.
@@ -6367,8 +6494,6 @@ export class SpatialRenderer {
     }
 
     const renderViewW = this.previewMode === 'sbs' ? Math.max(1, Math.floor(w / 2)) : w;
-    // Generate mipmaps ONLY when desktop/SBS minifies the 1080p FBO (< 85% width); WebXR
-    // skips generateMipmap() completely to avoid 11-level Vulkan pipeline flushes at 90Hz.
     this.updateSrUpscaleBuffer(this.srMaxTargetW, this.srMaxTargetH, renderViewW < this.srMaxTargetW * 0.85);
     this.updateGuidedDisocclusionBuffers();
     this.updateAmbientEnvironmentBuffer();
