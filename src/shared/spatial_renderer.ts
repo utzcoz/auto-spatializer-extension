@@ -7,6 +7,10 @@ import {
   computeAdaptiveRenderTier,
   computeSafeXrScaleFactor,
   getPlatformRuntimeInfo,
+  type PlatformKind,
+  RENDER_TIER_PRESETS,
+  RENDER_TIER_THRESHOLDS,
+  type RenderQualityTier,
   selectPreferredXrMode,
   type XrSessionMode,
 } from './platform_compat';
@@ -40,6 +44,25 @@ import {
 } from './vr_comfort';
 
 export const XR_HUD_AUTO_HIDE_MS = 3000;
+
+export const THERMAL_ADAPTATION_CONFIG = {
+  /** Initial XR warmup frames ignored so cold shader/texture uploads never trigger false downgrades. */
+  warmupFrames: 5,
+  /** Upper frame-delta bound (ms) filtering pause/blur resume gaps out of the rolling EMA. */
+  maxValidFrameDeltaMs: 250,
+  /** Smoothing factor for rolling XR frame interval EMA. */
+  emaAlpha: 0.18,
+  /** Consecutive over-budget updates required before stepping down runtime GPU tier. */
+  downgradeStreakFrames: 12,
+  /** Fraction of targetFrameMs required before stepping quality tier back up. */
+  recoveryBudgetRatio: 0.88,
+  /** Consecutive under-budget updates required before stepping quality tier back up. */
+  recoveryStreakFrames: 45,
+  /** Viewport scale factor applied when thermally throttled down to low tier from a higher tier. */
+  severeThermalViewportScale: 0.85,
+  /** Minimum depth crossfade delta triggering BG_INPAINT refresh when color/depth didn't change. */
+  inpaintCrossfadeStepThresh: 0.14,
+} as const;
 
 export const DESKTOP_VIEW_CONFIG = {
   /** Virtual screen Z distance (m) for desktop SBS/Anaglyph preview; matches XR cinema comfort distance. */
@@ -1658,6 +1681,7 @@ uniform float uDepthLerp;
 uniform vec2 uDepthTexel;
 uniform vec4 uCropRect;
 uniform float uColorMipLod;
+uniform float uJbuFastMode;
 out vec4 outColor;
 
 float sampleRawDepth(vec2 uv, vec2 flow) {
@@ -1684,17 +1708,23 @@ void main() {
   // that previously punched vertical tears through moving people's shirts, eyes, and faces!).
   vec2 flow = vec2(0.0);
   if (uHasFlow > 0.5) {
-    vec2 fs = uMaxFlowUv * 0.65;
     vec3 fC = texture(uFlowTex, uv).rgb;
-    vec3 fL = texture(uFlowTex, clamp(uv - vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
-    vec3 fR = texture(uFlowTex, clamp(uv + vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
-    vec3 fU = texture(uFlowTex, clamp(uv - vec2(0.0, fs.y), 0.0, 1.0)).rgb;
-    vec3 fD = texture(uFlowTex, clamp(uv + vec2(0.0, fs.y), 0.0, 1.0)).rgb;
-    float wSum = fC.b * 2.0 + fL.b + fR.b + fU.b + fD.b;
-    if (wSum > 0.45) {
-      vec2 avgEnc = (fC.rg * fC.b * 2.0 + fL.rg * fL.b + fR.rg * fR.b + fU.rg * fU.b + fD.rg * fD.b) / wSum;
-      float consensusGate = smoothstep(0.45, 1.6, wSum);
-      flow = (avgEnc - 0.5) * 2.0 * uMaxFlowUv * consensusGate;
+    if (uJbuFastMode > 0.5) {
+      if (fC.b > 0.25) {
+        flow = (fC.rg - 0.5) * 2.0 * uMaxFlowUv * smoothstep(0.25, 0.75, fC.b);
+      }
+    } else {
+      vec2 fs = uMaxFlowUv * 0.65;
+      vec3 fL = texture(uFlowTex, clamp(uv - vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
+      vec3 fR = texture(uFlowTex, clamp(uv + vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
+      vec3 fU = texture(uFlowTex, clamp(uv - vec2(0.0, fs.y), 0.0, 1.0)).rgb;
+      vec3 fD = texture(uFlowTex, clamp(uv + vec2(0.0, fs.y), 0.0, 1.0)).rgb;
+      float wSum = fC.b * 2.0 + fL.b + fR.b + fU.b + fD.b;
+      if (wSum > 0.45) {
+        vec2 avgEnc = (fC.rg * fC.b * 2.0 + fL.rg * fL.b + fR.rg * fR.b + fU.rg * fU.b + fD.rg * fD.b) / wSum;
+        float consensusGate = smoothstep(0.45, 1.6, wSum);
+        flow = (avgEnc - 0.5) * 2.0 * uMaxFlowUv * consensusGate;
+      }
     }
   }
   float dC = sampleRawDepth(uv, flow);
@@ -1724,7 +1754,11 @@ void main() {
   float maxOuterNbr = dC;
   float maxDiff = 0.0;
 
+  int jbuTapCount = (uJbuFastMode > 0.5) ? 4 : 8;
   for (int i = 0; i < 8; i++) {
+    if (i >= jbuTapCount) {
+      break;
+    }
     vec2 nuv = clamp(uv + offsets[i], 0.0, 1.0);
     float dn = sampleRawDepth(nuv, flow);
     vec3 cn = textureLod(uColorTex, toColorUv(nuv), uColorMipLod).rgb;
@@ -1747,13 +1781,15 @@ void main() {
     maxOuterNbr = max(maxOuterNbr, dn);
     maxDiff = max(maxDiff, dAbs);
   }
-  // Tight 4-tap cardinal outer depth guard (1.75 depth texels) erases stray 2px dark hair
-  // wisps on Layer 0 without over-dilating a wide halo cap around subjects.
-  vec2 r3 = uDepthTexel * 1.75;
-  maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv - vec2(r3.x, 0.0), 0.0, 1.0), flow));
-  maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv + vec2(r3.x, 0.0), 0.0, 1.0), flow));
-  maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv - vec2(0.0, r3.y), 0.0, 1.0), flow));
-  maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv + vec2(0.0, r3.y), 0.0, 1.0), flow));
+  if (uJbuFastMode <= 0.5) {
+    // Tight 4-tap cardinal outer depth guard (1.75 depth texels) erases stray 2px dark hair
+    // wisps on Layer 0 without over-dilating a wide halo cap around subjects.
+    vec2 r3 = uDepthTexel * 1.75;
+    maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv - vec2(r3.x, 0.0), 0.0, 1.0), flow));
+    maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv + vec2(r3.x, 0.0), 0.0, 1.0), flow));
+    maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv - vec2(0.0, r3.y), 0.0, 1.0), flow));
+    maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv + vec2(0.0, r3.y), 0.0, 1.0), flow));
+  }
 
   float guidedDepth = sumD / max(sumW, 1e-4);
   // Cliff-safe perceptual local disparity contrast (Didyk SIGGRAPH 2011): enhances local 3D
@@ -1780,7 +1816,11 @@ void main() {
     vec2(-0.75, 0.55), vec2(0.75, 0.55)
   );
   float minWide = minNear;
+  int bgTapCount = (uJbuFastMode > 0.5) ? 2 : 6;
   for (int i = 0; i < 6; i++) {
+    if (i >= bgTapCount) {
+      break;
+    }
     minNear = min(minNear, sampleRawDepth(clamp(uv + bgDirs[i] * rBg1, 0.0, 1.0), flow));
     minWide = min(minWide, sampleRawDepth(clamp(uv + bgDirs[i] * rBg2, 0.0, 1.0), flow));
   }
@@ -1822,7 +1862,7 @@ uniform float uPassIndex;
 out vec4 outColor;
 
 vec4 sampleSrcLod(vec2 uv) {
-  if (uPassIndex < 0.5) {
+  if (uPassIndex < 0.5 || uPassIndex > 1.5) {
     vec2 cuv = uCropRect.xy + uv * uCropRect.zw;
     float fgMask = textureLod(uGuidedDepthTex, uv, 0.0).a;
     return vec4(textureLod(uSrcTex, cuv, 0.0).rgb, 1.0 - fgMask);
@@ -1855,6 +1895,48 @@ void main() {
   dirs[2] = vec2(-0.92, -0.38);
   dirs[3] = vec2(0.92, -0.38);
   dirs[4] = vec2(0.0, -0.85);
+
+  // Single-pass combined directional fill (uPassIndex > 1.5) for low-end mobile GPUs.
+  if (uPassIndex > 1.5) {
+    float selfDepth = g.r;
+    float bgDepth = g.b;
+    bool isOverhangFg = (selfDepth - bgDepth) > 0.08;
+    vec3 colSum = vec3(0.0);
+    float wSum = 0.0;
+    for (int i = 0; i < 4; i++) {
+      vec2 dir = dirs[i];
+      float horizBias = (i < 2) ? 1.50 : 0.85;
+      float hitRad = -1.0;
+      float hitDepth = bgDepth;
+      float hitValid = 0.0;
+      for (int s = 0; s < 4; s++) {
+        float fs = float(s);
+        float rad = 2.0 + fs * (3.5 + fs * 1.25);
+        vec4 gn = textureLod(uGuidedDepthTex, clamp(uv + dir * rad * uTexel, 0.0, 1.0), 0.0);
+        float valid = evalBgValid(gn, selfDepth, isOverhangFg);
+        if (valid > 0.15) {
+          hitRad = rad;
+          hitDepth = gn.r;
+          hitValid = valid;
+          break;
+        }
+      }
+      if (hitRad > 0.0) {
+        float clearRad = hitRad + 1.0;
+        vec4 gClr = textureLod(uGuidedDepthTex, clamp(uv + dir * clearRad * uTexel, 0.0, 1.0), 0.0);
+        float pickRad = (evalBgValid(gClr, selfDepth, isOverhangFg) > 0.5) ? clearRad : hitRad;
+        vec3 hitCol = sampleSrcLod(clamp(uv + dir * pickRad * uTexel, 0.0, 1.0)).rgb;
+        float softBgPref = exp(-max(0.0, hitDepth - bgDepth) * ${BI_GL.softBgDepthFalloff.toFixed(1)});
+        float w = hitValid * softBgPref * horizBias / (0.6 + hitRad * hitRad * 0.08);
+        colSum += hitCol * w;
+        wSum += w;
+      }
+    }
+    vec3 filled = (wSum > 1e-6) ? (colSum / wSum) : base.rgb;
+    float fillWeight = smoothstep(0.0, ${BI_GL.fillWeightMax.toFixed(4)}, wSum);
+    outColor = vec4(mix(base.rgb, filled, fillWeight), 1.0);
+    return;
+  }
 
   // Pass 0: First-hit boundary-seeking ray march with premultiplied-alpha output.
   if (uPassIndex < 0.5) {
@@ -2166,6 +2248,8 @@ uniform float uSrSharpen;
 uniform vec3 uBackdropColor;
 uniform float uPortalFeather;
 uniform float uArPassthrough;
+uniform float uLayer0Fast;
+uniform float uLowEndSr;
 out vec4 outColor;
 
 // ITU-R BT.601/709 perceptual luma weights for edge-gradient and RCAS contrast estimation.
@@ -2190,6 +2274,13 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale, vec2 screenFootprint) {
   // Match tap spacing to the larger of native texel size or active screen-space mip
   // footprint so 4K 360° panoramas & 4K videos receive crisp sharpening without sub-texel no-op.
   vec2 d = max(uColorTexel, screenFootprint);
+  if (uLowEndSr > 0.5) {
+    vec3 dA = texture(uColorTex, uv + d * 0.75, mipBias).rgb;
+    vec3 dB = texture(uColorTex, uv - d * 0.75, mipBias).rgb;
+    float lobe = clamp(effSharpen * 0.34, 0.0, 0.24) * mix(0.2, 1.0, smoothstep(0.32, 0.08, vDepthGrad));
+    vec3 sharp3 = c + (c - 0.5 * (dA + dB)) * lobe;
+    return clamp(sharp3, min(c, min(dA, dB)), max(c, max(dA, dB)));
+  }
   vec3 n = texture(uColorTex, uv + vec2(0.0, -d.y), mipBias).rgb;
   vec3 s = texture(uColorTex, uv + vec2(0.0,  d.y), mipBias).rgb;
   vec3 w = texture(uColorTex, uv + vec2(-d.x, 0.0), mipBias).rgb;
@@ -2283,18 +2374,23 @@ void main() {
     // Layer 0 (Watertight Background Sheet): softly feather inpaintMix (0.06..0.42) so
     // the 2px dark hair bokeh rim is cleanly replaced while transitions stay seamless.
     float inpaintMix = smoothstep(0.06, 0.42, gPix.a);
-    float bgSrAtten = smoothstep(0.22, 0.06, gPix.g);
     vec3 bgRgb;
     if (inpaintMix > 0.99) {
       bgRgb = texture(uBgInpaintTex, vClampedUv).rgb;
-    } else if (inpaintMix < 0.01) {
-      bgRgb = sampleSuperResColor(vTexUv, bgSrAtten, screenFootprint);
+    } else if (uLayer0Fast > 0.5) {
+      vec3 rawBg = texture(uColorTex, vTexUv).rgb;
+      bgRgb = (inpaintMix < 0.01) ? rawBg : mix(rawBg, texture(uBgInpaintTex, vClampedUv).rgb, inpaintMix);
     } else {
-      bgRgb = mix(
-        sampleSuperResColor(vTexUv, bgSrAtten, screenFootprint),
-        texture(uBgInpaintTex, vClampedUv).rgb,
-        inpaintMix
-      );
+      float bgSrAtten = smoothstep(0.22, 0.06, gPix.g);
+      if (inpaintMix < 0.01) {
+        bgRgb = sampleSuperResColor(vTexUv, bgSrAtten, screenFootprint);
+      } else {
+        bgRgb = mix(
+          sampleSuperResColor(vTexUv, bgSrAtten, screenFootprint),
+          texture(uBgInpaintTex, vClampedUv).rgb,
+          inpaintMix
+        );
+      }
     }
     outColor = vec4(bgRgb, mask);
     return;
@@ -3459,6 +3555,20 @@ export class SpatialRenderer {
   private srUpscaleMipmapped = false;
   private lastSrCropKey = '';
   private readonly renderTier: AdaptiveRenderTierConfig;
+  private readonly platformKind: PlatformKind;
+  private readonly hardwareConcurrency: number;
+  private readonly maxTextureSize: number | undefined;
+  private activeTier: RenderQualityTier;
+  private activeSrPasses: 1 | 2;
+  private activeLayer1Passes: 1 | 2;
+  private activeJbuFastMode: boolean;
+  private activeInpaintPasses: 1 | 2;
+  private activeLayer0Fast: boolean;
+  private activeLowEndSr: boolean;
+  private activeXrViewportScale = 1.0;
+  private thermalEmaMs = RENDER_TIER_THRESHOLDS.defaultTargetFrameMs;
+  private thermalDowngradeStreak = 0;
+  private thermalRecoveryStreak = 0;
   private readonly guidedFboW: number;
   private readonly guidedFboH: number;
   private readonly inpaintFboW: number;
@@ -3476,7 +3586,9 @@ export class SpatialRenderer {
   private envAmbActiveFrames = 0;
   private envAmbLastUpdateMs = 0;
   private guidedBuffersDirty = true;
+  private inpaintColorDirty = true;
   private lastGuidedLerp = -1;
+  private lastInpaintLerp = -1;
   private lastGuidedCropKey = '';
   private readonly exitPanelTex: WebGLTexture;
   private readonly recenterPanelTex: WebGLTexture;
@@ -3558,6 +3670,8 @@ export class SpatialRenderer {
   private readonly uBgInpaintTexLoc: WebGLUniformLocation | null;
   private readonly uLayerMode: WebGLUniformLocation | null;
   private readonly uGridStep: WebGLUniformLocation | null;
+  private readonly uLayer0Fast: WebGLUniformLocation | null;
+  private readonly uLowEndSr: WebGLUniformLocation | null;
 
   private readonly uJbuColorTexLoc: WebGLUniformLocation | null;
   private readonly uJbuDepthTexLoc: WebGLUniformLocation | null;
@@ -3569,6 +3683,7 @@ export class SpatialRenderer {
   private readonly uJbuDepthTexel: WebGLUniformLocation | null;
   private readonly uJbuCropRect: WebGLUniformLocation | null;
   private readonly uJbuColorMipLod: WebGLUniformLocation | null;
+  private readonly uJbuFastMode: WebGLUniformLocation | null;
 
   private readonly uFlowDownColorTexLoc: WebGLUniformLocation | null;
   private readonly uFlowDownCropRect: WebGLUniformLocation | null;
@@ -3734,11 +3849,21 @@ export class SpatialRenderer {
     const maxTexParam = Number(
       typeof gl.MAX_TEXTURE_SIZE === 'number' ? gl.getParameter(gl.MAX_TEXTURE_SIZE) : NaN,
     );
+    this.platformKind = platform;
+    this.hardwareConcurrency = hardwareConcurrency;
+    this.maxTextureSize = Number.isFinite(maxTexParam) && maxTexParam >= 256 ? maxTexParam : undefined;
     this.renderTier = computeAdaptiveRenderTier({
       platform,
       hardwareConcurrency,
-      maxTextureSize: Number.isFinite(maxTexParam) && maxTexParam >= 256 ? maxTexParam : undefined,
+      maxTextureSize: this.maxTextureSize,
     });
+    this.activeTier = this.renderTier.tier;
+    this.activeSrPasses = this.renderTier.srPasses;
+    this.activeLayer1Passes = this.renderTier.layer1Passes;
+    this.activeJbuFastMode = this.renderTier.jbuFastMode;
+    this.activeInpaintPasses = this.renderTier.inpaintPasses;
+    this.activeLayer0Fast = this.renderTier.layer0FastPath;
+    this.activeLowEndSr = this.renderTier.layer1FastSr;
     this.gridCols = this.renderTier.meshCols;
     this.gridRows = this.renderTier.meshRows;
     this.guidedFboW = this.renderTier.guidedFboW;
@@ -3782,6 +3907,8 @@ export class SpatialRenderer {
     this.uBgInpaintTexLoc = gl.getUniformLocation(this.screenProgram, 'uBgInpaintTex');
     this.uLayerMode = gl.getUniformLocation(this.screenProgram, 'uLayerMode');
     this.uGridStep = gl.getUniformLocation(this.screenProgram, 'uGridStep');
+    this.uLayer0Fast = gl.getUniformLocation(this.screenProgram, 'uLayer0Fast');
+    this.uLowEndSr = gl.getUniformLocation(this.screenProgram, 'uLowEndSr');
 
     this.uJbuColorTexLoc = gl.getUniformLocation(this.jbuProgram, 'uColorTex');
     this.uJbuDepthTexLoc = gl.getUniformLocation(this.jbuProgram, 'uDepthTex');
@@ -3793,6 +3920,7 @@ export class SpatialRenderer {
     this.uJbuDepthTexel = gl.getUniformLocation(this.jbuProgram, 'uDepthTexel');
     this.uJbuCropRect = gl.getUniformLocation(this.jbuProgram, 'uCropRect');
     this.uJbuColorMipLod = gl.getUniformLocation(this.jbuProgram, 'uColorMipLod');
+    this.uJbuFastMode = gl.getUniformLocation(this.jbuProgram, 'uJbuFastMode');
 
     this.uFlowDownColorTexLoc = gl.getUniformLocation(this.flowDownsampleProgram, 'uColorTex');
     this.uFlowDownCropRect = gl.getUniformLocation(this.flowDownsampleProgram, 'uCropRect');
@@ -4019,10 +4147,20 @@ export class SpatialRenderer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       return { tex, fbo, isHalfFloat };
     };
-    const guidedTarget = createOffscreenTarget(5, this.guidedFboW, this.guidedFboH, true);
+    const guidedTarget = createOffscreenTarget(
+      5,
+      this.guidedFboW,
+      this.guidedFboH,
+      this.renderTier.guidedFormat === 'rgba16f',
+    );
     this.guidedDepthTex = guidedTarget.tex;
     this.guidedDepthFbo = guidedTarget.fbo;
-    const bgTargetA = createOffscreenTarget(6, this.inpaintFboW, this.inpaintFboH, false);
+    const bgTargetA = createOffscreenTarget(
+      6,
+      this.renderTier.inpaintPasses === 2 ? this.inpaintFboW : 1,
+      this.renderTier.inpaintPasses === 2 ? this.inpaintFboH : 1,
+      false,
+    );
     this.bgInpaintTexA = bgTargetA.tex;
     this.bgInpaintFboA = bgTargetA.fbo;
     const bgTargetB = createOffscreenTarget(7, this.inpaintFboW, this.inpaintFboH, false);
@@ -4335,6 +4473,7 @@ export class SpatialRenderer {
     }
     this.colorTexel = [1 / width, 1 / height];
     this.guidedBuffersDirty = true;
+    this.inpaintColorDirty = true;
     this.flowColorDirty = true;
     this.srUpscaleDirty = true;
     if (!this.envAmbSeeded) {
@@ -4533,6 +4672,7 @@ export class SpatialRenderer {
 
     this.depthTexel = [1 / width, 1 / height];
     this.guidedBuffersDirty = true;
+    this.inpaintColorDirty = true;
     if (this.firstDepthAtMs === null) {
       this.firstDepthAtMs = performance.now();
     }
@@ -4580,7 +4720,9 @@ export class SpatialRenderer {
     this.hasFlowRef = false;
     this.hasFlowPending = false;
     this.lastGuidedLerp = -1;
+    this.lastInpaintLerp = -1;
     this.guidedBuffersDirty = true;
+    this.inpaintColorDirty = true;
   }
 
   /**
@@ -4682,6 +4824,96 @@ export class SpatialRenderer {
 
   public get isHudVisible(): boolean {
     return this.hudVisible;
+  }
+
+  public getActiveRenderState(): {
+    baseTier: RenderQualityTier;
+    activeTier: RenderQualityTier;
+    activeSrPasses: 1 | 2;
+    activeLayer1Passes: 1 | 2;
+    activeInpaintPasses: 1 | 2;
+    activeJbuFastMode: boolean;
+    activeXrViewportScale: number;
+  } {
+    return {
+      baseTier: this.renderTier.tier,
+      activeTier: this.activeTier,
+      activeSrPasses: this.activeSrPasses,
+      activeLayer1Passes: this.activeLayer1Passes,
+      activeInpaintPasses: this.activeInpaintPasses,
+      activeJbuFastMode: this.activeJbuFastMode,
+      activeXrViewportScale: this.activeXrViewportScale,
+    };
+  }
+
+  private applyActiveRenderTier(tier: RenderQualityTier): void {
+    const rank = (t: RenderQualityTier): number => (t === 'low' ? 0 : t === 'balanced' ? 1 : 2);
+    const cappedTier = rank(tier) > rank(this.renderTier.tier) ? this.renderTier.tier : tier;
+    const preset = RENDER_TIER_PRESETS[cappedTier];
+    const passTopologyChanged =
+      this.activeJbuFastMode !== preset.jbuFastMode || this.activeInpaintPasses !== preset.inpaintPasses;
+    this.activeTier = cappedTier;
+    this.activeSrPasses = preset.srPasses;
+    this.activeLayer1Passes = preset.layer1Passes;
+    this.activeJbuFastMode = preset.jbuFastMode;
+    this.activeInpaintPasses = preset.inpaintPasses;
+    this.activeLayer0Fast = preset.layer0FastPath;
+    this.activeLowEndSr = preset.layer1FastSr;
+    this.activeXrViewportScale =
+      cappedTier === 'low' && this.renderTier.tier !== 'low'
+        ? THERMAL_ADAPTATION_CONFIG.severeThermalViewportScale
+        : 1.0;
+    if (passTopologyChanged) {
+      this.guidedBuffersDirty = true;
+      this.inpaintColorDirty = true;
+    }
+  }
+
+  private resetThermalAdaptationState(): void {
+    this.thermalEmaMs = RENDER_TIER_THRESHOLDS.defaultTargetFrameMs;
+    this.thermalDowngradeStreak = 0;
+    this.thermalRecoveryStreak = 0;
+    this.applyActiveRenderTier(this.renderTier.tier);
+  }
+
+  private updateRuntimeThermalTier(frameDeltaMs: number): void {
+    const T = THERMAL_ADAPTATION_CONFIG;
+    this.thermalEmaMs += (frameDeltaMs - this.thermalEmaMs) * T.emaAlpha;
+    const rank = (t: RenderQualityTier): number => (t === 'low' ? 0 : t === 'balanced' ? 1 : 2);
+    const desired = computeAdaptiveRenderTier({
+      platform: this.platformKind,
+      hardwareConcurrency: this.hardwareConcurrency,
+      maxTextureSize: this.maxTextureSize,
+      avgFrameMs: this.thermalEmaMs,
+      targetFrameMs: RENDER_TIER_THRESHOLDS.defaultTargetFrameMs,
+    });
+    const baseRank = rank(this.renderTier.tier);
+    const desiredRank = Math.min(baseRank, rank(desired.tier));
+    const curRank = rank(this.activeTier);
+    if (desiredRank < curRank) {
+      this.thermalDowngradeStreak++;
+      this.thermalRecoveryStreak = 0;
+      if (this.thermalDowngradeStreak >= T.downgradeStreakFrames) {
+        this.thermalDowngradeStreak = 0;
+        const nextTier: RenderQualityTier = desiredRank === 0 ? 'low' : 'balanced';
+        this.applyActiveRenderTier(nextTier);
+      }
+      return;
+    }
+    this.thermalDowngradeStreak = 0;
+    if (
+      desiredRank > curRank &&
+      curRank < baseRank &&
+      this.thermalEmaMs <= RENDER_TIER_THRESHOLDS.defaultTargetFrameMs * T.recoveryBudgetRatio
+    ) {
+      this.thermalRecoveryStreak++;
+      if (this.thermalRecoveryStreak >= T.recoveryStreakFrames) {
+        this.thermalRecoveryStreak = 0;
+        this.applyActiveRenderTier(desired.tier);
+      }
+      return;
+    }
+    this.thermalRecoveryStreak = 0;
   }
 
   /**
@@ -4992,6 +5224,7 @@ export class SpatialRenderer {
       this.lastXrViewerPos = null;
       this.lastXrViewerYaw = null;
       this.lastXrFrameTimeMs = -1;
+      this.resetThermalAdaptationState();
       this.controllerRays = [];
       this.wakeSuppressUntilMs = 0;
       this.onXrStateChange?.(false);
@@ -5006,11 +5239,13 @@ export class SpatialRenderer {
         ? ` (${layer.framebufferWidth}x${layer.framebufferHeight})`
         : '';
     this.onXrStateChange?.(true, `WebXR ${modeLabel} session active${fbLabel}`);
+    this.resetThermalAdaptationState();
     session.requestAnimationFrame(this.onXrFrame);
   }
 
   public async exitXr(): Promise<void> {
     const session = this.xrSession;
+    this.resetThermalAdaptationState();
     if (session) {
       this.xrSession = null;
       this.xrMode = null;
@@ -5796,6 +6031,10 @@ export class SpatialRenderer {
     const frameTimeMs = Number.isFinite(time) && time > 0 ? time : wallNowMs;
     const dtMs = this.lastXrFrameTimeMs >= 0 ? frameTimeMs - this.lastXrFrameTimeMs : -1;
     this.lastXrFrameTimeMs = frameTimeMs;
+    const T_ADAPT = THERMAL_ADAPTATION_CONFIG;
+    if (this.xrFramesPresented > T_ADAPT.warmupFrames && dtMs > 0 && dtMs <= T_ADAPT.maxValidFrameDeltaMs) {
+      this.updateRuntimeThermalTier(dtMs);
+    }
 
     if (this.xrBlurReturnUntilMs > 0 || this.xrBlurReturnFramesLeft > 0) {
       if (this.xrBlurReturnFramesLeft > 0) {
@@ -5917,7 +6156,7 @@ export class SpatialRenderer {
     const panels = showHud ? this.getActiveXrPanels() : [];
     for (const view of pose.views) {
       if (typeof view.requestViewportScale === 'function') {
-        view.requestViewportScale(1.0);
+        view.requestViewportScale(this.activeXrViewportScale);
       }
       const vp = baseLayer.getViewport(view);
       if (!vp) {
@@ -6200,36 +6439,54 @@ export class SpatialRenderer {
     );
     const jbuColorMipLod = this.colorTexMipmapped && this.colorTexW > 1920 ? 0.55 : 0.0;
     gl.uniform1f(this.uJbuColorMipLod, jbuColorMipLod);
+    gl.uniform1f(this.uJbuFastMode, this.activeJbuFastMode ? 1.0 : 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // Pass B1: Directional background disocclusion fill (colorTex -> bgInpaintTexA)
-    gl.viewport(0, 0, this.inpaintFboW, this.inpaintFboH);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bgInpaintFboA);
-    gl.useProgram(this.inpaintProgram);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
-    gl.uniform1i(this.uInpaintSrcTexLoc, 0);
-    gl.activeTexture(gl.TEXTURE0 + 5);
-    gl.bindTexture(gl.TEXTURE_2D, this.guidedDepthTex);
-    gl.uniform1i(this.uInpaintGuidedTexLoc, 5);
-    gl.uniform2f(this.uInpaintTexel, 1 / this.inpaintFboW, 1 / this.inpaintFboH);
-    gl.uniform4f(
-      this.uInpaintCropRect,
-      this.cropRect.x,
-      this.cropRect.y,
-      this.cropRect.width,
-      this.cropRect.height,
-    );
-    gl.uniform1f(this.uInpaintPassIndex, 0.0);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const needInpaint =
+      this.activeTier === 'high' ||
+      this.inpaintColorDirty ||
+      cropChanged ||
+      Math.abs(depthLerp - this.lastInpaintLerp) >= THERMAL_ADAPTATION_CONFIG.inpaintCrossfadeStepThresh ||
+      (depthLerp >= 0.999 && this.lastInpaintLerp < 0.999);
+    if (needInpaint) {
+      this.inpaintColorDirty = false;
+      this.lastInpaintLerp = depthLerp;
+      gl.viewport(0, 0, this.inpaintFboW, this.inpaintFboH);
+      gl.useProgram(this.inpaintProgram);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+      gl.uniform1i(this.uInpaintSrcTexLoc, 0);
+      gl.activeTexture(gl.TEXTURE0 + 5);
+      gl.bindTexture(gl.TEXTURE_2D, this.guidedDepthTex);
+      gl.uniform1i(this.uInpaintGuidedTexLoc, 5);
+      gl.uniform2f(this.uInpaintTexel, 1 / this.inpaintFboW, 1 / this.inpaintFboH);
+      gl.uniform4f(
+        this.uInpaintCropRect,
+        this.cropRect.x,
+        this.cropRect.y,
+        this.cropRect.width,
+        this.cropRect.height,
+      );
+      if (this.activeInpaintPasses === 1) {
+        // Single-pass directional background disocclusion fill (low-end / thermal tier)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bgInpaintFboB);
+        gl.uniform1f(this.uInpaintPassIndex, 2.0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      } else {
+        // Pass B1: Directional background disocclusion fill (colorTex -> bgInpaintTexA)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bgInpaintFboA);
+        gl.uniform1f(this.uInpaintPassIndex, 0.0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // Pass B2: Extended background disocclusion propagation (bgInpaintTexA -> bgInpaintTexB)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bgInpaintFboB);
-    gl.activeTexture(gl.TEXTURE0 + 6);
-    gl.bindTexture(gl.TEXTURE_2D, this.bgInpaintTexA);
-    gl.uniform1i(this.uInpaintSrcTexLoc, 6);
-    gl.uniform1f(this.uInpaintPassIndex, 1.0);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+        // Pass B2: Extended background disocclusion propagation (bgInpaintTexA -> bgInpaintTexB)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bgInpaintFboB);
+        gl.activeTexture(gl.TEXTURE0 + 6);
+        gl.bindTexture(gl.TEXTURE_2D, this.bgInpaintTexA);
+        gl.uniform1i(this.uInpaintSrcTexLoc, 6);
+        gl.uniform1f(this.uInpaintPassIndex, 1.0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+    }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.depthMask(true);
@@ -6306,10 +6563,7 @@ export class SpatialRenderer {
     wantMipmaps = false,
   ): void {
     const wantActive =
-      this.renderTier.srPasses === 2 &&
-      this.superResolution === 'gpu' &&
-      this.colorTexW > 2 &&
-      this.colorTexH > 2;
+      this.activeSrPasses === 2 && this.superResolution === 'gpu' && this.colorTexW > 2 && this.colorTexH > 2;
     if (!wantActive) {
       this.srUpscaleActive = false;
       return;
@@ -6512,6 +6766,8 @@ export class SpatialRenderer {
     gl.uniform1f(this.uPortalFeather, this.comfortMode ? 0.065 : 0.004);
     gl.uniform3f(this.uScreenBackdrop, BACKDROP_RGB[0], BACKDROP_RGB[1], BACKDROP_RGB[2]);
     gl.uniform1f(this.uArPassthrough, isArPassthrough ? 1 : 0);
+    gl.uniform1f(this.uLayer0Fast, this.activeLayer0Fast ? 1 : 0);
+    gl.uniform1f(this.uLowEndSr, this.activeLowEndSr ? 1 : 0);
   }
 
   private drawIblEnvironment(
@@ -6582,7 +6838,7 @@ export class SpatialRenderer {
     gl.drawElements(gl.TRIANGLES, this.screenIndexCount, gl.UNSIGNED_SHORT, 0);
     gl.disable(gl.POLYGON_OFFSET_FILL);
 
-    if (this.renderTier.layer1Passes === 1) {
+    if (this.activeLayer1Passes === 1) {
       // Low-end / balanced tier: single-pass Layer 1 with 4-tap Tent-RGSS saves 1 full mesh draw/eye.
       gl.uniform1f(this.uLayerMode, 3.0);
       gl.drawElements(gl.TRIANGLES, this.screenIndexCount, gl.UNSIGNED_SHORT, 0);

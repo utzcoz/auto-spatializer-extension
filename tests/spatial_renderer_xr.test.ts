@@ -1994,28 +1994,85 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
       const metrics = {
         mipmaps: gl.generateMipmapCalls,
         easu: gl.drawCalls.filter((c) => c.program === 'easu').length,
+        inpaint: gl.drawCalls.filter((c) => c.program === 'inpaint').length,
         screen: gl.drawCalls.filter((c) => c.program === 'screen').length,
       };
-      renderer.dispose();
-      return metrics;
+      return { metrics, renderer, gl, frame, xrRaf: xrRaf! };
     };
 
-    // High-tier 1080p WebXR frame: 0 mipmap flushes, 0 EASU passes, 6 screen draws (3 per eye).
+    // High-tier 1080p WebXR frame: 0 mipmap flushes, 0 EASU, 2 inpaint, 6 screen draws (3 per eye).
     const hi1080 = await runXrTelemetryCase(8, 1920, 1080);
-    expect(hi1080.mipmaps).toBe(0);
-    expect(hi1080.easu).toBe(0);
-    expect(hi1080.screen).toBe(6);
+    expect(hi1080.metrics.mipmaps).toBe(0);
+    expect(hi1080.metrics.easu).toBe(0);
+    expect(hi1080.metrics.inpaint).toBe(2);
+    expect(hi1080.metrics.screen).toBe(6);
+    hi1080.renderer.dispose();
 
-    // High-tier 480p WebXR frame: 0 mipmap flushes, 1 EASU pass, 6 screen draws.
+    // High-tier 480p WebXR frame + runtime thermal downgrade/recovery.
     const hi480 = await runXrTelemetryCase(8, 854, 480);
-    expect(hi480.mipmaps).toBe(0);
-    expect(hi480.easu).toBe(1);
-    expect(hi480.screen).toBe(6);
+    expect(hi480.metrics.mipmaps).toBe(0);
+    expect(hi480.metrics.easu).toBe(1);
+    expect(hi480.metrics.inpaint).toBe(2);
+    expect(hi480.metrics.screen).toBe(6);
 
-    // Low-end 4-core 480p WebXR frame: 0 mipmap flushes, 0 EASU (SGSR), 4 screen draws (2 per eye).
+    // Sustained over-budget 18ms XR frames step activeTier down to 'low', saving EASU/inpaint/screen draws.
+    let ts = 38;
+    for (let i = 0; i < 32; i++) {
+      ts += 18;
+      hi480.xrRaf(ts, hi480.frame);
+    }
+    const throttled = hi480.renderer.getActiveRenderState();
+    expect(throttled.activeTier).toBe('low');
+    expect(throttled.activeSrPasses).toBe(1);
+    expect(throttled.activeLayer1Passes).toBe(1);
+    expect(throttled.activeInpaintPasses).toBe(1);
+    expect(throttled.activeXrViewportScale).toBeLessThan(1.0);
+    hi480.renderer.updateColorTexture({ width: 854, height: 480 } as unknown as HTMLCanvasElement, 854, 480);
+    hi480.gl.drawCalls = [];
+    ts += 18;
+    hi480.xrRaf(ts, hi480.frame);
+    expect(hi480.gl.drawCalls.filter((c) => c.program === 'easu').length).toBe(0);
+    expect(hi480.gl.drawCalls.filter((c) => c.program === 'inpaint').length).toBe(1);
+    expect(hi480.gl.drawCalls.filter((c) => c.program === 'screen').length).toBe(4);
+
+    // Sustained under-budget 8.5ms XR frames recover cleanly back to 'high'.
+    for (let i = 0; i < 120; i++) {
+      ts += 8.5;
+      hi480.xrRaf(ts, hi480.frame);
+    }
+    const recovered = hi480.renderer.getActiveRenderState();
+    expect(recovered.activeTier).toBe('high');
+    expect(recovered.activeXrViewportScale).toBe(1.0);
+    hi480.renderer.dispose();
+
+    // Balanced 6-core 480p WebXR frame: 0 mipmap flushes, 0 EASU (1-pass SR), 2 inpaint, 4 screen draws.
+    const bal480 = await runXrTelemetryCase(6, 854, 480);
+    expect(bal480.metrics.mipmaps).toBe(0);
+    expect(bal480.metrics.easu).toBe(0);
+    expect(bal480.metrics.inpaint).toBe(2);
+    expect(bal480.metrics.screen).toBe(4);
+    // Crossfade inpaint throttling on balanced tier: small tick refreshes JBU while skipping inpaint.
+    let fakeNow = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+    try {
+      bal480.renderer.updateDepthMap(new Uint8Array(64 * 36).fill(180), 64, 36, 400);
+      bal480.xrRaf(38, bal480.frame);
+      fakeNow += 36;
+      bal480.gl.drawCalls = [];
+      bal480.xrRaf(49, bal480.frame);
+      expect(bal480.gl.drawCalls.filter((c) => c.program === 'jbu').length).toBe(1);
+      expect(bal480.gl.drawCalls.filter((c) => c.program === 'inpaint').length).toBe(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+    bal480.renderer.dispose();
+
+    // Low-end 4-core 480p WebXR frame: 0 mipmap flushes, 0 EASU, 1 inpaint pass, 4 screen draws.
     const lo480 = await runXrTelemetryCase(4, 854, 480);
-    expect(lo480.mipmaps).toBe(0);
-    expect(lo480.easu).toBe(0);
-    expect(lo480.screen).toBe(4);
+    expect(lo480.metrics.mipmaps).toBe(0);
+    expect(lo480.metrics.easu).toBe(0);
+    expect(lo480.metrics.inpaint).toBe(1);
+    expect(lo480.metrics.screen).toBe(4);
+    lo480.renderer.dispose();
   });
 });

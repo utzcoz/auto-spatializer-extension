@@ -10,11 +10,13 @@ import {
   type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
+  preSharpenRgbInPlace,
   resizeFloat32Bilinear,
   resizeRgbU8,
   rgbaToNchwFloat32,
   rgbaToNchwUnitFloat32,
-  rgbU8ToRgbaClamped,
+  rgbToNchwFloat32,
+  rgbToNchwUnitFloat32,
   scatterActiveFloat32ToFrame,
   type TemporalDepthState,
   uint8ToBase64,
@@ -136,7 +138,7 @@ let srOutCtx: OffscreenCanvasRenderingContext2D | null = null;
 let reusableInputBuf: Float32Array | null = null;
 let reusableMultiFrameBuf: Float32Array | null = null;
 let reusableRgbBuf: Uint8Array | null = null;
-let reusableRawRgbaBuf: Uint8ClampedArray | null = null;
+let reusableSharpRgbBuf: Uint8Array | null = null;
 let reusableSrInputBuf: Float32Array | null = null;
 
 let loadedDepthKey: string | null = null;
@@ -509,25 +511,25 @@ async function runDepthInference(
       }
 
       const decodeSpan = traceStart('AS:ort.decodeImage', 'AutoSpatializer: Inference');
-      let rgba: Uint8ClampedArray;
+      let rgba: Uint8ClampedArray | null = null;
       let width: number;
       let height: number;
       let curRgb: Uint8Array;
-      if (payload.rawRgbBase64 && payload.rawWidth && payload.rawHeight) {
+      const hasRawRgb = Boolean(payload.rawRgbBase64 && payload.rawWidth && payload.rawHeight);
+      if (hasRawRgb && payload.rawRgbBase64 && payload.rawWidth && payload.rawHeight) {
         const rawBytes = base64ToUint8(payload.rawRgbBase64);
         const target = computeModelDimensions(payload.rawWidth, payload.rawHeight, effectiveMaxDim);
         width = target.width;
         height = target.height;
         const rgbLen = width * height * 3;
-        if (!reusableRgbBuf || reusableRgbBuf.length !== rgbLen) {
-          reusableRgbBuf = new Uint8Array(rgbLen);
+        if (payload.rawWidth === width && payload.rawHeight === height && rawBytes.length >= rgbLen) {
+          curRgb = rawBytes.length === rgbLen ? rawBytes : rawBytes.subarray(0, rgbLen);
+        } else {
+          if (!reusableRgbBuf || reusableRgbBuf.length !== rgbLen) {
+            reusableRgbBuf = new Uint8Array(rgbLen);
+          }
+          curRgb = resizeRgbU8(rawBytes, payload.rawWidth, payload.rawHeight, width, height, reusableRgbBuf);
         }
-        curRgb = resizeRgbU8(rawBytes, payload.rawWidth, payload.rawHeight, width, height, reusableRgbBuf);
-        const rgbaLen = width * height * 4;
-        if (!reusableRawRgbaBuf || reusableRawRgbaBuf.length !== rgbaLen) {
-          reusableRawRgbaBuf = new Uint8ClampedArray(rgbaLen);
-        }
-        rgba = rgbU8ToRgbaClamped(curRgb, width, height, reusableRawRgbaBuf);
       } else {
         const decoded = await decodeImageDataUrl(imageDataUrl, effectiveMaxDim);
         rgba = decoded.rgba;
@@ -540,6 +542,11 @@ async function runDepthInference(
         curRgb = extractRgbU8(rgba, width, height, reusableRgbBuf);
       }
       const pixelCount = width * height;
+      const prevState = isVideo ? temporalStates.get(sessionId) : null;
+      const rgbStats =
+        isVideo && prevState?.rgb && prevState.rgb.length === pixelCount * 3
+          ? computeRgbSceneStats(curRgb, prevState.rgb)
+          : { meanDiff: 0, changedFrac: 0 };
       const activeBounds = detectLetterboxBounds(curRgb, width, height);
       const spec = getDepthModelSpec(effectiveModelId);
       const activeW = activeBounds.right - activeBounds.left;
@@ -549,22 +556,40 @@ async function runDepthInference(
         : { width, height };
       const inferW = spec.fixedInputSize ?? activeDims.width;
       const inferH = spec.fixedInputSize ?? activeDims.height;
-      let inferRgba = rgba;
       const P = DEPTH_INFERENCE_PIPELINE_CONFIG;
-      if (activeBounds.hasBars) {
-        // Crop active picture away from black letterbox/pillarbox bars before ViT inference
-        // so attention tokens never waste capacity or invert depth across flat black borders.
-        const activeRgb = cropRgbU8(curRgb, width, activeBounds.left, activeBounds.top, activeW, activeH);
-        const scaledActiveRgb = resizeRgbU8(activeRgb, activeW, activeH, inferW, inferH);
-        inferRgba = rgbU8ToRgbaClamped(scaledActiveRgb, inferW, inferH);
-        preSharpenRgbaInPlace(inferRgba, inferW, inferH, P.preSharpenStrength);
-      } else {
-        // Fast edge-clamped pre-sharpen restores compressed video edges before ViT depth
-        // inference ("SR-sharpen before depth") for steadier, crisper 3D silhouettes.
-        preSharpenRgbaInPlace(rgba, width, height, P.preSharpenStrength);
-        if (inferW !== width || inferH !== height) {
-          const scaledRgb = resizeRgbU8(extractRgbU8(rgba, width, height), width, height, inferW, inferH);
-          inferRgba = rgbU8ToRgbaClamped(scaledRgb, inferW, inferH);
+      let inferRgb: Uint8Array | null = null;
+      let inferRgba: Uint8ClampedArray | null = null;
+      if (hasRawRgb) {
+        if (activeBounds.hasBars) {
+          const activeRgb = cropRgbU8(curRgb, width, activeBounds.left, activeBounds.top, activeW, activeH);
+          inferRgb = resizeRgbU8(activeRgb, activeW, activeH, inferW, inferH);
+          preSharpenRgbInPlace(inferRgb, inferW, inferH, P.preSharpenStrength);
+        } else {
+          const sharpLen = width * height * 3;
+          if (!reusableSharpRgbBuf || reusableSharpRgbBuf.length !== sharpLen) {
+            reusableSharpRgbBuf = new Uint8Array(sharpLen);
+          }
+          reusableSharpRgbBuf.set(curRgb);
+          preSharpenRgbInPlace(reusableSharpRgbBuf, width, height, P.preSharpenStrength);
+          inferRgb =
+            inferW === width && inferH === height
+              ? reusableSharpRgbBuf
+              : resizeRgbU8(reusableSharpRgbBuf, width, height, inferW, inferH);
+        }
+      } else if (rgba) {
+        inferRgba = rgba;
+        if (activeBounds.hasBars) {
+          const activeRgb = cropRgbU8(curRgb, width, activeBounds.left, activeBounds.top, activeW, activeH);
+          inferRgb = resizeRgbU8(activeRgb, activeW, activeH, inferW, inferH);
+          preSharpenRgbInPlace(inferRgb, inferW, inferH, P.preSharpenStrength);
+          inferRgba = null;
+        } else {
+          preSharpenRgbaInPlace(rgba, width, height, P.preSharpenStrength);
+          if (inferW !== width || inferH !== height) {
+            const scaledRgb = resizeRgbU8(extractRgbU8(rgba, width, height), width, height, inferW, inferH);
+            inferRgb = scaledRgb;
+            inferRgba = null;
+          }
         }
       }
       traceEnd(decodeSpan);
@@ -575,17 +600,15 @@ async function runDepthInference(
         reusableInputBuf = new Float32Array(needed);
       }
       const nchwSpan = traceStart('AS:ort.rgbaToNchw', 'AutoSpatializer: Inference');
-      const inputData =
-        spec.inputNorm === 'zero-one'
-          ? rgbaToNchwUnitFloat32(inferRgba, inferW, inferH, reusableInputBuf)
-          : rgbaToNchwFloat32(inferRgba, inferW, inferH, reusableInputBuf);
+      const inputData = inferRgb
+        ? spec.inputNorm === 'zero-one'
+          ? rgbToNchwUnitFloat32(inferRgb, inferW, inferH, reusableInputBuf)
+          : rgbToNchwFloat32(inferRgb, inferW, inferH, reusableInputBuf)
+        : spec.inputNorm === 'zero-one'
+          ? rgbaToNchwUnitFloat32(inferRgba!, inferW, inferH, reusableInputBuf)
+          : rgbaToNchwFloat32(inferRgba!, inferW, inferH, reusableInputBuf);
       traceEnd(nchwSpan);
 
-      const prevState = isVideo ? temporalStates.get(sessionId) : null;
-      const rgbStats =
-        isVideo && prevState?.rgb && prevState.rgb.length === pixelCount * 3
-          ? computeRgbSceneStats(curRgb, prevState.rgb)
-          : { meanDiff: 0, changedFrac: 0 };
       const hardRgbCut =
         rgbStats.meanDiff > P.hardCutMeanDiffMin || rgbStats.changedFrac > P.hardCutChangedFracMin;
 
@@ -856,7 +879,8 @@ async function runDepthInference(
       }
 
       const encSpan = traceStart('AS:ort.encodeDepthBase64', 'AutoSpatializer: Inference');
-      const depthBase64 = uint8ToBase64(depthU8);
+      const needLegacyDepth8 = !isVideo || !existingTemporal || Boolean(imageDataUrl);
+      const depthBase64 = needLegacyDepth8 ? uint8ToBase64(depthU8) : '';
       const depth16Base64 = uint8ToBase64(depth16);
       traceEnd(encSpan);
 

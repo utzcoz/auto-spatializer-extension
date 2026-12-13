@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  areUint8ArraysEqual,
   base64ToUint8,
   computeLumaSceneDiff,
   computeModelDimensions,
@@ -13,10 +14,13 @@ import {
   type LinearDepthFloorState,
   normalizeDepthMap,
   preSharpenRgbaInPlace,
+  preSharpenRgbInPlace,
   resizeFloat32Bilinear,
   resizeRgbU8,
   rgbaToNchwFloat32,
   rgbaToNchwUnitFloat32,
+  rgbToNchwFloat32,
+  rgbToNchwUnitFloat32,
   rgbU8ToRgbaClamped,
   scatterActiveFloat32ToFrame,
   stabilizeSubtitleDepthInPlace,
@@ -713,5 +717,103 @@ describe('base64 and raw RGB transport helpers', () => {
       rgb: rgb2,
     });
     expect(r2.nextState.smoothed[1]).toBe(0);
+  });
+
+  it('matches 3-channel RGB sharpen/NCHW, byte equality, and large binary base64 round-trip', () => {
+    const w = 16;
+    const h = 12;
+    const count = w * h;
+    const rgba = new Uint8ClampedArray(count * 4);
+    for (let i = 0; i < count; i++) {
+      rgba[i * 4] = (i * 29 + (i % w > 7 ? 70 : 10)) & 0xff;
+      rgba[i * 4 + 1] = (i * 53 + (i % w > 7 ? 40 : 5)) & 0xff;
+      rgba[i * 4 + 2] = (i * 97 + (i % w > 7 ? 90 : 15)) & 0xff;
+      rgba[i * 4 + 3] = 255;
+    }
+    const rgbA = extractRgbU8(rgba, w, h);
+    const rgbB = new Uint8Array(rgbA);
+    expect(areUint8ArraysEqual(rgbA, rgbB)).toBe(true);
+    rgbB[0] ^= 1;
+    expect(areUint8ArraysEqual(rgbA, rgbB)).toBe(false);
+    rgbB[0] = rgbA[0];
+    rgbB[rgbB.length - 1] ^= 1;
+    expect(areUint8ArraysEqual(rgbA, rgbB)).toBe(false);
+
+    preSharpenRgbaInPlace(rgba, w, h, 0.28);
+    preSharpenRgbInPlace(rgbA, w, h, 0.28);
+    expect(Array.from(rgbA)).toEqual(Array.from(extractRgbU8(rgba, w, h)));
+
+    const nchwRgba = rgbaToNchwFloat32(rgba, w, h);
+    const nchwRgb = rgbToNchwFloat32(rgbA, w, h);
+    const unitRgba = rgbaToNchwUnitFloat32(rgba, w, h);
+    const unitRgb = rgbToNchwUnitFloat32(rgbA, w, h);
+    for (let i = 0; i < nchwRgba.length; i++) {
+      expect(nchwRgb[i]).toBe(nchwRgba[i]);
+      expect(unitRgb[i]).toBe(unitRgba[i]);
+    }
+
+    const largeBytes = new Uint8Array(24581);
+    for (let i = 0; i < largeBytes.length; i++) {
+      largeBytes[i] = i & 0xff;
+    }
+    const encoded = uint8ToBase64(largeBytes);
+    const decoded = base64ToUint8(encoded);
+    expect(areUint8ArraysEqual(largeBytes, decoded)).toBe(true);
+  });
+
+  it('keeps fused steady-state normalizeDepthMap NaN-free, zero-alloc, and subtitle-safe', () => {
+    const w = 64;
+    const h = 48;
+    const count = w * h;
+    const raw = new Float32Array(count);
+    const rgb = new Uint8Array(count * 3).fill(45);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        raw[y * w + x] = 15 + (x >= 20 && x <= 44 && y >= 10 && y <= 34 ? 70 : 0);
+      }
+    }
+    // Draw a crisp white black-outlined subtitle bar in bottom 28%
+    for (let y = 37; y <= 39; y++) {
+      for (let x = 14; x < 50; x++) {
+        const o = (y * w + x) * 3;
+        const stroke = x % 3 === 0 ? 12 : 242;
+        rgb[o] = stroke;
+        rgb[o + 1] = stroke;
+        rgb[o + 2] = stroke;
+      }
+    }
+    const u8 = new Uint8Array(count);
+    const u16 = new Uint8Array(count * 2);
+    const smoothed = new Float32Array(count);
+    const rgbState = new Uint8Array(count * 3);
+    const r1 = normalizeDepthMap(raw, w, h, null, 0.25, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb,
+      outDepthU8: u8,
+      outDepth16: u16,
+      outSmoothed: smoothed,
+      outRgb: rgbState,
+    });
+    const r2 = normalizeDepthMap(raw, w, h, r1.nextState, 0.25, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb,
+      outDepthU8: u8,
+      outDepth16: u16,
+      outSmoothed: smoothed,
+      outRgb: rgbState,
+    });
+    expect(r2.depthU8).toBe(u8);
+    expect(r2.depth16).toBe(u16);
+    expect(r2.nextState.smoothed).toBe(smoothed);
+    expect(r2.nextState.rgb).toBe(rgbState);
+    expect(r2.nextState.subtitleDepth).toBeDefined();
+    for (let i = 0; i < count; i++) {
+      expect(Number.isFinite(smoothed[i])).toBe(true);
+      expect(u8[i]).toBe(u16[i * 2]);
+    }
   });
 });
