@@ -41,8 +41,28 @@ import {
 
 export const XR_HUD_AUTO_HIDE_MS = 3000;
 
-const DESKTOP_SCREEN_Z = -2.35;
-const DESKTOP_IPD_HALF = 0.031;
+export const DESKTOP_VIEW_CONFIG = {
+  /** Virtual screen Z distance (m) for desktop SBS/Anaglyph preview; matches XR cinema comfort distance. */
+  screenZ: -2.35,
+  /** Half inter-pupillary distance (m -> 62mm IPD) for desktop binocular camera separation. */
+  ipdHalfMeters: 0.031,
+  /** Default vertical FOV (rad, ~53 deg) on wide viewports before responsive aspect widening. */
+  baseFovYRad: Math.PI / 3.4,
+  /** Minimum aspect ratio before vertical FOV widens to keep 16:9 screens unclipped horizontally. */
+  wideAspectThreshold: 1.18,
+  minAspectClamp: 0.32,
+  /** Upper vertical FOV ceiling (rad) preventing severe perspective distortion on ultra-tall windows. */
+  maxFovYRad: Math.PI * 0.62,
+  /** Desktop comfort-mode depth scale multiplier; decouples 2D preview from WebXR boost. */
+  comfortDepthMultiplier: 0.65,
+  /** Max cubic S-curve contrast in WebXR comfort mode to avoid face/silhouette hardness. */
+  xrComfortMaxDepthContrast: 1.1,
+  /** Duration (ms) of initial fade-in ramp when the first depth map arrives. */
+  firstDepthFadeInMs: 420,
+} as const;
+
+const DESKTOP_SCREEN_Z = DESKTOP_VIEW_CONFIG.screenZ;
+const DESKTOP_IPD_HALF = DESKTOP_VIEW_CONFIG.ipdHalfMeters;
 
 interface OrbitCameraBasis {
   cx: number;
@@ -64,12 +84,12 @@ interface OrbitCameraBasis {
  * narrow desktop SBS viewports and portrait Android screens without clipping.
  */
 function responsiveDesktopFovY(aspect: number): number {
-  const baseFovY = Math.PI / 3.4;
-  if (aspect >= 1.18) {
-    return baseFovY;
+  const D = DESKTOP_VIEW_CONFIG;
+  if (aspect >= D.wideAspectThreshold) {
+    return D.baseFovYRad;
   }
-  const halfTan = Math.tan(baseFovY / 2) * (1.18 / Math.max(0.32, aspect));
-  return Math.min(Math.PI * 0.62, 2 * Math.atan(halfTan));
+  const halfTan = Math.tan(D.baseFovYRad / 2) * (D.wideAspectThreshold / Math.max(D.minAspectClamp, aspect));
+  return Math.min(D.maxFovYRad, 2 * Math.atan(halfTan));
 }
 
 function computeOrbitCameraBasisInto(
@@ -685,27 +705,53 @@ export function computeContinuousTransitionStart16(
   return dst;
 }
 
+export const VIDEO_TRANSITION_CONFIG = {
+  /** Fallback inference latency (ms) when timing telemetry is missing or non-positive. */
+  fallbackInferenceMs: 60,
+  /** Crossfade clamp floor (ms); keeps fast GPU updates responsive without frame snapping. */
+  minMs: 35,
+  /** Crossfade clamp ceiling (ms); caps WASM blending so moving subjects never trail ghost wakes. */
+  maxMs: 75,
+  /** Linear scaling factor and additive margin converting inferenceMs to crossfade duration. */
+  inferenceRatio: 0.75,
+  baseOffsetMs: 15,
+} as const;
+
+export const LAYER1_VERTEX_GUARD_CONSTANTS = {
+  /** Min nbrDepth - nbrBg delta required before neighbor is treated as overhanging foreground. */
+  nbrFgOverhangMin: 0.1,
+  /** Max selfDepth - selfBg delta for a vertex to qualify as background-side Ring-1 support. */
+  selfBgSideDeltaMax: 0.08,
+  /** Lower-two-thirds cliff ratio multiplier guaranteeing Ring-1 lift on mid-depth steps. */
+  lowerCliffSpanMul: 2.0,
+  /** Smoothstep range for background cliff lifting [liftDropMin .. liftDropMax]. */
+  liftDropMin: 0.08,
+  liftDropMax: 0.18,
+  /** Smoothstep range for foreground rim alignment [rimAlignDropMin .. rimAlignDropMax]. */
+  rimAlignDropMin: 0.04,
+  rimAlignDropMax: 0.12,
+  /** Outer cliff triangle discard guard threshold on vIsRealFg (< eps) and vCliffLift (> eps). */
+  outerCliffGuardEps: 0.001,
+} as const;
+
 /**
  * Computes adaptive GPU depth crossfade duration for live video updates:
- * snaps instantly (`0ms`) on hard RGB/depth scene cuts, tracks briskly (`45–80ms`)
- * on fast WebGPU inference, and stays responsive (`<= 110ms`) on slower WASM updates
+ * snaps instantly (`0ms`) on hard RGB/depth scene cuts, tracks briskly (`35–75ms`)
  * so moving objects never drag visible previous-frame depth residuals.
  */
 export function computeAdaptiveVideoTransitionMs(inferenceMs: number, sceneCut?: boolean): number {
   if (sceneCut) {
     return 0;
   }
-  const safeMs = Number.isFinite(inferenceMs) && inferenceMs > 0 ? inferenceMs : 60;
-  return Math.round(Math.max(35, Math.min(75, safeMs * 0.75 + 15)));
+  const V = VIDEO_TRANSITION_CONFIG;
+  const safeMs = Number.isFinite(inferenceMs) && inferenceMs > 0 ? inferenceMs : V.fallbackInferenceMs;
+  return Math.round(Math.max(V.minMs, Math.min(V.maxMs, safeMs * V.inferenceRatio + V.baseOffsetMs)));
 }
 
 /**
  * Exact TypeScript mirror of `SCREEN_VERT`'s wide-subject-safe cliff-neighbor guard.
- * Returns `true` only when neighbor `nbr` is a genuine foreground overhang (`nbrDepth - nbrBg > 0.10`)
- * AND, on `selfDepth - selfBg < 0.08` vertices, `self` sits across a real depth cliff (`drop >= 0.16`,
- * lifting mid-depth background objects even when a far window lowers `nbrBg`) OR in the lower
- * two-thirds of `nbr`'s cliff (`selfDepth - nbrBg < drop * 2.0`). This eliminates interior body/face
- * tears at the 8.8% `rBg3` envelope boundary while lifting 100% of Ring-1 background & mid-depth vertices.
+ * Eliminates interior body/face tears at the 8.8% `rBg3` envelope boundary while lifting
+ * 100% of Ring-1 background and mid-depth vertices.
  */
 export function shouldAcceptCliffNeighbor(
   nbrDepth: number,
@@ -713,62 +759,87 @@ export function shouldAcceptCliffNeighbor(
   selfDepth: number,
   selfBg: number,
 ): boolean {
-  if (nbrDepth - nbrBg <= 0.1) return false;
+  const L = LAYER1_VERTEX_GUARD_CONSTANTS;
+  if (nbrDepth - nbrBg <= L.nbrFgOverhangMin) return false;
   const selfDelta = selfDepth - selfBg;
-  if (selfDelta < 0.08) {
+  if (selfDelta < L.selfBgSideDeltaMax) {
     const drop = nbrDepth - selfDepth;
-    return drop >= SILHOUETTE_FRAG_CONSTANTS.vertexBgLiftCliffMin || selfDepth - nbrBg < drop * 2.0;
+    return (
+      drop >= SILHOUETTE_FRAG_CONSTANTS.vertexBgLiftCliffMin || selfDepth - nbrBg < drop * L.lowerCliffSpanMul
+    );
   }
   return true;
 }
 
 export const SILHOUETTE_FRAG_CONSTANTS = {
+  /** Max drop on a true foreground vertex before it is allowed to treat neighbors as overhang cliffs. */
   vertexCliffMaxRealFg: 0.16,
+  /** Min depth drop across a Ring-1 background step to lift vertices onto the silhouette support wall. */
   vertexBgLiftCliffMin: 0.16,
+  /** Min local neighbor depth span before smooth foreground rim alignment activates. */
   vertexRimSpanMin: 0.24,
+  /** Near-background fade band [nearBgMin .. nearBgMax] around zero foreground elevation. */
   nearBgMin: 0.04,
   nearBgMax: 0.18,
+  /** Deep drop band [deepDropMin .. deepDropMax] masking plunging background triangles. */
   deepDropMin: 0.14,
   deepDropMax: 0.28,
+  /** Plunge stretch gradient mask [plungeMin .. plungeMax] along oblique cliff faces. */
   plungeMin: 0.14,
   plungeMax: 0.28,
+  /** Foreground cliff membership range [cliffFgMin .. cliffFgMax] gating AA rim blending. */
   cliffFgMin: 0.1,
   cliffFgMax: 0.24,
+  /** High-support discard ceiling [flatSupportMin .. flatSupportMax] eliminating flat background fill. */
   flatSupportMin: 0.92,
   flatSupportMax: 0.995,
+  /** Outer background halo feather band [outerAboveBgMin .. outerAboveBgMax] around Layer 1 mask. */
   outerAboveBgMin: 0.015,
   outerAboveBgMax: 0.095,
 } as const;
 
 export const BG_INPAINT_CONSTANTS = {
+  /** Pass-0 and Pass-1 normalized texel step multipliers; Pass 1 widens slightly to bridge thin edges. */
   pass0StepScale: 0.5,
   pass1StepScale: 0.75,
+  /** Exponential softness against depth drops behind foreground so only true background colors fill. */
   softBgDepthFalloff: 2.5,
+  /** Depth-behind-foreground smoothstep ramp [behindFgMin .. behindFgMax] identifying occluded pixels. */
   behindFgMin: 0.06,
   behindFgMax: 0.16,
+  /** Minimum accumulated ray confidence required for pass-1 color fill and confidence output. */
   fillWeightMax: 0.0002,
   passConfMax: 0.0004,
+  /** Minimum Pass-1 residual difference alpha before blending over Pass-0 coarse fill. */
   pass1DiffMinAlpha: 0.85,
 } as const;
 
 export const JBU_GUIDED_CONSTANTS = {
+  /** Cardinal and diagonal JBU sampling radii in guided-depth texels (diamond + ring). */
   r1Mul: 0.9,
   r2Mul: 1.35,
+  /** Center weight vs diagonal sample weight controlling smoothness along 45-deg silhouettes. */
   centerW: 1.15,
   diagW: 0.65,
+  /** Gaussian RGB color sensitivity (higher = crisper adherence to photographic color edges). */
   colorSigma: 20.0,
+  /** Same-color bridge floor bounds preserving continuous faces across subtle ViT depth noise. */
   sameColorFloorLo: 0.06,
   sameColorFloorHi: 0.55,
   sameColorWcLo: 0.7,
   sameColorWcHi: 0.93,
   sameColorDAbsHi: 0.28,
   sameColorDAbsLo: 0.14,
+  /** Depth range weight sigma and coherent local neighborhood sigma for Didyk local boost. */
   depthSigma: 14.0,
   cohSigma: 28.0,
+  /** Cliff safety gate disabling local boost across sharp silhouettes [cliffSafeHi .. cliffSafeLo]. */
   cliffSafeLo: 0.14,
   cliffSafeHi: 0.04,
+  /** Foreground elevation gate enabling local boost only on subjects [fgGateLo .. fgGateHi]. */
   fgGateLo: 0.42,
   fgGateHi: 0.62,
+  /** Perceptual local detail gain and symmetric clamp preventing silhouette overshoot or flattening. */
   detailGain: 0.62,
   detailMin: -0.05,
   detailMax: 0.075,
@@ -1199,20 +1270,21 @@ export function computeLayer1VertexDepth(
   maxAcceptedNbrDepth: number,
   minNbrDepth = selfDepth,
 ): { rawDepth: number; isRealFg: boolean; cliffLift: number } {
+  const L = LAYER1_VERTEX_GUARD_CONSTANTS;
   const smoothstep01 = (e0: number, e1: number, x: number) => {
     const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
     return t * t * (3 - 2 * t);
   };
   const fgDepthDelta = selfDepth - selfBg;
-  const isBgSide = fgDepthDelta < 0.08;
+  const isBgSide = fgDepthDelta < L.selfBgSideDeltaMax;
   const cliffDrop = Math.max(0, maxAcceptedNbrDepth - selfDepth);
-  const cliffLift = smoothstep01(0.08, 0.18, cliffDrop);
+  const cliffLift = smoothstep01(L.liftDropMin, L.liftDropMax, cliffDrop);
   const isRealFg =
     !isBgSide && fgDepthDelta >= cliffDrop && cliffDrop < SILHOUETTE_FRAG_CONSTANTS.vertexCliffMaxRealFg;
   const localSpan = maxAcceptedNbrDepth - minNbrDepth;
   const rimAlign =
     isRealFg && localSpan > SILHOUETTE_FRAG_CONSTANTS.vertexRimSpanMin
-      ? smoothstep01(0.04, 0.12, cliffDrop)
+      ? smoothstep01(L.rimAlignDropMin, L.rimAlignDropMax, cliffDrop)
       : 0;
   const effectiveLift = isRealFg ? 0 : cliffLift;
   const rawDepth = selfDepth + (maxAcceptedNbrDepth - selfDepth) * Math.max(effectiveLift, rimAlign);
@@ -1222,38 +1294,32 @@ export function computeLayer1VertexDepth(
 /**
  * Exact TypeScript mirror of `JBU_GUIDED_DEPTH_FRAG`'s perceptual local disparity contrast
  * operator (Didyk et al., SIGGRAPH 2011): amplifies subtle curved 3D volume on human faces,
- * noses, cheeks, shoulders, and hands (`localDetail = center - coherentNbrMean`) strictly
- * inside cliff-safe foreground regions (`maxNbrDiff < 0.14`, `depth > 0.42`), producing
- * exact zero distortion on flat tilted planes (`localDetail === 0`) and zero silhouette halos.
+ * noses, cheeks, shoulders, and hands strictly inside cliff-safe foreground regions.
  */
 export function computePerceptualLocalDepthBoost(
   centerDepth: number,
   coherentNeighborMean: number,
   maxNbrDiff: number,
 ): number {
+  const J = JBU_GUIDED_CONSTANTS;
   const smoothstep01 = (e0: number, e1: number, x: number) => {
     const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
     return t * t * (3 - 2 * t);
   };
-  const cliffSafe = 1 - smoothstep01(0.04, 0.14, maxNbrDiff);
-  const fgGate = smoothstep01(0.42, 0.62, centerDepth);
+  const cliffSafe = 1 - smoothstep01(J.cliffSafeHi, J.cliffSafeLo, maxNbrDiff);
+  const fgGate = smoothstep01(J.fgGateLo, J.fgGateHi, centerDepth);
   const localDetail = centerDepth - coherentNeighborMean;
-  const clampedBoost = Math.max(
-    JBU_GUIDED_CONSTANTS.detailMin,
-    Math.min(JBU_GUIDED_CONSTANTS.detailMax, localDetail * JBU_GUIDED_CONSTANTS.detailGain),
-  );
+  const clampedBoost = Math.max(J.detailMin, Math.min(J.detailMax, localDetail * J.detailGain));
   return Math.max(0, Math.min(1, centerDepth + clampedBoost * cliffSafe * fgGate));
 }
 
 /**
  * Exact zero-derivative TypeScript mirror of `SCREEN_FRAG`'s double-locked stretched
- * outer-cliff triangle detector. Returns `true` ONLY on pure-background pixels
- * (`fgMask < 0.25`) belonging to triangles connecting lifted Ring-1 background vertices
- * (`vIsRealFg == 0, vCliffLift > 0`) to un-lifted Ring-2 background vertices, making
- * interior face/arm/body tears mathematically impossible while killing 100% of outer spikes.
+ * outer-cliff triangle detector.
  */
 export function isStretchedOuterCliffTriangle(isRealFg: number, cliffLift: number): boolean {
-  return isRealFg < 0.001 && cliffLift > 0.001;
+  const eps = LAYER1_VERTEX_GUARD_CONSTANTS.outerCliffGuardEps;
+  return isRealFg < eps && cliffLift > eps;
 }
 
 /**
@@ -6366,19 +6432,21 @@ export class SpatialRenderer {
     const effectiveDepthScale = isXr
       ? computeXrEffectiveDepthScale(bounds.depthScale, distance, this.depthPreset, this.comfortMode)
       : this.comfortMode
-        ? bounds.depthScale * 0.65
+        ? bounds.depthScale * DESKTOP_VIEW_CONFIG.comfortDepthMultiplier
         : bounds.depthScale;
     const convergence = bounds.convergence;
     const curvature = bounds.curvature;
     const popOutScale = bounds.popOutScale;
     const depthContrast = isXr
       ? this.comfortMode
-        ? Math.min(presetCfg.depthContrast, 1.1)
+        ? Math.min(presetCfg.depthContrast, DESKTOP_VIEW_CONFIG.xrComfortMaxDepthContrast)
         : presetCfg.depthContrast
       : 1.0;
 
     const depthBlend =
-      this.firstDepthAtMs === null ? 0 : Math.min(1, (performance.now() - this.firstDepthAtMs) / 420);
+      this.firstDepthAtMs === null
+        ? 0
+        : Math.min(1, (performance.now() - this.firstDepthAtMs) / DESKTOP_VIEW_CONFIG.firstDepthFadeInMs);
 
     gl.useProgram(this.screenProgram);
     gl.bindVertexArray(this.screenVao);
