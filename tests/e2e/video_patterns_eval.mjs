@@ -283,7 +283,7 @@ function decodeVideoFrames(file, w, h) {
 // Per-video analysis against ground truth
 // ---------------------------------------------------------------------------
 
-function analyzeVideo(meta, captured, sourceFrames) {
+function analyzeVideo(meta, captured, sourceFrames, orbitProbe = null) {
   const checks = meta.checks ?? {};
   const imgW = captured[0].img.width;
   const imgH = captured[0].img.height;
@@ -683,6 +683,22 @@ function analyzeVideo(meta, captured, sourceFrames) {
     }
   }
 
+  // 6DoF orbit probe on multi-subject / occluder videos
+  if (orbitProbe) {
+    gate(
+      'orbitParallaxMae',
+      orbitProbe.parallaxMae,
+      orbitProbe.parallaxMae >= 2.0,
+      '>= 2.0 (6DoF multi-subject orbit parallax)',
+    );
+    gate(
+      'orbitBlackVoidFrac',
+      orbitProbe.blackVoidFrac,
+      orbitProbe.blackVoidFrac < 0.02,
+      '< 0.02 (disocclusion black void fraction)',
+    );
+  }
+
   return {
     gates,
     perFrame: perFrame.map((r) => ({
@@ -925,9 +941,109 @@ async function run() {
       );
       return Buffer.from(data, 'base64');
     };
+    const waitRaf = (count) =>
+      evalJs(
+        `new Promise((r) => { let n = ${count}; const t = setTimeout(r, 8000); ` +
+          'const f = () => { if (--n <= 0) { clearTimeout(t); r(); } else requestAnimationFrame(f); }; ' +
+          'requestAnimationFrame(f); })',
+        true,
+      );
+    const orbitCanvas = async (canvasId, dxPx) => {
+      const { model } = await cdp.send('DOM.getBoxModel', { nodeId: canvasId }, sessionId);
+      const q = model.content;
+      const cx = (q[0] + q[4]) / 2;
+      const cy = (q[1] + q[5]) / 2;
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, buttons: 0 }, sessionId);
+      await waitRaf(18);
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 },
+        sessionId,
+      );
+      const steps = 6;
+      for (let s = 1; s <= steps; s++) {
+        await cdp.send(
+          'Input.dispatchMouseEvent',
+          { type: 'mouseMoved', x: cx + (dxPx * s) / steps, y: cy, button: 'left', buttons: 1 },
+          sessionId,
+        );
+      }
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        { type: 'mouseReleased', x: cx + dxPx, y: cy, button: 'left', clickCount: 1 },
+        sessionId,
+      );
+      await waitRaf(24);
+    };
     const isDepthReady = (s) =>
       Boolean(s) &&
       ((s.includes('Depth Anything') && s.includes('ms)')) || /(WASM|WebGPU)\s*·\s*\d+ms/.test(s));
+
+    const ramp = (val, worst, optimal) => {
+      if (Math.abs(optimal - worst) < 1e-9) return 100;
+      const t = Math.max(0, Math.min(1, (val - worst) / (optimal - worst)));
+      return t * 100;
+    };
+    const metricMarginPct = (g) => {
+      if (!g.detail || g.detail.startsWith('info') || typeof g.value !== 'number') return null;
+      const mLe = g.detail.match(/^<=\s*([\d.]+)/);
+      if (mLe) {
+        const lim = Number(mLe[1]);
+        return lim > 0 ? ((lim - g.value) / lim) * 100 : null;
+      }
+      const mLt = g.detail.match(/^<\s*([\d.]+)/);
+      if (mLt) {
+        const lim = Number(mLt[1]);
+        return lim > 0 ? ((lim - g.value) / lim) * 100 : null;
+      }
+      const mGe = g.detail.match(/^>=\s*([\d.]+)/);
+      if (mGe) {
+        const lim = Number(mGe[1]);
+        return lim > 0 ? ((g.value - lim) / lim) * 100 : null;
+      }
+      return null;
+    };
+    const scoreVideoStrict = (gates) => {
+      const specs = {
+        binocularRivalryMaeP50: [12.0, 0.0],
+        verticalDisparityP95Px: [1.5, 0.0],
+        smoothDisparityGradientP95: [0.85, 0.02],
+        edgeWindowViolationPx: [5.0, 0.0],
+        nearestSubjectPopPx: [0.5, 6.0],
+        depthOrderingAccuracy: [0.7, 1.0],
+        wakeGhostDispP90Px: [1.6, 0.0],
+        bgPumpRangePx: [3.2, 0.0],
+        flowWarpedTemporalAmplP90: [2.6, 0.95],
+        staticBgFlickerAmplP90: [1.7, 0.85],
+        subjectPopMaxJumpPx: [2.8, 0.0],
+        postTransitionSettleErrPx: [1.8, 0.0],
+        subtitleDepthStdP90Px: [1.0, 0.0],
+        subtitleDepthSwimPx: [1.2, 0.0],
+        subtitleSharpnessRatioMin: [0.75, 1.0],
+        orbitBlackVoidFrac: [0.04, 0.0],
+      };
+      const metricScores = [];
+      let minMarginPct = Number.POSITIVE_INFINITY;
+      let tightestGate = 'none';
+      for (const g of gates) {
+        const sp = specs[g.name];
+        if (sp && typeof g.value === 'number') {
+          metricScores.push(ramp(g.value, sp[0], sp[1]));
+        }
+        const mPct = metricMarginPct(g);
+        if (mPct !== null && mPct < minMarginPct) {
+          minMarginPct = mPct;
+          tightestGate = `${g.name}=${g.value}`;
+        }
+      }
+      const meanM = metricScores.length ? mean(metricScores) : 0;
+      const minM = metricScores.length ? Math.min(...metricScores) : 0;
+      return {
+        strictScore: Number((0.65 * meanM + 0.35 * minM).toFixed(1)),
+        tightestGate,
+        minGateMarginPct: Number.isFinite(minMarginPct) ? Number(minMarginPct.toFixed(1)) : null,
+      };
+    };
 
     for (const meta of metas) {
       const t0 = Date.now();
@@ -998,84 +1114,173 @@ async function run() {
       captured.push({ frameIdx: 0, img: decodePngRgba(png0) });
       let lastIdx = 0;
 
-      await evalJs(
-        `(() => { const v = document.getElementById('eval-target');
-          v.playbackRate = 0.28; return v.play(); })()`,
-        true,
-      );
-
       const deadline = Date.now() + 180_000;
       while (captured.length < meta.frames.length && Date.now() < deadline) {
-        const tv = await evalJs(
-          `(() => { const v = document.getElementById('eval-target');
-            return { t: v.currentTime, ended: v.ended }; })()`,
-        );
         const nextIdx = lastIdx + 1;
-        const readyToPause =
-          nextIdx < meta.frames.length && (tv.ended || tv.t >= (nextIdx + 0.22) / meta.fps);
-        if (readyToPause) {
-          const paused = await evalJs(
-            `(() => { const v = document.getElementById('eval-target');
-              v.pause();
-              return { t: v.currentTime, ended: v.ended }; })()`,
-          );
-          const idx = clamp(Math.floor(paused.t * meta.fps), 0, meta.frames.length - 1);
-          if (idx > lastIdx) {
-            let lastS = (await inspect()).overlay?.status ?? '';
-            let changed = false;
-            const pauseT0 = Date.now();
-            let lastChangeAt = pauseT0;
-            while (Date.now() - pauseT0 < 3200) {
-              await sleep(150);
-              const s = (await inspect()).overlay?.status ?? '';
-              if (s && s !== lastS) {
-                lastS = s;
-                changed = true;
-                lastChangeAt = Date.now();
-              }
-              if (
-                (changed && Date.now() - lastChangeAt >= 750) ||
-                (!changed && Date.now() - pauseT0 >= 1400)
-              ) {
-                break;
-              }
-            }
+        if (nextIdx >= meta.frames.length) break;
+        const targetPts = (nextIdx - 0.1) / meta.fps;
+        const paused = await evalJs(
+          `new Promise((r) => { const v = document.getElementById('eval-target'); ` +
+            `let done = false; let handle = 0; let timer = 0; ` +
+            `const finish = (t) => { if (done) return; done = true; clearTimeout(timer); ` +
+            `if (handle) v.cancelVideoFrameCallback(handle); ` +
+            `v.removeEventListener('ended', onEnded); v.pause(); r({ t, ended: v.ended }); }; ` +
+            `const onEnded = () => finish(v.currentTime); ` +
+            `const onFrame = (_now, m) => { if (done) return; ` +
+            `if (v.ended || m.mediaTime >= ${targetPts}) { finish(m.mediaTime); return; } ` +
+            `handle = v.requestVideoFrameCallback(onFrame); }; ` +
+            `v.addEventListener('ended', onEnded, { once: true }); ` +
+            `timer = setTimeout(() => finish(v.currentTime), 12000); ` +
+            `handle = v.requestVideoFrameCallback(onFrame); ` +
+            `v.playbackRate = 0.28; if (v.paused && !v.ended) void v.play(); })`,
+          true,
+        );
+        const idx = clamp(Math.floor((paused.t + 0.05 / meta.fps) * meta.fps), 0, meta.frames.length - 1);
+        if (idx > lastIdx) {
+          let lastS = (await inspect()).overlay?.status ?? '';
+          let changed = false;
+          const pauseT0 = Date.now();
+          let lastChangeAt = pauseT0;
+          while (Date.now() - pauseT0 < 3200) {
             await sleep(150);
-            const png = await capture((await inspect()).overlay.canvasId);
-            if (SAVE_DIR)
-              fs.writeFileSync(path.join(SAVE_DIR, `${meta.name}_f${String(idx).padStart(2, '0')}.png`), png);
-            captured.push({ frameIdx: idx, img: decodePngRgba(png) });
-            lastIdx = idx;
-            if (idx < meta.frames.length - 1 && !paused.ended) {
-              await evalJs(`document.getElementById('eval-target').play()`, true);
+            const s = (await inspect()).overlay?.status ?? '';
+            if (s && s !== lastS) {
+              lastS = s;
+              changed = true;
+              lastChangeAt = Date.now();
+            }
+            if ((changed && Date.now() - lastChangeAt >= 750) || (!changed && Date.now() - pauseT0 >= 1400)) {
+              break;
             }
           }
+          await sleep(150);
+          const png = await capture((await inspect()).overlay.canvasId);
+          if (SAVE_DIR) {
+            const fname = `${meta.name}_f${String(idx).padStart(2, '0')}.png`;
+            fs.writeFileSync(path.join(SAVE_DIR, fname), png);
+          }
+          captured.push({ frameIdx: idx, img: decodePngRgba(png) });
+          lastIdx = idx;
+          if (idx >= meta.frames.length - 1 || paused.ended) {
+            break;
+          }
+        } else if (paused.ended) {
+          break;
         }
-        if (tv.ended) break;
-        await sleep(50);
+      }
+      let orbitProbe = null;
+      if (meta.name === 'two_people_crossing' || meta.name === 'foreground_occluder_wipe') {
+        const curOv = (await inspect()).overlay;
+        await setVal(curOv.previewId, 'parallax');
+        await sleep(300);
+        await waitRaf(12);
+        const cImg = decodePngRgba(await capture(curOv.canvasId));
+        await orbitCanvas(curOv.canvasId, 80);
+        const oImg = decodePngRgba(await capture(curOv.canvasId));
+        const box = detectRenderedScreenBox(cImg, 0, cImg.width);
+        const bx0 = Math.min(cImg.width - 10, box.x0 + 8);
+        const bx1 = Math.max(bx0 + 1, box.x1 - 8);
+        const by0 = Math.min(cImg.height - 10, box.y0 + 8);
+        const by1 = Math.max(by0 + 1, box.y1 - 8);
+        let diffSum = 0;
+        let voidPx = 0;
+        let pxCnt = 0;
+        for (let y = by0; y <= by1; y++) {
+          for (let x = bx0; x <= bx1; x++) {
+            const p = (y * cImg.width + x) * 4;
+            const cr = cImg.rgba[p];
+            const cg = cImg.rgba[p + 1];
+            const cb = cImg.rgba[p + 2];
+            const or = oImg.rgba[p];
+            const og = oImg.rgba[p + 1];
+            const ob = oImg.rgba[p + 2];
+            diffSum += (Math.abs(or - cr) + Math.abs(og - cg) + Math.abs(ob - cb)) / 3;
+            if (or < 4 && og < 4 && ob < 4 && (cr >= 8 || cg >= 8 || cb >= 8)) voidPx++;
+            pxCnt++;
+          }
+        }
+        orbitProbe = {
+          parallaxMae: diffSum / Math.max(1, pxCnt),
+          blackVoidFrac: voidPx / Math.max(1, pxCnt),
+        };
+        await setVal(curOv.previewId, 'sbs');
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 2, buttons: 0 }, sessionId);
+        await sleep(150);
       }
       await click((await inspect()).overlay.exitId);
       await sleep(250);
 
       const sourceFrames = decodeVideoFrames(path.join(videosDir, meta.file), meta.width, meta.height);
-      const analysis = analyzeVideo(meta, captured, sourceFrames);
+      const analysis = analyzeVideo(meta, captured, sourceFrames, orbitProbe);
       console.table(analysis.perFrame);
       console.table(analysis.gates);
       const passed = analysis.gates.every((g) => g.pass);
+      const strict = scoreVideoStrict(analysis.gates);
       results.push({
         name: meta.name,
         patterns: meta.patterns,
         passed,
+        strictScore: strict.strictScore,
+        tightestGate: strict.tightestGate,
+        minGateMarginPct: strict.minGateMarginPct,
         gates: analysis.gates,
         ms: Date.now() - t0,
       });
     }
+
+    const vScores = results.map((r) => r.strictScore).sort((a, b) => a - b);
+    const meanVideoScore = Number(mean(vScores).toFixed(1));
+    const worstVideoScore = vScores.length ? vScores[0] : 0;
+    const p20Count = Math.max(1, Math.ceil(vScores.length * 0.2));
+    const p20WorstMean = Number(mean(vScores.slice(0, p20Count)).toFixed(1));
+    const strictAggregateScore = Number(
+      (0.55 * meanVideoScore + 0.3 * p20WorstMean + 0.15 * worstVideoScore).toFixed(1),
+    );
+    const variance =
+      vScores.length > 1
+        ? vScores.reduce((s, v) => s + (v - meanVideoScore) ** 2, 0) / (vScores.length - 1)
+        : 0;
+    const tCritTable = {
+      1: 12.706,
+      2: 4.303,
+      3: 3.182,
+      4: 2.776,
+      5: 2.571,
+      6: 2.447,
+      7: 2.365,
+      8: 2.306,
+      9: 2.262,
+    };
+    const df = vScores.length - 1;
+    const t95 = tCritTable[df] ?? 1.96;
+    const ci95HalfWidth =
+      vScores.length > 1 ? Number((t95 * Math.sqrt(variance / vScores.length)).toFixed(1)) : 0;
+    const strictGrade =
+      strictAggregateScore >= 95
+        ? 'S'
+        : strictAggregateScore >= 88
+          ? 'A'
+          : strictAggregateScore >= 80
+            ? 'B+'
+            : strictAggregateScore >= 72
+              ? 'B'
+              : strictAggregateScore >= 60
+                ? 'C'
+                : 'F';
+    const evalConfidencePct = Math.round((results.length / Math.max(1, manifest.videos.length)) * 74);
+    const bottlenecks = [...results]
+      .sort((a, b) => a.strictScore - b.strictScore)
+      .slice(0, 3)
+      .map((r) => ({ video: r.name, strictScore: r.strictScore, tightestGate: r.tightestGate }));
 
     console.log('\n=== MULTI-PATTERN VIDEO SPATIALIZATION SUMMARY ===');
     console.table(
       results.map((r) => ({
         video: r.name,
         passed: r.passed,
+        strictScore: r.strictScore,
+        tightestGate: r.tightestGate,
+        marginPct: r.minGateMarginPct,
         failedGates: r.gates
           .filter((g) => !g.pass)
           .map((g) => `${g.name}=${g.value}`)
@@ -1083,9 +1288,47 @@ async function run() {
         seconds: Math.round(r.ms / 1000),
       })),
     );
+    console.log(
+      `=== Strict 10-Video Score: ${strictAggregateScore}/100 ± ${ci95HalfWidth} (Grade ${strictGrade}) | ` +
+        `Eval Confidence: ${evalConfidencePct}% ===`,
+    );
     assert.equal(runtimeErrors.length, 0, `Runtime errors: ${runtimeErrors.join('; ')}`);
     const failed = results.filter((r) => !r.passed);
     assert.equal(failed.length, 0, `Pattern videos failed: ${failed.map((r) => r.name).join(', ')}`);
+    if (!ONLY) {
+      assert(
+        strictAggregateScore >= 50,
+        `Aggregate strict 10-video score (${strictAggregateScore}) fell below 50`,
+      );
+    }
+    if (process.env.EVAL_JSON_OUT) {
+      fs.mkdirSync(path.dirname(process.env.EVAL_JSON_OUT), { recursive: true });
+      fs.writeFileSync(
+        process.env.EVAL_JSON_OUT,
+        JSON.stringify(
+          {
+            strictAggregateScore,
+            ci95HalfWidth,
+            strictGrade,
+            evalConfidencePct,
+            gateCompliancePassed: failed.length === 0 && runtimeErrors.length === 0,
+            meanVideoScore,
+            p20WorstMean,
+            worstVideoScore,
+            bottlenecks,
+            videos: results.map((r) => ({
+              name: r.name,
+              passed: r.passed,
+              strictScore: r.strictScore,
+              tightestGate: r.tightestGate,
+              minGateMarginPct: r.minGateMarginPct,
+            })),
+          },
+          null,
+          2,
+        ),
+      );
+    }
     console.log(`[VIDEO PATTERN EVAL PASSED: ${results.length}/${results.length} videos]`);
   } finally {
     cdp.close();

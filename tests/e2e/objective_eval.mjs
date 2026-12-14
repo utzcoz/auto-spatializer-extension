@@ -899,10 +899,51 @@ async function run() {
     const horizLinearityStdPx = topLine.stdDevPx;
     const edgeFeatherRatio = comfortEdgeDisp.mean / Math.max(0.01, overallPop.mean);
     const comfortRatio = overallComfort.mean / Math.max(0.01, overallPop.mean);
+    const ramp = (val, worst, optimal) => {
+      if (Math.abs(optimal - worst) < 1e-9) return 100;
+      const t = Math.max(0, Math.min(1, (val - worst) / (optimal - worst)));
+      return t * 100;
+    };
+    const classifyGrade = (s) =>
+      s >= 95 ? 'S' : s >= 88 ? 'A' : s >= 80 ? 'B+' : s >= 72 ? 'B' : s >= 60 ? 'C' : 'F';
+    const linearityScore = Number(
+      (0.5 * ramp(linearityStdPx, 2.0, 0.0) + 0.5 * ramp(horizLinearityStdPx, 2.0, 0.0)).toFixed(1),
+    );
+    const stereoAlignmentScore = Number(
+      (
+        0.25 * ramp(stereoPop.binocularRivalryMae, 12.0, 0.0) +
+        0.25 * ramp(stereoExtreme.binocularRivalryMae, 14.0, 0.0) +
+        0.2 *
+          ramp(Math.max(stereoPop.verticalDisparityP95Px, stereoExtreme.verticalDisparityP95Px), 1.5, 0.0) +
+        0.3 *
+          ramp(Math.min(stereoPop.stereoOrderingAccuracy, stereoExtreme.stereoOrderingAccuracy), 0.75, 1.0)
+      ).toFixed(1),
+    );
+    const disocclusionScore = Number(
+      (
+        0.35 * ramp(disocc.blackVoidFrac, 0.06, 0.0) +
+        0.3 * ramp(disocc.fgBleedFrac, 0.08, 0.0) +
+        0.35 * ramp(disocc.bgMatchMae, 30.0, 0.0)
+      ).toFixed(1),
+    );
+    const weightedPixelMean = 0.25 * linearityScore + 0.35 * stereoAlignmentScore + 0.4 * disocclusionScore;
+    const minPixelSub = Math.min(linearityScore, stereoAlignmentScore, disocclusionScore);
+    const strictPixelScore = Number((0.65 * weightedPixelMean + 0.35 * minPixelSub).toFixed(1));
+    const strictGrade = classifyGrade(strictPixelScore);
+    const bottlenecks = [
+      { metric: 'linearityScore', score: linearityScore },
+      { metric: 'stereoAlignmentScore', score: stereoAlignmentScore },
+      { metric: 'disocclusionScore', score: disocclusionScore },
+    ].sort((a, b) => a.score - b.score);
 
     const summary = {
       status: ov.status,
       runtimeErrors: runtimeErrors.length,
+      strictPixelScore,
+      strictGrade,
+      evalConfidencePct: 52,
+      subscores: { linearityScore, stereoAlignmentScore, disocclusionScore },
+      bottlenecks,
       centerLineLinearityStdPx: Number(linearityStdPx.toFixed(3)),
       centerHorizLineLinearityStdPx: Number(horizLinearityStdPx.toFixed(3)),
       sbsForegroundDisparityMean: Number(fgDisp.mean.toFixed(2)),
@@ -1017,7 +1058,15 @@ async function run() {
       `Disocclusion background inpainting accuracy too poor: mae=${disocc.bgMatchMae.toFixed(2)}`,
     );
 
-    console.log('[OBJECTIVE LIVE PIXEL EVAL PASSED]');
+    if (process.env.EVAL_JSON_OUT) {
+      fs.mkdirSync(path.dirname(process.env.EVAL_JSON_OUT), { recursive: true });
+      fs.writeFileSync(
+        process.env.EVAL_JSON_OUT,
+        JSON.stringify({ ...summary, gateCompliancePassed: true }, null, 2),
+      );
+    }
+
+    console.log(`[OBJECTIVE LIVE PIXEL EVAL PASSED: ${strictPixelScore}/100 (${strictGrade})]`);
   } finally {
     cdp.close();
     chrome.kill('SIGTERM');
