@@ -999,10 +999,12 @@ export const JBU_GUIDED_CONSTANTS = {
   /** Foreground elevation gate enabling local boost only on subjects [fgGateLo .. fgGateHi]. */
   fgGateLo: 0.42,
   fgGateHi: 0.62,
+  /** Soft-shrinkage noise floor suppressing ViT micro-ripples without knee-slope flicker. */
+  detailNoiseTau: 0.008,
   /** Perceptual local detail gain and symmetric clamp preventing silhouette overshoot or flattening. */
-  detailGain: 0.62,
-  detailMin: -0.05,
-  detailMax: 0.075,
+  detailGain: 0.56,
+  detailMin: -0.045,
+  detailMax: 0.07,
 } as const;
 
 /** Exact TypeScript mirror of `JBU_GUIDED_DEPTH_FRAG` using shared GLSL constants. */
@@ -1109,9 +1111,10 @@ export function simulateJbuGuidedDepth(
       let guidedDepth = sumD / Math.max(sumW, 1e-4);
       const localFgMean = fgSmoothSum / Math.max(fgSmoothW, 1e-4);
       const localDetail = guidedDepth - localFgMean;
+      const shrunkDetail = Math.sign(localDetail) * Math.max(0, Math.abs(localDetail) - C.detailNoiseTau);
       const cliffSafe = ss(C.cliffSafeLo, C.cliffSafeHi, maxDiff);
       const fgGate = ss(C.fgGateLo, C.fgGateHi, guidedDepth);
-      const boost = Math.max(C.detailMin, Math.min(C.detailMax, localDetail * C.detailGain));
+      const boost = Math.max(C.detailMin, Math.min(C.detailMax, shrunkDetail * C.detailGain));
       guidedDepth = clamp01(guidedDepth + boost * cliffSafe * fgGate);
       out[y * width + x] = guidedDepth;
     }
@@ -1487,7 +1490,8 @@ export function computePerceptualLocalDepthBoost(
   const cliffSafe = 1 - smoothstep01(J.cliffSafeHi, J.cliffSafeLo, maxNbrDiff);
   const fgGate = smoothstep01(J.fgGateLo, J.fgGateHi, centerDepth);
   const localDetail = centerDepth - coherentNeighborMean;
-  const clampedBoost = Math.max(J.detailMin, Math.min(J.detailMax, localDetail * J.detailGain));
+  const shrunkDetail = Math.sign(localDetail) * Math.max(0, Math.abs(localDetail) - J.detailNoiseTau);
+  const clampedBoost = Math.max(J.detailMin, Math.min(J.detailMax, shrunkDetail * J.detailGain));
   return Math.max(0, Math.min(1, centerDepth + clampedBoost * cliffSafe * fgGate));
 }
 
@@ -1966,10 +1970,29 @@ void main() {
   // roundness on faces, noses, shoulders & hands with zero planar distortion or silhouette halo.
   float localFgMean = fgSmoothSum / max(fgSmoothW, 1e-4);
   float localDetail = guidedDepth - localFgMean;
-  float cliffSafe = smoothstep(0.14, 0.04, maxDiff);
-  float fgGate = smoothstep(0.42, 0.62, guidedDepth);
+  float shrunkDetail = sign(localDetail) * max(
+    0.0,
+    abs(localDetail) - ${JBU_GUIDED_CONSTANTS.detailNoiseTau.toFixed(3)}
+  );
+  float cliffSafe = smoothstep(
+    ${JBU_GUIDED_CONSTANTS.cliffSafeLo.toFixed(2)},
+    ${JBU_GUIDED_CONSTANTS.cliffSafeHi.toFixed(2)},
+    maxDiff
+  );
+  float fgGate = smoothstep(
+    ${JBU_GUIDED_CONSTANTS.fgGateLo.toFixed(2)},
+    ${JBU_GUIDED_CONSTANTS.fgGateHi.toFixed(2)},
+    guidedDepth
+  );
   guidedDepth = clamp(
-    guidedDepth + clamp(localDetail * 0.62, -0.050, 0.075) * cliffSafe * fgGate,
+    guidedDepth +
+      clamp(
+        shrunkDetail * ${JBU_GUIDED_CONSTANTS.detailGain.toFixed(2)},
+        ${JBU_GUIDED_CONSTANTS.detailMin.toFixed(3)},
+        ${JBU_GUIDED_CONSTANTS.detailMax.toFixed(3)}
+      ) *
+        cliffSafe *
+        fgGate,
     0.0,
     1.0
   );

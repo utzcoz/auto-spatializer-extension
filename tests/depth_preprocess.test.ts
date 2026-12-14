@@ -977,4 +977,60 @@ describe('base64 and raw RGB transport helpers', () => {
       curHi * RMA_AFFINE_ALIGN_CONSTANTS.hiExpandDefault;
     expect(r2.nextState.hi).toBeGreaterThanOrEqual(expectedMinHi - 1e-4);
   });
+
+  it('expands RMA aligned hi on occluder exit to keep uncovered wakes aligned with static bg', () => {
+    const w = 32;
+    const h = 16;
+    const count = w * h;
+    const rgb1 = new Uint8Array(count * 3);
+    const rgb2 = new Uint8Array(count * 3);
+    const f1 = new Float32Array(count);
+    const f2 = new Float32Array(count);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const o = i * 3;
+        const bgRaw = 0.05 + 0.45 * (Math.min(x, 25) / 25);
+        const occ1 = x >= 26 && x <= 28;
+        const occ2 = x >= 29;
+        f1[i] = occ1 ? 1.0 : bgRaw;
+        f2[i] = occ2 ? 0.75 : bgRaw;
+        const v1 = occ1 ? 150 : 70;
+        const v2 = occ2 ? 150 : 70;
+        rgb1[o] = v1;
+        rgb1[o + 1] = v1;
+        rgb1[o + 2] = v1;
+        rgb2[o] = v2;
+        rgb2[o + 1] = v2;
+        rgb2[o + 2] = v2;
+      }
+    }
+    const r1 = normalizeDepthMap(f1, w, h, null, 0.32, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      spatialSmooth: false,
+      rgb: rgb1,
+    });
+    const r2NoEma = normalizeDepthMap(f2, w, h, null, 1.0, {
+      enhanceSubjects: false,
+      motionAdaptive: false,
+      spatialSmooth: false,
+      rgb: rgb2,
+    });
+    const r2 = normalizeDepthMap(f2, w, h, r1.nextState, 0.32, {
+      enhanceSubjects: false,
+      motionAdaptive: true,
+      spatialSmooth: false,
+      rgb: rgb2,
+    });
+    const curLo = r2NoEma.nextState.lo ?? 0;
+    const curHi = r2NoEma.nextState.hi ?? 1;
+    const curRange = curHi - curLo;
+    expect(r2.nextState.hi).toBeGreaterThan(curLo + 1.08 * curRange);
+    const wakeIdx = 8 * w + 27;
+    const staticBgIdx = 8 * w + 25;
+    const wakeDepth = r2.depthU8[wakeIdx] / 255;
+    const staticBgDepth = r2.depthU8[staticBgIdx] / 255;
+    expect(Math.abs(wakeDepth - staticBgDepth)).toBeLessThan(0.06);
+  });
 });

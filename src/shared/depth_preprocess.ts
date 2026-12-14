@@ -231,6 +231,13 @@ export const TEMPORAL_SCENE_CUT_CONSTANTS = {
   shapeAlphaCalm: 0.05,
   shapeAlphaCalmSceneMax: 0.055,
   shapeAlphaModerate: 0.1,
+  /** Asymmetric fallback EMA alphas for non-static shots: damps surges, releases wakes promptly. */
+  nonStaticLoUpAlpha: 0.48,
+  nonStaticLoDownAlpha: 0.65,
+  nonStaticHiUpAlpha: 0.24,
+  nonStaticHiDownAlpha: 0.55,
+  dissolveBoundsAlpha: 0.75,
+  dissolveVisualDiffMin: 0.08,
 } as const;
 
 export const RMA_AFFINE_ALIGN_CONSTANTS = {
@@ -251,9 +258,12 @@ export const RMA_AFFINE_ALIGN_CONSTANTS = {
   /** Strong background anchor blend (0.8 alignedLo + 0.2 curLo); paired with capped hi extrapolation. */
   loAnchorWeight: 0.8,
   /** Symmetric lower bound preventing RMA from collapsing alignedHi below curHi when subjects exit. */
-  alignedHiMinRangeMul: 0.92,
-  /** Caps background-extrapolated alignedHi so distant extrapolation never crushes foreground subjects. */
-  alignedHiMaxRangeMul: 1.08,
+  alignedHiMinRangeMul: 0.9,
+  /**
+   * Absorbs up to ~32% raw ViT range contraction as occluders exit borders, keeping wakes
+   * aligned with static backgrounds while bounding distant extrapolation to protect pop.
+   */
+  alignedHiMaxRangeMul: 1.32,
   /** Blend factor toward curHi when foreground enters closer vs recedes. */
   hiExpandWhenApproaching: 0.25,
   hiExpandDefault: 0.2,
@@ -268,7 +278,7 @@ export const PIXEL_EMA_CONSTANTS = {
   mildAlphaScale: 0.25,
   /** Instant 1-frame snap thresholds for moving pixels and departing foreground wakes. */
   rgbSnapDelta: 13,
-  wakeDropMin: 0.11,
+  wakeDropMin: 0.085,
   wakeRgbDeltaMin: 6,
   largeDeltaMin: 0.15,
   largeDeltaRgbMin: 5,
@@ -282,7 +292,7 @@ export const PIXEL_EMA_CONSTANTS = {
   deltaSnapMin: 0.22,
   /** Static-camera unchanged-RGB cap: damps rising halo bleed while releasing positive wake drops. */
   staticCameraRgbMax: 4,
-  staticCameraDropSnapMin: 0.12,
+  staticCameraDropSnapMin: 0.1,
   staticWakeDropFullSnapMin: 0.22,
   staticWakeDropAlphaBase: 0.55,
   staticWakeDropAlphaSpan: 0.45,
@@ -3057,6 +3067,7 @@ export function normalizeDepthMap(
     } else if (prevState.lo !== undefined && prevState.hi !== undefined) {
       // Variance-preserving RMA affine scale-shift alignment over unchanged-RGB background pixels:
       // prevents approaching/crossing foreground subjects from pumping stationary backgrounds.
+      let rmaAnchored = false;
       const A = RMA_AFFINE_ALIGN_CONSTANTS;
       if (visualConfirmsSameShot && prevRgb && curRgb && curRange > 1e-6) {
         const maxChDiff = A.staticRgbChannelMaxDiff;
@@ -3147,9 +3158,30 @@ export function normalizeDepthMap(
               if (hi <= lo + 1e-4) {
                 lo = curLo;
                 hi = curHi;
+              } else {
+                rmaAnchored = true;
               }
             }
           }
+        }
+      }
+      if (!rmaAnchored) {
+        const isDissolve = visualDiff > T.dissolveVisualDiffMin;
+        const loAlpha = isDissolve
+          ? T.dissolveBoundsAlpha
+          : curLo < prevState.lo
+            ? T.nonStaticLoDownAlpha
+            : T.nonStaticLoUpAlpha;
+        const hiAlpha = isDissolve
+          ? T.dissolveBoundsAlpha
+          : curHi > prevState.hi
+            ? T.nonStaticHiUpAlpha
+            : T.nonStaticHiDownAlpha;
+        const nextLo = prevState.lo + (curLo - prevState.lo) * loAlpha;
+        const nextHi = prevState.hi + (curHi - prevState.hi) * hiAlpha;
+        if (nextHi > nextLo + 1e-4) {
+          lo = nextLo;
+          hi = nextHi;
         }
       }
       const shapeAlpha =
