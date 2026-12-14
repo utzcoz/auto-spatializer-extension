@@ -233,6 +233,10 @@ async function main() {
   const summary = {
     overallScore: report.overallScore,
     grade: report.grade,
+    strictVrScore: report.strictVrScore,
+    strictGrade: report.strictGrade,
+    evalConfidencePct: report.evalConfidencePct,
+    bottlenecks: report.bottlenecks,
     passed: report.passed,
     scores: Object.fromEntries(Object.entries(report.categories).map(([k, v]) => [k, v.score])),
     cpuTotal252Ms: Number(

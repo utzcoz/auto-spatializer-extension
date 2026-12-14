@@ -71,9 +71,16 @@ export interface EvalCategoryResult<TMetrics extends Record<string, number | boo
   issues: string[];
 }
 
+export type StrictVrGrade = 'S' | 'A' | 'B+' | 'B' | 'C' | 'F';
+
 export interface SpatializerEvaluationReport {
   overallScore: number;
   overallHeadroomScore: number;
+  strictVrScore: number;
+  strictGrade: StrictVrGrade;
+  evalConfidencePct: number;
+  confidenceGaps: string[];
+  bottlenecks: Array<{ category: string; score: number }>;
   grade: 'A+' | 'A' | 'B' | 'C' | 'F';
   passed: boolean;
   categories: {
@@ -118,6 +125,7 @@ export interface SpatializerEvaluationReport {
       temporalAlignmentError: number;
       silhouetteEdgeRetention: number;
       sceneCutFirstFrameConvergence: number;
+      nonStaticBoundsJumpU8: number;
     }>;
     antiFlickerSmoothness: EvalCategoryResult<{
       maxTransitionDip: number;
@@ -228,6 +236,7 @@ export interface SpatializerEvaluationReport {
       interiorSlopeFalseLiftError: number;
       ring1BgSupportLift: number;
       normalizePlanarRmsError: number;
+      localDetailNoiseAmpRatio: number;
     }>;
     productionWildMediaAndBoundaryFidelity: EvalCategoryResult<{
       jbuBoundaryF1: number;
@@ -247,6 +256,9 @@ export interface SpatializerEvaluationReport {
       staticBgLockDrift: number;
       fastMotionFalseCut: boolean;
       realCutDetected: boolean;
+      noisyDepthFlickerAmplRatio: number;
+      noisyJbuBoundaryF1: number;
+      noisyInpaintBleedMaeU8: number;
     }>;
   };
 }
@@ -261,6 +273,15 @@ function vergenceDegAtZ(zMeters: number): number {
 
 function clampScore(v: number): number {
   return Math.round(Math.max(0, Math.min(100, v)) * 10) / 10;
+}
+
+export function classifyStrictVrGrade(score: number): StrictVrGrade {
+  if (score >= 95) return 'S';
+  if (score >= 88) return 'A';
+  if (score >= 80) return 'B+';
+  if (score >= 72) return 'B';
+  if (score >= 60) return 'C';
+  return 'F';
 }
 
 /** Smooth continuous [0..100] optical headroom score from worst -> physical optimum. */
@@ -404,7 +425,13 @@ export function evaluateStereoPopAndDepth(): SpatializerEvaluationReport['catego
   const panumFusionMarginDeg = Number((1.85 - totalVergenceSpanDeg).toFixed(3));
   const depthNoiseAmpArcmin = Number((0.03 * invZSpan * HUMAN_IPD_METERS * (180 / Math.PI) * 60).toFixed(2));
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   // 1. Theatrical VR stereo window with Shibata +/-0.25 D focal comfort & zero divergence
   if (nearVergenceDeg > 2.55) {
     issues.push(`Near vergence (${nearVergenceDeg} deg) exceeds 2.55 deg zero-dizziness ceiling`);
@@ -811,7 +838,59 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
     enterState = res.nextState;
   }
 
+  // 6. Non-static shot bounds stability (prevents random curHi spikes pumping midground depth)
+  const nbw = 40;
+  const nbh = 24;
+  let nbState: TemporalDepthState | null = null;
+  let prevNbU8 = -1;
+  let nonStaticBoundsJumpU8 = 0;
+  for (let f = 0; f < 6; f++) {
+    const raw = new Float32Array(nbw * nbh);
+    const rgb = new Uint8Array(nbw * nbh * 3);
+    const spikeHi = f === 3 ? 135 : 90;
+    for (let y = 0; y < nbh; y++) {
+      for (let x = 0; x < nbw; x++) {
+        const i = y * nbw + x;
+        if (x >= 24) {
+          // 40% frame changes RGB >=34 u8 (> changedPixelMaxChThresh=28) -> non-static shot
+          // while remaining below hardCutChangedFracMin (0.52) so it tests non-cut temporal EMA.
+          const anim = ((x + f * 7) & 1) * 34;
+          rgb[i * 3] = 70 + anim;
+          rgb[i * 3 + 1] = 100 + anim;
+          rgb[i * 3 + 2] = 135;
+          raw[i] = x >= 38 && y < 14 ? spikeHi : x >= 28 ? 90 : 20;
+        } else {
+          // Midground patch with minor +-9 u8 lighting flicker at constant true depth d=50
+          const flick = (f % 2) * 9;
+          rgb[i * 3] = 85 + flick;
+          rgb[i * 3 + 1] = 95 + flick;
+          rgb[i * 3 + 2] = 110 + flick;
+          raw[i] = y < 4 && x < 8 ? 20 : 50;
+        }
+      }
+    }
+    const res = normalizeDepthMap(raw, nbw, nbh, nbState, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb,
+    });
+    const probeU8 = res.depthU8[12 * nbw + 4];
+    if (f >= 1) {
+      nonStaticBoundsJumpU8 = Math.max(nonStaticBoundsJumpU8, Math.abs(probeU8 - prevNbU8));
+    }
+    prevNbU8 = probeU8;
+    nbState = res.nextState;
+  }
+  nonStaticBoundsJumpU8 = Number(nonStaticBoundsJumpU8.toFixed(2));
+
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (maxHeadMorphErrorMeters > 0.0001) {
     issues.push(`Mesh morphed under head translation (${maxHeadMorphErrorMeters.toFixed(5)} m > 0.0001 m)`);
   }
@@ -838,6 +917,9 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   if (sceneCutFirstFrameConvergence < 0.8) {
     issues.push(`Scene-cut convergence (${sceneCutFirstFrameConvergence}) < 0.80`);
   }
+  if (nonStaticBoundsJumpU8 > 12.0) {
+    issues.push(`Non-static foreground spike jump (${nonStaticBoundsJumpU8} u8) > 12.0 u8`);
+  }
 
   let score = 100;
   if (maxHeadMorphErrorMeters > 0.0001) score -= 25;
@@ -848,13 +930,15 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
   score -= Math.min(15, Math.max(0, temporalGradientError - 0.006) * 1500);
   if (silhouetteEdgeRetention < 0.72) score -= 20;
   if (sceneCutFirstFrameConvergence < 0.8) score -= 20;
+  score -= Math.min(20, Math.max(0, nonStaticBoundsJumpU8 - 12.0) * 1.5);
 
   const headroomScore = clampScore(
-    headroomRamp(rigidHeadParallaxDeg, 1.2, 2.5) * 0.2 +
-      headroomRamp(staticBackgroundJitterU8, 3.0, 0.0) * 0.2 +
-      headroomRamp(bgQuantilePumpDriftU8, 12.0, 0.0) * 0.25 +
+    headroomRamp(rigidHeadParallaxDeg, 1.2, 2.5) * 0.16 +
+      headroomRamp(staticBackgroundJitterU8, 3.0, 0.0) * 0.18 +
+      headroomRamp(bgQuantilePumpDriftU8, 12.0, 0.0) * 0.2 +
       headroomRamp(temporalGradientError, 0.01, 0.0) * 0.1 +
-      headroomRamp(silhouetteEdgeRetention, 0.7, 1.0) * 0.15 +
+      headroomRamp(silhouetteEdgeRetention, 0.7, 1.0) * 0.12 +
+      headroomRamp(nonStaticBoundsJumpU8, 25.0, 0.0) * 0.14 +
       (enteringSubjectFalseCuts === 0 ? 10 : 0),
   );
 
@@ -873,6 +957,7 @@ export function evaluateAntiWavingAndTemporalStability(): EvalCategories['antiWa
       temporalAlignmentError,
       silhouetteEdgeRetention,
       sceneCutFirstFrameConvergence,
+      nonStaticBoundsJumpU8,
     },
     issues,
   };
@@ -961,7 +1046,13 @@ export function evaluateAntiFlickerSmoothness(): EvalCategories['antiFlickerSmoo
     panState = res.nextState;
   }
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (!monotonic || maxDip > 0) issues.push(`Non-monotonic depth transition (dip=${maxDip})`);
   if (maxOverlapSnap > 0.01) {
     issues.push(`Overlapping depth update snapped discontinuously (${maxOverlapSnap})`);
@@ -1100,7 +1191,13 @@ export function evaluateHudLegibilityAndLayout(): EvalCategories['hudLegibilityA
     }
   }
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (clippedButtons > 0) issues.push(`${clippedButtons} button variants clipped`);
   if (overlappingPanelPairs > 0) issues.push(`${overlappingPanelPairs} overlapping HUD panels`);
   if (minFontPx < 14) issues.push(`Minimum button font (${minFontPx}px) < 14px`);
@@ -1228,7 +1325,13 @@ export function evaluateSpatialAudioFidelity(): EvalCategories['spatialAudioFide
   const corsCorrect = corsChecks.filter(([got, exp]) => got === exp).length;
   const corsGateAccuracy = corsCorrect / corsChecks.length;
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (maxOrthonormalityError > 1e-3) {
     issues.push(`Audio listener basis error (${maxOrthonormalityError}) > 1e-3`);
   }
@@ -1277,7 +1380,13 @@ export function evaluateXrMaxResolutionUtilization(): EvalCategories['xrMaxResol
     computeSafeXrScaleFactor(3.0, 'linux', 2048) <= 1.0 &&
     computeSafeXrScaleFactor(6.0, 'linux', 8192) <= 4.0;
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (desktopUtil < 0.99) issues.push(`Desktop XR native resolution utilization (${desktopUtil}) < 0.99`);
   if (androidUtil < 0.99) issues.push(`Android XR native resolution utilization (${androidUtil}) < 0.99`);
   if (!gpuCapRespected) issues.push('GPU MAX_RENDERBUFFER_SIZE safety cap failed');
@@ -1579,7 +1688,13 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
     ).toFixed(4),
   );
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (smoothFaceAlpha < 0.99) {
     issues.push(`Smooth interior face alpha (${smoothFaceAlpha}) dropped below 0.99`);
   }
@@ -2119,7 +2234,13 @@ export function evaluateVideoUpscalingQuality(): EvalCategories['videoUpscalingQ
       U.tanDirBlend.toFixed(2),
     ].every((tok) => SPATIAL_SCREEN_FRAG_SOURCE.includes(tok));
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (psnr720DeltaDb < -0.25) {
     issues.push(`480p->720p PSNR regressed by ${psnr720DeltaDb} dB (< -0.25 dB)`);
   }
@@ -2402,7 +2523,13 @@ export function evaluateLowEndDevicePerformance(): EvalCategories['lowEndDeviceP
   const cpuPipelineMs252 = Number(pipeSamples[Math.floor(pipeSamples.length * 0.5)].toFixed(3));
   const cpuSpeedupVsNaiveRef = Number(speedupSamples[Math.floor(speedupSamples.length * 0.5)].toFixed(2));
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (cpuSpeedupVsNaiveRef < 1.8) {
     issues.push(
       `252x140 CPU depth pipeline speedup vs naive ref too low (${cpuSpeedupVsNaiveRef}x < 1.8x; ` +
@@ -2693,7 +2820,13 @@ export function evaluatePeopleInVideo3dFidelity(): PeopleInVideo3dResult {
   const propPeakAheadOfPersonMeters = Number((projPropPeak.z - projPropHead.z).toFixed(4));
   const propInternalReliefMeters = Number((projPropPeak.z - projPropBase.z).toFixed(4));
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (defaultFocusCategory !== 'pop') {
     issues.push(
       `Default focus category is '${defaultFocusCategory}' (convergence=${bounds.convergence}), ` +
@@ -3275,7 +3408,13 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorSelfOverhangMin.toFixed(2)) &&
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorSelfOverhangMax.toFixed(2));
 
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
   if (disparityNonlinearityRatio > 1.18) {
     issues.push(
       `Foreground disparity nonlinearity ratio (${disparityNonlinearityRatio} > 1.18 — ballooning/warping)`,
@@ -3374,18 +3513,20 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   }
   if (ring1BgSupportLift < 0.95) score -= 12;
   score -= Math.min(15, Math.max(0, normalizePlanarRmsError - 0.025) * 400);
+  score -= Math.min(15, Math.max(0, localDetailNoiseAmpRatio - 1.15) * 30);
 
   const headroomScore = clampScore(
-    headroomRamp(minBinocularJacobianHeadSway, 0.35, 0.85) * 0.2 +
-      headroomRamp(presetMatrixMinJSway, 0.1, 0.6) * 0.2 +
-      headroomRamp(meshP99ConformalDistortion, 1.5, 1.0) * 0.2 +
-      headroomRamp(maxPlanarLineBendDeg, 0.08, 0.0) * 0.15 +
-      headroomRamp(normalizePlanarRmsError, 0.025, 0.0) * 0.1 +
+    headroomRamp(minBinocularJacobianHeadSway, 0.35, 0.85) * 0.18 +
+      headroomRamp(presetMatrixMinJSway, 0.1, 0.6) * 0.18 +
+      headroomRamp(meshP99ConformalDistortion, 1.5, 1.0) * 0.18 +
+      headroomRamp(maxPlanarLineBendDeg, 0.08, 0.0) * 0.14 +
+      headroomRamp(normalizePlanarRmsError, 0.025, 0.0) * 0.08 +
+      headroomRamp(localDetailNoiseAmpRatio, 1.65, 1.0) * 0.1 +
       (meshInvertedTriangleCount === 0 &&
       shaderConstantParity &&
       maxMonoRadialShiftDeg <= 0.001 &&
       convergenceSlopeKinkRatio <= 1.005
-        ? 15
+        ? 14
         : 0),
   );
 
@@ -3414,6 +3555,7 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
       interiorSlopeFalseLiftError,
       ring1BgSupportLift,
       normalizePlanarRmsError,
+      localDetailNoiseAmpRatio,
     },
     issues,
   };
@@ -3426,7 +3568,13 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
 type WildMediaResult = SpatializerEvaluationReport['categories']['productionWildMediaAndBoundaryFidelity'];
 
 export function evaluateProductionWildMediaAndBoundaryFidelity(): WildMediaResult {
+  const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
+  const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
+
   const issues: string[] = [];
+  if (localDetailNoiseAmpRatio > 1.15) {
+    issues.push(`Didyk local boost amplified ViT micro-noise (${localDetailNoiseAmpRatio} > 1.15)`);
+  }
 
   // 1. Depth Pro Boundary F1 on RGB-guided JBU upsampling vs shifted blurry low-res depth
   const jw = 64;
@@ -3532,6 +3680,7 @@ export function evaluateProductionWildMediaAndBoundaryFidelity(): WildMediaResul
     JBU_GUIDED_CONSTANTS.colorSigma.toFixed(1),
     JBU_GUIDED_CONSTANTS.sameColorFloorHi.toFixed(2),
     JBU_GUIDED_CONSTANTS.depthSigma.toFixed(1),
+    JBU_GUIDED_CONSTANTS.detailNoiseTau.toFixed(3),
     JBU_GUIDED_CONSTANTS.detailGain.toFixed(2),
     JBU_GUIDED_CONSTANTS.detailMin.toFixed(3),
     JBU_GUIDED_CONSTANTS.detailMax.toFixed(3),
@@ -3834,6 +3983,180 @@ export function evaluateProductionWildMediaAndBoundaryFidelity(): WildMediaResul
   });
   const realCutDetected = n2.sceneCut && computeAdaptiveVideoTransitionMs(40, n2.sceneCut) <= 30;
 
+  // 7. Adversarial noisy monocular depth stress audit (DA-V2 Q4 jitter + low-res bleed)
+  const nw = 96;
+  const nh = 54;
+  const nLoW = nw >> 1;
+  const nLoH = nh >> 1;
+  const nRgb = new Uint8Array(nw * nh * 3);
+  const nRgbF = new Float32Array(nw * nh * 3);
+  const nBgRef = new Float32Array(nw * nh * 3);
+  for (let y = 0; y < nh; y++) {
+    for (let x = 0; x < nw; x++) {
+      const i = y * nw + x;
+      const tex = ((x * 3 + y * 5) & 7) * 3;
+      const bgR = 45 + tex;
+      const bgG = 85 + tex;
+      const bgB = 155 + tex;
+      nBgRef[i * 3] = bgR;
+      nBgRef[i * 3 + 1] = bgG;
+      nBgRef[i * 3 + 2] = bgB;
+      const onSubjRgb = x >= 40 && x <= 56 && y >= 12 && y <= 42;
+      const r = onSubjRgb ? 195 : bgR;
+      const g = onSubjRgb ? 130 : bgG;
+      const b = onSubjRgb ? 95 : bgB;
+      nRgb[i * 3] = r;
+      nRgb[i * 3 + 1] = g;
+      nRgb[i * 3 + 2] = b;
+      nRgbF[i * 3] = r;
+      nRgbF[i * 3 + 1] = g;
+      nRgbF[i * 3 + 2] = b;
+    }
+  }
+  let noisyState: TemporalDepthState | null = null;
+  let prevRaw: Float32Array | null = null;
+  let prevNorm: Float32Array | null = null;
+  let lastNorm: Float32Array = new Float32Array(nw * nh);
+  let rawMadSum = 0;
+  let normMadSum = 0;
+  let madCount = 0;
+  const nLoD = new Float32Array(nLoW * nLoH);
+  for (let f = 0; f < 6; f++) {
+    for (let ly = 0; ly < nLoH; ly++) {
+      for (let lx = 0; lx < nLoW; lx++) {
+        let acc = 0;
+        for (let dy = 0; dy < 2; dy++) {
+          for (let dx = 0; dx < 2; dx++) {
+            const hx = lx * 2 + dx;
+            const hy = ly * 2 + dy;
+            // 1px horizontal bleed on half-res grid + pseudo-random depth noise
+            const inBleed = hx >= 39 && hx <= 57 && hy >= 12 && hy <= 42;
+            const jitter = Math.sin(hx * 12.9898 + hy * 78.233 + f * 37.719) * 0.04;
+            acc += Math.max(0.02, Math.min(0.98, (inBleed ? 0.85 : 0.2) + jitter));
+          }
+        }
+        nLoD[ly * nLoW + lx] = acc * 0.25;
+      }
+    }
+    const nRaw = new Float32Array(nw * nh);
+    for (let y = 0; y < nh; y++) {
+      const sy = Math.max(0, Math.min(nLoH - 1, (y + 0.5) * 0.5 - 0.5));
+      const y0 = Math.floor(sy);
+      const y1 = Math.min(nLoH - 1, y0 + 1);
+      const ty = sy - y0;
+      for (let x = 0; x < nw; x++) {
+        const sx = Math.max(0, Math.min(nLoW - 1, (x + 0.5) * 0.5 - 0.5));
+        const x0 = Math.floor(sx);
+        const x1 = Math.min(nLoW - 1, x0 + 1);
+        const tx = sx - x0;
+        const d00 = nLoD[y0 * nLoW + x0];
+        const d10 = nLoD[y0 * nLoW + x1];
+        const d01 = nLoD[y1 * nLoW + x0];
+        const d11 = nLoD[y1 * nLoW + x1];
+        nRaw[y * nw + x] = (d00 * (1 - tx) + d10 * tx) * (1 - ty) + (d01 * (1 - tx) + d11 * tx) * ty;
+      }
+    }
+    const res = normalizeDepthMap(nRaw, nw, nh, noisyState, 0.24, {
+      enhanceSubjects: true,
+      motionAdaptive: true,
+      spatialSmooth: true,
+      rgb: nRgb,
+    });
+    const curNorm = unpackDepth16ToFloat32(res.depth16);
+    if (f >= 2 && prevRaw && prevNorm) {
+      for (let y = 4; y < nh - 4; y++) {
+        for (let x = 4; x < nw - 4; x++) {
+          if (x >= 32 && x <= 64) continue;
+          const idx = y * nw + x;
+          rawMadSum += Math.abs(nRaw[idx] - prevRaw[idx]);
+          normMadSum += Math.abs(curNorm[idx] - prevNorm[idx]);
+          madCount++;
+        }
+      }
+    }
+    prevRaw = nRaw;
+    prevNorm = curNorm;
+    lastNorm = curNorm;
+    noisyState = res.nextState;
+  }
+  const noisyDepthFlickerAmplRatio = Number(
+    (normMadSum / Math.max(1e-6, rawMadSum) + (madCount > 0 ? 0 : 1)).toFixed(4),
+  );
+
+  const noisyGuided = simulateJbuGuidedDepth(lastNorm, nRgb, nw, nh, 1 / nLoW, 1 / nLoH);
+  const nTrueEdge: Array<[number, number]> = [];
+  const nPredEdge: Array<[number, number]> = [];
+  for (let y = 3; y < nh - 3; y++) {
+    for (let x = 3; x < nw - 3; x++) {
+      const onTrueRect =
+        ((x === 40 || x === 56) && y >= 12 && y <= 42) || ((y === 12 || y === 42) && x >= 40 && x <= 56);
+      if (onTrueRect) nTrueEdge.push([x, y]);
+      const idx = y * nw + x;
+      const gx = Math.abs(noisyGuided[idx + 1] - noisyGuided[idx - 1]);
+      const gy = Math.abs(noisyGuided[idx + nw] - noisyGuided[idx - nw]);
+      if (gx > 0.2 || gy > 0.2) nPredEdge.push([x, y]);
+    }
+  }
+  const nTpR = nTrueEdge.filter((p) => nearAny(p, nPredEdge)).length;
+  const nTpP = nPredEdge.filter((p) => nearAny(p, nTrueEdge)).length;
+  const nRec = nTpR / Math.max(1, nTrueEdge.length);
+  const nPre = nTpP / Math.max(1, nPredEdge.length);
+  const noisyJbuBoundaryF1 = Number(((2 * nPre * nRec) / Math.max(1e-6, nPre + nRec)).toFixed(4));
+
+  const nGB = new Float32Array(nw * nh);
+  const nGG = new Float32Array(nw * nh);
+  const nGA = new Float32Array(nw * nh);
+  for (let y = 0; y < nh; y++) {
+    for (let x = 0; x < nw; x++) {
+      const i = y * nw + x;
+      let minBg = noisyGuided[i];
+      for (let dy = -3; dy <= 3; dy++) {
+        const sy = Math.max(0, Math.min(nh - 1, y + dy));
+        for (let dx = -10; dx <= 10; dx++) {
+          const sx = Math.max(0, Math.min(nw - 1, x + dx));
+          minBg = Math.min(minBg, noisyGuided[sy * nw + sx]);
+        }
+      }
+      nGB[i] = minBg;
+      let maxOuter = noisyGuided[i];
+      for (const ox of [-3, 3]) {
+        maxOuter = Math.max(maxOuter, noisyGuided[y * nw + Math.max(0, Math.min(nw - 1, x + ox))]);
+      }
+      for (const oy of [-3, 3]) {
+        maxOuter = Math.max(maxOuter, noisyGuided[Math.max(0, Math.min(nh - 1, y + oy)) * nw + x]);
+      }
+      const dL = noisyGuided[y * nw + Math.max(0, x - 1)];
+      const dR = noisyGuided[y * nw + Math.min(nw - 1, x + 1)];
+      const dU = noisyGuided[Math.max(0, y - 1) * nw + x];
+      const dD = noisyGuided[Math.min(nh - 1, y + 1) * nw + x];
+      nGG[i] = Math.max(
+        Math.abs(noisyGuided[i] - dL),
+        Math.abs(noisyGuided[i] - dR),
+        Math.abs(noisyGuided[i] - dU),
+        Math.abs(noisyGuided[i] - dD),
+      );
+      const tEff = Math.max(0, Math.min(1, (noisyGuided[i] - minBg - 0.12) / 0.12));
+      const tRim = Math.max(0, Math.min(1, (maxOuter - noisyGuided[i] - 0.1) / 0.14));
+      nGA[i] = Math.max(tEff * tEff * (3 - 2 * tEff), tRim * tRim * (3 - 2 * tRim) * 0.96);
+    }
+  }
+  const nInpainted = simulateBgInpaint2Pass(nRgbF, noisyGuided, nGB, nGA, nw, nh, nGG);
+  let nBleedMae = 0;
+  let nBleedCnt = 0;
+  for (let y = 16; y <= 38; y++) {
+    for (let x = 43; x <= 53; x++) {
+      const i4 = (y * nw + x) * 4;
+      const i3 = (y * nw + x) * 3;
+      nBleedMae +=
+        (Math.abs(nInpainted[i4] - nBgRef[i3]) +
+          Math.abs(nInpainted[i4 + 1] - nBgRef[i3 + 1]) +
+          Math.abs(nInpainted[i4 + 2] - nBgRef[i3 + 2])) /
+        3;
+      nBleedCnt++;
+    }
+  }
+  const noisyInpaintBleedMaeU8 = Number((nBleedMae / Math.max(1, nBleedCnt)).toFixed(2));
+
   if (jbuBoundaryF1 < 0.85) issues.push(`JBU boundary F1 too low (${jbuBoundaryF1} < 0.85)`);
   if (jbuSameColorEdgeRetention < 0.85) {
     issues.push(`JBU same-color edge retention too low (${jbuSameColorEdgeRetention} < 0.85)`);
@@ -3861,6 +4184,15 @@ export function evaluateProductionWildMediaAndBoundaryFidelity(): WildMediaResul
   if (fastMotionFalseCut || !realCutDetected) {
     issues.push(`Cut discrimination failed (falseCut=${fastMotionFalseCut}, realCut=${realCutDetected})`);
   }
+  if (noisyDepthFlickerAmplRatio > 0.85) {
+    issues.push(`Noisy depth temporal flicker ratio (${noisyDepthFlickerAmplRatio}) > 0.85`);
+  }
+  if (noisyJbuBoundaryF1 < 0.72) {
+    issues.push(`Noisy misaligned JBU boundary F1 (${noisyJbuBoundaryF1}) < 0.72`);
+  }
+  if (noisyInpaintBleedMaeU8 > 18.0) {
+    issues.push(`Noisy inpaint background MAE (${noisyInpaintBleedMaeU8}) > 18.0 u8`);
+  }
 
   let score = 100;
   score -= Math.min(20, Math.max(0, 0.85 - jbuBoundaryF1) * 100);
@@ -3874,14 +4206,20 @@ export function evaluateProductionWildMediaAndBoundaryFidelity(): WildMediaResul
   score -= Math.min(15, Math.max(0, subtitleIntraBoxStd - 0.02) * 200);
   score -= Math.min(15, Math.max(0, wakeReleaseResidual - 0.12) * 100);
   if (fastMotionFalseCut || !realCutDetected) score -= 20;
+  score -= Math.min(15, Math.max(0, noisyDepthFlickerAmplRatio - 0.85) * 40);
+  score -= Math.min(15, Math.max(0, 0.72 - noisyJbuBoundaryF1) * 100);
+  score -= Math.min(15, Math.max(0, noisyInpaintBleedMaeU8 - 18.0) * 2);
 
   const headroomScore = clampScore(
-    headroomRamp(jbuBoundaryF1, 0.75, 1.0) * 0.25 +
-      headroomRamp(jbuSameColorEdgeRetention, 0.7, 0.96) * 0.2 +
-      headroomRamp(maxSmoothDisparityGradient, 0.45, 0.05) * 0.2 +
-      headroomRamp(wakeReleaseResidual, 0.15, 0.0) * 0.15 +
-      headroomRamp(subtitleIntraBoxStd, 0.03, 0.0) * 0.1 +
-      headroomRamp(letterboxBorderStepMax, 0.03, 0.0) * 0.1,
+    headroomRamp(jbuBoundaryF1, 0.75, 1.0) * 0.18 +
+      headroomRamp(jbuSameColorEdgeRetention, 0.7, 0.96) * 0.14 +
+      headroomRamp(maxSmoothDisparityGradient, 0.45, 0.05) * 0.14 +
+      headroomRamp(wakeReleaseResidual, 0.15, 0.0) * 0.12 +
+      headroomRamp(subtitleIntraBoxStd, 0.03, 0.0) * 0.08 +
+      headroomRamp(letterboxBorderStepMax, 0.03, 0.0) * 0.08 +
+      headroomRamp(noisyDepthFlickerAmplRatio, 0.9, 0.0) * 0.08 +
+      headroomRamp(noisyJbuBoundaryF1, 0.55, 1.0) * 0.1 +
+      headroomRamp(noisyInpaintBleedMaeU8, 35.0, 0.0) * 0.08,
   );
 
   return {
@@ -3907,6 +4245,9 @@ export function evaluateProductionWildMediaAndBoundaryFidelity(): WildMediaResul
       staticBgLockDrift,
       fastMotionFalseCut,
       realCutDetected,
+      noisyDepthFlickerAmplRatio,
+      noisyJbuBoundaryF1,
+      noisyInpaintBleedMaeU8,
     },
     issues,
   };
@@ -3929,29 +4270,29 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   const weighted =
     stereoPopAndDepth.score * 0.11 +
     peopleInVideo3dFidelity.score * 0.11 +
-    geometricDistortionFidelity.score * 0.12 +
+    geometricDistortionFidelity.score * 0.16 +
     silhouetteAntiAliasing.score * 0.09 +
-    antiWavingAndTemporalStability.score * 0.1 +
-    antiFlickerSmoothness.score * 0.06 +
-    hudLegibilityAndLayout.score * 0.05 +
-    spatialAudioFidelity.score * 0.04 +
-    xrMaxResolutionUtilization.score * 0.04 +
+    antiWavingAndTemporalStability.score * 0.14 +
+    antiFlickerSmoothness.score * 0.05 +
+    hudLegibilityAndLayout.score * 0.03 +
+    spatialAudioFidelity.score * 0.02 +
+    xrMaxResolutionUtilization.score * 0.02 +
     videoUpscalingQuality.score * 0.08 +
-    lowEndDevicePerformance.score * 0.09 +
+    lowEndDevicePerformance.score * 0.08 +
     productionWildMediaAndBoundaryFidelity.score * 0.11;
   const overallScore = clampScore(weighted);
   const weightedHeadroom =
     stereoPopAndDepth.headroomScore * 0.11 +
     peopleInVideo3dFidelity.headroomScore * 0.11 +
-    geometricDistortionFidelity.headroomScore * 0.12 +
+    geometricDistortionFidelity.headroomScore * 0.16 +
     silhouetteAntiAliasing.headroomScore * 0.09 +
-    antiWavingAndTemporalStability.headroomScore * 0.1 +
-    antiFlickerSmoothness.headroomScore * 0.06 +
-    hudLegibilityAndLayout.headroomScore * 0.05 +
-    spatialAudioFidelity.headroomScore * 0.04 +
-    xrMaxResolutionUtilization.headroomScore * 0.04 +
+    antiWavingAndTemporalStability.headroomScore * 0.14 +
+    antiFlickerSmoothness.headroomScore * 0.05 +
+    hudLegibilityAndLayout.headroomScore * 0.03 +
+    spatialAudioFidelity.headroomScore * 0.02 +
+    xrMaxResolutionUtilization.headroomScore * 0.02 +
     videoUpscalingQuality.headroomScore * 0.08 +
-    lowEndDevicePerformance.headroomScore * 0.09 +
+    lowEndDevicePerformance.headroomScore * 0.08 +
     productionWildMediaAndBoundaryFidelity.headroomScore * 0.11;
   const overallHeadroomScore = clampScore(weightedHeadroom);
   const allPassed =
@@ -3968,6 +4309,44 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
     lowEndDevicePerformance.passed &&
     productionWildMediaAndBoundaryFidelity.passed;
 
+  const coreVisualHeadrooms = [
+    stereoPopAndDepth.headroomScore,
+    peopleInVideo3dFidelity.headroomScore,
+    geometricDistortionFidelity.headroomScore,
+    silhouetteAntiAliasing.headroomScore,
+    antiWavingAndTemporalStability.headroomScore,
+    productionWildMediaAndBoundaryFidelity.headroomScore,
+  ].sort((a, b) => a - b);
+  const worst3VisualMean = (coreVisualHeadrooms[0] + coreVisualHeadrooms[1] + coreVisualHeadrooms[2]) / 3;
+  const strictVrScore = clampScore(0.65 * overallHeadroomScore + 0.35 * worst3VisualMean);
+  const strictGrade = classifyStrictVrGrade(strictVrScore);
+  const bottlenecks = [
+    { category: stereoPopAndDepth.name, score: stereoPopAndDepth.headroomScore },
+    { category: peopleInVideo3dFidelity.name, score: peopleInVideo3dFidelity.headroomScore },
+    { category: geometricDistortionFidelity.name, score: geometricDistortionFidelity.headroomScore },
+    { category: silhouetteAntiAliasing.name, score: silhouetteAntiAliasing.headroomScore },
+    { category: antiWavingAndTemporalStability.name, score: antiWavingAndTemporalStability.headroomScore },
+    { category: antiFlickerSmoothness.name, score: antiFlickerSmoothness.headroomScore },
+    { category: hudLegibilityAndLayout.name, score: hudLegibilityAndLayout.headroomScore },
+    { category: spatialAudioFidelity.name, score: spatialAudioFidelity.headroomScore },
+    { category: xrMaxResolutionUtilization.name, score: xrMaxResolutionUtilization.headroomScore },
+    { category: videoUpscalingQuality.name, score: videoUpscalingQuality.headroomScore },
+    { category: lowEndDevicePerformance.name, score: lowEndDevicePerformance.headroomScore },
+    {
+      category: productionWildMediaAndBoundaryFidelity.name,
+      score: productionWildMediaAndBoundaryFidelity.headroomScore,
+    },
+  ]
+    .sort((a, b) => a.score - b.score)
+    .slice(0, 3);
+  const evalConfidencePct = 38;
+  const confidenceGaps = [
+    'Live ONNX DA-V2 Q4 inference accuracy & temporal failure modes',
+    'Live WebGL2 GPU shader rasterization & multi-pass blending',
+    'Diverse real video motion, cuts & multi-subject occlusions',
+    'Physical HMD optics, thermal pacing & human psychophysics',
+  ];
+
   const grade: SpatializerEvaluationReport['grade'] =
     overallScore >= 97
       ? 'A+'
@@ -3982,6 +4361,11 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
   return {
     overallScore,
     overallHeadroomScore,
+    strictVrScore,
+    strictGrade,
+    evalConfidencePct,
+    confidenceGaps,
+    bottlenecks,
     grade,
     passed: allPassed,
     categories: {
@@ -4003,9 +4387,10 @@ export function evaluateSpatializerObjective(): SpatializerEvaluationReport {
 
 export function formatEvaluationSummary(report: SpatializerEvaluationReport): string {
   const lines = [
-    `=== Objective Spatializer Evaluation: Gate ${report.overallScore}/100 ` +
-      `(Grade ${report.grade}, ${report.passed ? 'PASS' : 'FAIL'}) | ` +
-      `Optical Headroom: ${report.overallHeadroomScore}/100 ===`,
+    `=== Strict VR Eval: ${report.strictVrScore}/100 (Grade ${report.strictGrade}) | ` +
+      `Gate Compliance: ${report.overallScore}/100 (${report.passed ? 'PASS' : 'FAIL'}) | ` +
+      `Eval Confidence: ${report.evalConfidencePct}% (Synthetic Only) ===`,
+    `    Bottlenecks: ${report.bottlenecks.map((b) => `${b.category}=${b.score}`).join(' | ')}`,
   ];
   for (const cat of Object.values(report.categories)) {
     lines.push(

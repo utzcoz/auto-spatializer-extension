@@ -11,6 +11,11 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(report.overallScore).toBeGreaterThanOrEqual(95);
     expect(report.overallHeadroomScore).toBeGreaterThanOrEqual(60);
     expect(report.overallHeadroomScore).toBeLessThan(95);
+    expect(report.strictVrScore).toBeGreaterThanOrEqual(60);
+    expect(report.strictVrScore).toBeLessThan(90);
+    expect(report.evalConfidencePct).toBe(38);
+    expect(report.bottlenecks.length).toBe(3);
+    expect(report.bottlenecks[0].score).toBeLessThanOrEqual(report.bottlenecks[1].score);
 
     // 1. Theatrical two-layer pop-out (~1.5° fusion span, Shibata comfort VAC & 78°x54° FOV)
     const stereo = report.categories.stereoPopAndDepth;
@@ -51,6 +56,7 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(antiWave.metrics.temporalGradientError).toBeLessThan(0.003);
     expect(antiWave.metrics.temporalAlignmentError).toBeLessThan(0.006);
     expect(antiWave.metrics.sceneCutFirstFrameConvergence).toBeGreaterThanOrEqual(0.8);
+    expect(antiWave.metrics.nonStaticBoundsJumpU8).toBeLessThanOrEqual(12.0);
 
     // 3. Monotonic flicker-free overlapping transitions, NaN-safe RCAS & smooth-pan EMA stability
     const antiFlicker = report.categories.antiFlickerSmoothness;
@@ -169,6 +175,7 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(geom.metrics.interiorSlopeFalseLiftError).toBeLessThanOrEqual(0.002);
     expect(geom.metrics.ring1BgSupportLift).toBeGreaterThanOrEqual(0.95);
     expect(geom.metrics.normalizePlanarRmsError).toBeLessThanOrEqual(0.025);
+    expect(geom.metrics.localDetailNoiseAmpRatio).toBeLessThanOrEqual(1.15);
 
     // 12. Wild media, JBU boundary recall & perceptual rate guards
     const wild = report.categories.productionWildMediaAndBoundaryFidelity;
@@ -190,6 +197,9 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(wild.metrics.staticBgLockDrift).toBeLessThanOrEqual(0.015);
     expect(wild.metrics.fastMotionFalseCut).toBe(false);
     expect(wild.metrics.realCutDetected).toBe(true);
+    expect(wild.metrics.noisyDepthFlickerAmplRatio).toBeLessThanOrEqual(0.85);
+    expect(wild.metrics.noisyJbuBoundaryF1).toBeGreaterThanOrEqual(0.72);
+    expect(wild.metrics.noisyInpaintBleedMaeU8).toBeLessThanOrEqual(18.0);
   });
 
   it('lifts foreground-over-midground cliff vertices without lifting smooth interior slopes', () => {
