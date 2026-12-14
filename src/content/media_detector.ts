@@ -190,16 +190,18 @@ export class MediaDetector {
       .as-btn:active {
         transform: scale(0.98);
       }
-      .as-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background: linear-gradient(135deg, #d0bcff, #84d8ff);
-        box-shadow: 0 0 8px rgba(208, 188, 255, 0.7);
+      .as-icon {
+        width: 16px;
+        height: 16px;
+        flex-shrink: 0;
+        display: block;
+        color: #d0bcff;
+        filter: drop-shadow(0 0 6px rgba(208, 188, 255, 0.55));
+        transition: color 140ms ease, filter 140ms ease;
       }
-      .as-btn:hover .as-dot {
-        background: #23005c;
-        box-shadow: none;
+      .as-btn:hover .as-icon {
+        color: #23005c;
+        filter: none;
       }
       @media (pointer: coarse) {
         .as-btn {
@@ -424,6 +426,9 @@ export class MediaDetector {
       } else {
         this.registerMedia(media);
       }
+      if (!this.visibleSet.has(el) && isElementInViewport(el)) {
+        this.visibleSet.add(el);
+      }
     }
 
     for (const [el, entry] of this.entries) {
@@ -508,11 +513,10 @@ export class MediaDetector {
     btn.type = 'button';
     btn.className = 'as-btn';
     btn.title = `Spatialize ${media.kind} to 3D with WebXR`;
-    const dot = document.createElement('span');
-    dot.className = 'as-dot';
+    const icon = createVrHeadsetIcon();
     const label = document.createElement('span');
-    label.textContent = '3D WebXR';
-    btn.append(dot, label);
+    label.textContent = 'Spatialize';
+    btn.append(icon, label);
 
     const swallowPointer = (e: Event) => {
       e.stopPropagation();
@@ -649,7 +653,7 @@ export class MediaDetector {
         continue;
       }
       if (!entry.cachedWidth) {
-        entry.cachedWidth = entry.btn.offsetWidth || 86;
+        entry.cachedWidth = entry.btn.offsetWidth || 104;
       }
       candidates.push({
         id: { entry, rect: clipped },
@@ -664,7 +668,7 @@ export class MediaDetector {
 
     for (const cand of kept) {
       const { entry, rect } = cand.id;
-      const pos = pickUnoccludedButtonPosition(entry.media.element, rect, entry.cachedWidth || 86);
+      const pos = pickUnoccludedButtonPosition(entry.media.element, rect, entry.cachedWidth || 104);
       if (!pos) {
         hiddenEntries.push(entry);
         continue;
@@ -715,6 +719,54 @@ export class MediaDetector {
         : undefined,
     );
   }
+}
+
+function isElementInViewport(el: Element): boolean {
+  if (el.closest('details:not([open])') && !el.closest('summary')) {
+    return false;
+  }
+  const checkVis = (
+    el as Element & {
+      checkVisibility?: (opts?: { contentVisibilityAuto?: boolean; visibilityProperty?: boolean }) => boolean;
+    }
+  ).checkVisibility;
+  if (
+    typeof checkVis === 'function' &&
+    !checkVis.call(el, { contentVisibilityAuto: true, visibilityProperty: true })
+  ) {
+    return false;
+  }
+  const r = el.getBoundingClientRect();
+  return (
+    r.width >= MIN_MEDIA_WIDTH &&
+    r.height >= MIN_MEDIA_HEIGHT &&
+    r.bottom > 0 &&
+    r.right > 0 &&
+    r.top < window.innerHeight &&
+    r.left < window.innerWidth
+  );
+}
+
+function createVrHeadsetIcon(): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'as-icon');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('fill', 'currentColor');
+  path.setAttribute('fill-rule', 'evenodd');
+  path.setAttribute(
+    'd',
+    'M4.5 6h15A2.5 2.5 0 0 1 22 8.5v7a2.5 2.5 0 0 1-2.5 2.5h-3.8' +
+      'a1.8 1.8 0 0 1-1.6-.98l-.84-1.68a1.4 1.4 0 0 0-2.52 0l-.84 1.68' +
+      'a1.8 1.8 0 0 1-1.6.98H4.5A2.5 2.5 0 0 1 2 15.5v-7A2.5 2.5 0 0 1 4.5 6z' +
+      'm3 8.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4z' +
+      'm9 0a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4z',
+  );
+  svg.appendChild(path);
+  return svg;
 }
 
 function pickUnoccludedButtonPosition(
