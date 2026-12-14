@@ -7,8 +7,9 @@ import {
   SR_MODEL_CATALOG,
 } from './model_cache';
 import type { DepthModelId, ExtensionSettings, SrModelId } from './types';
+import { getDepthPresetConfig } from './vr_comfort';
 
-export const CURRENT_SETTINGS_VERSION = 17;
+export const CURRENT_SETTINGS_VERSION = 19;
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   settingsVersion: CURRENT_SETTINGS_VERSION,
@@ -70,23 +71,29 @@ export async function getSettings(): Promise<ExtensionSettings> {
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;
   }
-  // v9..v16 -> v17: upgrade portrait default to theatrical pop-out & deep room volume
-  // (depthScale 0.36, curvature 0.0, convergence 0.445) with pure projective linearity.
+  // v9..v18 -> v19: upgrade active non-comfort pop presets (portrait/popout/extreme) to
+  // clean, tear-free forward pop-out paired with the anti-aliased 3D cinema screen frame.
   if (
     savedVer < CURRENT_SETTINGS_VERSION ||
     safeDepthModel !== merged.depthModel ||
     safeSrModel !== merged.srModel
   ) {
-    const upgradePortraitDepth = savedVer < 17 && merged.depthPreset === 'portrait' && !merged.comfortMode;
+    const upgradePopPreset =
+      savedVer < 19 &&
+      !merged.comfortMode &&
+      (merged.depthPreset === 'portrait' ||
+        merged.depthPreset === 'popout' ||
+        merged.depthPreset === 'extreme');
+    const presetCfg = getDepthPresetConfig(merged.depthPreset);
     const migrated: ExtensionSettings = {
       ...merged,
       settingsVersion: CURRENT_SETTINGS_VERSION,
       temporalMultiFrame: false,
       depthModel: savedVer < 11 && safeDepthModel === 'v3-small' ? DEFAULT_DEPTH_MODEL_ID : safeDepthModel,
       srModel: safeSrModel,
-      depthScale: upgradePortraitDepth ? DEFAULT_SETTINGS.depthScale : merged.depthScale,
-      curvature: upgradePortraitDepth ? DEFAULT_SETTINGS.curvature : merged.curvature,
-      convergence: upgradePortraitDepth ? DEFAULT_SETTINGS.convergence : merged.convergence,
+      depthScale: upgradePopPreset ? presetCfg.depthScale : merged.depthScale,
+      curvature: upgradePopPreset ? presetCfg.curvature : merged.curvature,
+      convergence: upgradePopPreset ? presetCfg.convergence : merged.convergence,
     };
     void chrome.storage.local.set(migrated).catch(() => {});
     return migrated;

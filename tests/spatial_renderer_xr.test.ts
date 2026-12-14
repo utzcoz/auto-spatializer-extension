@@ -95,6 +95,7 @@ class MockWebGL2 {
     'flowDownsample',
     'flow',
     'easu',
+    'bezel',
   ];
 
   public activeUnit = 0;
@@ -2326,5 +2327,242 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
       nowSpy.mockRestore();
     }
     renderer.dispose();
+  });
+
+  it('draws depth-tested cinema bezel before screen in immersive-vr and skips in AR and 2D', async () => {
+    const gl = new MockWebGL2();
+    const fakeCanvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+
+    let xrRaf: ((t: number, f: unknown) => void) | null = null;
+    const sessionEndListeners: Array<() => void> = [];
+    const makeSession = () => {
+      const s = {
+        visibilityState: 'visible',
+        renderState: { baseLayer: null as unknown },
+        inputSources: [],
+        updateRenderState: async (st: { baseLayer: unknown }) => {
+          s.renderState.baseLayer = st.baseLayer;
+        },
+        requestReferenceSpace: async () => ({ addEventListener: () => {} }),
+        addEventListener: (ev: string, cb: () => void) => {
+          if (ev === 'end') sessionEndListeners.push(cb);
+        },
+        requestAnimationFrame: (cb: (t: number, f: unknown) => void) => {
+          xrRaf = cb;
+          return 1;
+        },
+        end: async () => {
+          for (const cb of sessionEndListeners.splice(0)) cb();
+        },
+      };
+      return s;
+    };
+    class FakeLayer {
+      public readonly framebuffer = { id: 'xr-fb-bezel' };
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.0;
+      }
+      getViewport() {
+        return { x: 0, y: 0, width: 1024, height: 1024 };
+      }
+    }
+    let nextSession = makeSession();
+    setGlobal('XRWebGLLayer', FakeLayer);
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/145.0.0.0',
+      hardwareConcurrency: 8,
+      xr: {
+        isSessionSupported: async () => true,
+        requestSession: async () => nextSession,
+      },
+    });
+    const makeFrame = () => ({
+      getViewerPose: () => ({
+        transform: { position: { x: 0, y: 1.65, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+        views: [
+          {
+            eye: 'left',
+            projectionMatrix: new Float32Array(16),
+            transform: {
+              inverse: { matrix: new Float32Array(16) },
+              position: { x: -0.0315, y: 1.65, z: 0 },
+            },
+          },
+          {
+            eye: 'right',
+            projectionMatrix: new Float32Array(16),
+            transform: {
+              inverse: { matrix: new Float32Array(16) },
+              position: { x: 0.0315, y: 1.65, z: 0 },
+            },
+          },
+        ],
+      }),
+    });
+
+    const renderer = new SpatialRenderer({
+      canvas: fakeCanvas,
+      previewMode: 'parallax',
+      depthScale: 0.36,
+      curvature: 0,
+      convergence: 0.448,
+      screenDistance: 2.7,
+      vrEnvironment: 'ambient',
+    });
+
+    // 1. Must draw depth-tested bezel per eye AFTER Layer 0 screen and BEFORE Layer 1 screen in VR.
+    await renderer.enterXr('immersive-vr');
+    gl.drawCalls = [];
+    xrRaf!(16, makeFrame());
+    const progSeq = gl.drawCalls.map((c) => c.program);
+    const bezelIndices = progSeq.flatMap((p, idx) => (p === 'bezel' ? [idx] : []));
+    const bezelDraws = gl.drawCalls.filter((c) => c.program === 'bezel');
+    expect(bezelDraws).toHaveLength(2);
+    expect(bezelDraws[0].depthMask).toBe(true);
+    expect(bezelDraws[1].depthMask).toBe(true);
+    // Eye 0: env -> screen(Layer 0) -> bezel -> screen(Layer 1 core) -> screen(Layer 1 rim)
+    expect(progSeq[bezelIndices[0] - 1]).toBe('screen');
+    expect(progSeq[bezelIndices[0] + 1]).toBe('screen');
+    // Eye 1: env -> screen(Layer 0) -> bezel -> screen(Layer 1 core) -> screen(Layer 1 rim)
+    expect(progSeq[bezelIndices[1] - 1]).toBe('screen');
+    expect(progSeq[bezelIndices[1] + 1]).toBe('screen');
+
+    // 2. Must NOT draw bezel in desktop 2D preview.
+    await nextSession.end();
+    gl.drawCalls = [];
+    (renderer as unknown as { renderDesktopFrame: () => void }).renderDesktopFrame();
+    expect(gl.drawCalls.filter((c) => c.program === 'bezel')).toHaveLength(0);
+
+    // 3. Must NOT draw bezel in immersive-ar passthrough.
+    nextSession = makeSession();
+    await renderer.enterXr('immersive-ar');
+    gl.drawCalls = [];
+    xrRaf!(32, makeFrame());
+    expect(gl.drawCalls.filter((c) => c.program === 'bezel')).toHaveLength(0);
+    renderer.dispose();
+  });
+
+  it('keeps high tier on steady 72Hz/80Hz VR sessions while still downgrading on 18ms overload', async () => {
+    const runCadence = async (deltaMs: number, sessionFrameRate?: number) => {
+      const gl = new MockWebGL2();
+      const canvas = {
+        clientWidth: 1280,
+        clientHeight: 720,
+        width: 1280,
+        height: 720,
+        getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+      } as unknown as HTMLCanvasElement;
+      let xrRaf: ((t: number, f: unknown) => void) | null = null;
+      const session = {
+        visibilityState: 'visible',
+        frameRate: sessionFrameRate,
+        renderState: { baseLayer: null as unknown },
+        inputSources: [],
+        updateRenderState: (s: { baseLayer?: unknown }) => {
+          if (s.baseLayer) session.renderState.baseLayer = s.baseLayer;
+        },
+        requestReferenceSpace: async () => ({ addEventListener: () => {} }),
+        requestAnimationFrame: (cb: (t: number, f: unknown) => void) => {
+          xrRaf = cb;
+          return 1;
+        },
+        addEventListener: () => {},
+        end: async () => {},
+      };
+      class FakeLayer {
+        public readonly framebuffer = {};
+        static getNativeFramebufferScaleFactor(): number {
+          return 1.0;
+        }
+        getViewport() {
+          return { x: 0, y: 0, width: 1024, height: 1024 };
+        }
+      }
+      setGlobal('XRWebGLLayer', FakeLayer);
+      setGlobal('navigator', {
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/145.0.0.0',
+        hardwareConcurrency: 8,
+        xr: { isSessionSupported: async () => true, requestSession: async () => session },
+      });
+      const eyeProj = new Float32Array([1.2, 0, 0, 0, 0, 1.2, 0, 0, 0, 0, -1, -1, 0, 0, -0.1, 0]);
+      const eyeMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const frame = {
+        getViewerPose: () => ({
+          transform: { position: { x: 0, y: 1.6, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+          views: [
+            {
+              eye: 'left',
+              projectionMatrix: eyeProj,
+              transform: { position: { x: -0.032, y: 1.6, z: 0 }, inverse: { matrix: eyeMat } },
+            },
+            {
+              eye: 'right',
+              projectionMatrix: eyeProj,
+              transform: { position: { x: 0.032, y: 1.6, z: 0 }, inverse: { matrix: eyeMat } },
+            },
+          ],
+        }),
+      };
+      const renderer = new SpatialRenderer({
+        canvas,
+        previewMode: 'parallax',
+        depthScale: 0.36,
+        curvature: 0,
+        convergence: 0.445,
+        superResolution: 'gpu',
+      });
+      await renderer.enterXr('immersive-vr');
+      let ts = 16;
+      for (let i = 0; i < 40; i++) {
+        ts += deltaMs;
+        xrRaf!(ts, frame);
+      }
+      const state = renderer.getActiveRenderState();
+      if (deltaMs < 15) {
+        for (let i = 0; i < 32; i++) {
+          ts += 18;
+          xrRaf!(ts, frame);
+        }
+        const overloaded = renderer.getActiveRenderState();
+        renderer.dispose();
+        return { steady: state, overloaded };
+      }
+      renderer.dispose();
+      return { steady: state, overloaded: state };
+    };
+
+    // 1. Explicit 72Hz session.frameRate stays in high tier cleanly across 40 frames.
+    const hz72Explicit = await runCadence(13.89, 72);
+    expect(hz72Explicit.steady.activeTier).toBe('high');
+    expect(hz72Explicit.steady.activeLayer1Passes).toBe(2);
+    expect(hz72Explicit.steady.activeXrViewportScale).toBe(1.0);
+    expect(hz72Explicit.steady.activeJbuFastMode).toBe(false);
+    expect(hz72Explicit.overloaded.activeTier).toBe('low');
+
+    // 2. Implicit 72Hz (13.89ms VSync without session.frameRate) stays high, downgrades at 18ms.
+    const hz72Implicit = await runCadence(13.89);
+    expect(hz72Implicit.steady.activeTier).toBe('high');
+    expect(hz72Implicit.steady.activeLayer1Passes).toBe(2);
+    expect(hz72Implicit.steady.activeXrViewportScale).toBe(1.0);
+    expect(hz72Implicit.overloaded.activeTier).toBe('low');
+
+    // 3. Implicit 80Hz (12.5ms VSync without session.frameRate) stays high, downgrades at 18ms.
+    const hz80Implicit = await runCadence(12.5);
+    expect(hz80Implicit.steady.activeTier).toBe('high');
+    expect(hz80Implicit.steady.activeLayer1Passes).toBe(2);
+    expect(hz80Implicit.steady.activeXrViewportScale).toBe(1.0);
+    expect(hz80Implicit.overloaded.activeTier).toBe('low');
   });
 });

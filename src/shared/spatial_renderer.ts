@@ -2460,6 +2460,7 @@ uniform sampler2D uBgInpaintTex;
 uniform float uLayerMode;
 uniform vec2 uColorTexel;
 uniform float uSrSharpen;
+uniform float uNoMipPrefilter;
 uniform vec3 uBackdropColor;
 uniform float uPortalFeather;
 uniform float uArPassthrough;
@@ -2483,8 +2484,24 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale, vec2 screenFootprint) {
     ? (${SR_GL.mipBiasUpscaled.toFixed(2)} * sharpenScale)
     : 0.0;
   vec3 c = texture(uColorTex, uv, mipBias).rgb;
-  // Bypass SR fetch when sharpening is off (uSrSharpen <= 0.01 or silhouette rim).
-  float effSharpen = uSrSharpen * sharpenScale;
+  float minRatio = max(
+    screenFootprint.x / max(uColorTexel.x, 1e-6),
+    screenFootprint.y / max(uColorTexel.y, 1e-6)
+  );
+  if (uNoMipPrefilter > 0.5 && minRatio > 1.12) {
+    vec2 rgA = screenFootprint * vec2(0.32, 0.12);
+    vec2 rgB = screenFootprint * vec2(-0.12, 0.32);
+    vec3 boxAvg = 0.25 * (
+      texture(uColorTex, uv + rgA).rgb +
+      texture(uColorTex, uv - rgA).rgb +
+      texture(uColorTex, uv + rgB).rgb +
+      texture(uColorTex, uv - rgB).rgb
+    );
+    c = mix(c, boxAvg, smoothstep(1.12, 1.45, minRatio));
+  }
+  // Bypass SR fetch when sharpening is off, minified without mipmaps, or on silhouette rims.
+  float mipAtten = (uNoMipPrefilter > 0.5) ? smoothstep(1.55, 1.08, minRatio) : 1.0;
+  float effSharpen = uSrSharpen * sharpenScale * mipAtten;
   if (effSharpen <= 0.01) {
     return c;
   }
@@ -2492,7 +2509,9 @@ vec3 sampleSuperResColor(vec2 uv, float sharpenScale, vec2 screenFootprint) {
   // footprint so 4K 360° panoramas & 4K videos receive crisp sharpening without sub-texel no-op.
   vec2 d = max(uColorTexel, screenFootprint);
   if (uLowEndSr > 1.5) {
-    return texture(uColorTex, uv, ${SR_GL.lowEndDirectMipBias.toFixed(2)} * sharpenScale).rgb;
+    return (uNoMipPrefilter > 0.5 && minRatio > 1.12)
+      ? c
+      : texture(uColorTex, uv, ${SR_GL.lowEndDirectMipBias.toFixed(2)} * sharpenScale).rgb;
   }
   if (uLowEndSr > 0.5) {
     vec3 dA = texture(uColorTex, uv + d * ${SR_GL.fastSrStepScale.toFixed(2)}, mipBias).rgb;
@@ -2711,11 +2730,14 @@ void main() {
   // - High tier (uLayerMode 1/2): 8-tap Double-RGSS for ultra-smooth curved hair/shoulders.
   // - Low-end tier (uLayerMode 3): fast 4-tap Tent-RGSS cutting silhouette fetches by 2x.
   if (gPix.g > 0.05 || depthJump > 0.02 || outerCliffAlpha < 0.99) {
+    vec2 maxRgssStep = max(uColorTexel * 2.0, vec2(0.0022, 0.0038));
+    vec2 rgssDx = clamp(uvDx, -maxRgssStep, maxRgssStep);
+    vec2 rgssDy = clamp(uvDy, -maxRgssStep, maxRgssStep);
     float aC = evalFgMemberAlpha(gPix.rb, vVertexDepth, gPix.g, halfAa);
-    vec2 g0 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.24 + uvDy * 0.62, 0.0, 1.0)).rb;
-    vec2 g1 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.24 - uvDy * 0.62, 0.0, 1.0)).rb;
-    vec2 g2 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.62 - uvDy * 0.24, 0.0, 1.0)).rb;
-    vec2 g3 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.62 + uvDy * 0.24, 0.0, 1.0)).rb;
+    vec2 g0 = texture(uGuidedDepthTex, clamp(vClampedUv + rgssDx * 0.24 + rgssDy * 0.62, 0.0, 1.0)).rb;
+    vec2 g1 = texture(uGuidedDepthTex, clamp(vClampedUv - rgssDx * 0.24 - rgssDy * 0.62, 0.0, 1.0)).rb;
+    vec2 g2 = texture(uGuidedDepthTex, clamp(vClampedUv + rgssDx * 0.62 - rgssDy * 0.24, 0.0, 1.0)).rb;
+    vec2 g3 = texture(uGuidedDepthTex, clamp(vClampedUv - rgssDx * 0.62 + rgssDy * 0.24, 0.0, 1.0)).rb;
     float innerAvg = 0.25 * (
       evalFgMemberAlpha(g0, vVertexDepth, gPix.g, halfAa) +
       evalFgMemberAlpha(g1, vVertexDepth, gPix.g, halfAa) +
@@ -2725,10 +2747,10 @@ void main() {
     if (isSinglePassFg) {
       fgCov = (0.16 * aC + 0.84 * innerAvg) * smoothstep(0.06, 0.22, innerAvg) * outerCliffAlpha;
     } else {
-      vec2 g4 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 0.68 + uvDy * 1.32, 0.0, 1.0)).rb;
-      vec2 g5 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 0.68 - uvDy * 1.32, 0.0, 1.0)).rb;
-      vec2 g6 = texture(uGuidedDepthTex, clamp(vClampedUv + uvDx * 1.32 - uvDy * 0.68, 0.0, 1.0)).rb;
-      vec2 g7 = texture(uGuidedDepthTex, clamp(vClampedUv - uvDx * 1.32 + uvDy * 0.68, 0.0, 1.0)).rb;
+      vec2 g4 = texture(uGuidedDepthTex, clamp(vClampedUv + rgssDx * 0.68 + rgssDy * 1.32, 0.0, 1.0)).rb;
+      vec2 g5 = texture(uGuidedDepthTex, clamp(vClampedUv - rgssDx * 0.68 - rgssDy * 1.32, 0.0, 1.0)).rb;
+      vec2 g6 = texture(uGuidedDepthTex, clamp(vClampedUv + rgssDx * 1.32 - rgssDy * 0.68, 0.0, 1.0)).rb;
+      vec2 g7 = texture(uGuidedDepthTex, clamp(vClampedUv - rgssDx * 1.32 + rgssDy * 0.68, 0.0, 1.0)).rb;
       float outerAvg = 0.25 * (
         evalFgMemberAlpha(g4, vVertexDepth, gPix.g, halfAa) +
         evalFgMemberAlpha(g5, vVertexDepth, gPix.g, halfAa) +
@@ -2744,9 +2766,10 @@ void main() {
 
   float fgAlpha = fgCov * overhangSupport;
   if (isSinglePassFg) {
-    if (fgAlpha < 0.02) {
+    if (fgAlpha < 0.14) {
       discard;
     }
+    fgAlpha = smoothstep(0.14, 0.92, fgAlpha);
   } else if (isRimPass) {
     if (fgAlpha < 0.02 || fgAlpha >= 0.94) {
       discard;
@@ -2828,6 +2851,79 @@ void main() {
   vec3 m3StateTint = vec3(0.86, 0.79, 1.0);
   c.rgb = mix(c.rgb, m3StateTint, uHighlight * (0.10 + topSheen));
   outColor = c;
+}
+`;
+
+const XR_SCREEN_FRAME_CONSTANTS = {
+  /** Bezel thickness as fraction of shorter screen dimension, clamped to [min, max] meters. */
+  widthFrac: 0.028,
+  minWidthMeters: 0.04,
+  maxWidthMeters: 0.085,
+  /** Inner aperture overscan fraction so recessed bg borders tuck behind bezel with 0 gap tears. */
+  innerInsetFrac: 0.018,
+  /** Inner metallic anodized rim band (m) and outer rounded corner radius (m). */
+  innerRimMeters: 0.008,
+  outerRadiusMeters: 0.022,
+  /** Matte cinema bezel color, calm inner rim accent color, and opaque frame alpha. */
+  bezelRgb: [0.032, 0.038, 0.052] as const,
+  rimRgb: [0.22, 0.26, 0.34] as const,
+  alpha: 1.0,
+} as const;
+
+const BEZEL_VERT = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+
+uniform mat4 uProj;
+uniform mat4 uView;
+uniform mat4 uModel;
+uniform vec2 uOuterHalf;
+uniform float uScreenZ;
+
+out vec2 vLocalPos;
+
+void main() {
+  vLocalPos = aPos * (uOuterHalf * 2.0);
+  vec3 pos = vec3(vLocalPos.x, vLocalPos.y - ${P_GL.eyeDropMeters.toFixed(2)}, uScreenZ);
+  gl_Position = uProj * uView * uModel * vec4(pos, 1.0);
+}
+`;
+
+const BEZEL_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 vLocalPos;
+uniform vec2 uInnerHalf;
+uniform vec2 uOuterHalf;
+out vec4 outColor;
+
+void main() {
+  vec2 ap = abs(vLocalPos);
+  vec2 dInner = ap - uInnerHalf;
+  float innerSigned = max(dInner.x, dInner.y);
+  float innerAa = max(fwidth(innerSigned), 0.0012);
+  float innerAlpha = smoothstep(-innerAa, innerAa, innerSigned);
+  float cornerR = ${XR_SCREEN_FRAME_CONSTANTS.outerRadiusMeters.toFixed(3)};
+  vec2 qOuter = ap - (uOuterHalf - vec2(cornerR));
+  float outerDist = length(max(qOuter, vec2(0.0))) + min(max(qOuter.x, qOuter.y), 0.0) - cornerR;
+  float outerAa = max(fwidth(outerDist), 0.0012);
+  float outerAlpha = 1.0 - smoothstep(-outerAa, outerAa, outerDist);
+  float bezelAlpha = innerAlpha * outerAlpha * ${XR_SCREEN_FRAME_CONSTANTS.alpha.toFixed(2)};
+  if (bezelAlpha < 0.02) {
+    discard;
+  }
+  float innerDist = max(0.0, innerSigned);
+  float rimT = 1.0 - smoothstep(0.0, ${XR_SCREEN_FRAME_CONSTANTS.innerRimMeters.toFixed(3)}, innerDist);
+  float bevel = 1.0 - clamp(-outerDist / max(0.008, uOuterHalf.x - uInnerHalf.x), 0.0, 1.0);
+  vec3 col = mix(
+    vec3(${XR_SCREEN_FRAME_CONSTANTS.bezelRgb.map((v) => v.toFixed(3)).join(', ')}),
+    vec3(${XR_SCREEN_FRAME_CONSTANTS.rimRgb.map((v) => v.toFixed(3)).join(', ')}),
+    rimT * 0.78
+  );
+  col *= (1.0 - bevel * 0.25);
+  outColor = vec4(col, bezelAlpha);
 }
 `;
 
@@ -3774,6 +3870,7 @@ export class SpatialRenderer {
   private readonly flowDownsampleProgram: WebGLProgram;
   private readonly flowProgram: WebGLProgram;
   private readonly easuProgram: WebGLProgram;
+  private readonly bezelProgram: WebGLProgram;
 
   private readonly screenVao: WebGLVertexArrayObject;
   private readonly screenVbo: WebGLBuffer;
@@ -3837,6 +3934,8 @@ export class SpatialRenderer {
   private thermalEmaMs = RENDER_TIER_THRESHOLDS.defaultTargetFrameMs;
   private thermalDowngradeStreak = 0;
   private thermalRecoveryStreak = 0;
+  private xrSteadyCadenceMs = 0;
+  private xrSteadyCadenceCount = 0;
   private readonly guidedFboW: number;
   private readonly guidedFboH: number;
   private readonly inpaintFboW: number;
@@ -3930,6 +4029,7 @@ export class SpatialRenderer {
   private readonly uDepthContrast: WebGLUniformLocation | null;
   private readonly uColorTexel: WebGLUniformLocation | null;
   private readonly uSrSharpen: WebGLUniformLocation | null;
+  private readonly uNoMipPrefilter: WebGLUniformLocation | null;
   private readonly uPortalFeather: WebGLUniformLocation | null;
   private readonly uScreenBackdrop: WebGLUniformLocation | null;
   private readonly uArPassthrough: WebGLUniformLocation | null;
@@ -3990,6 +4090,12 @@ export class SpatialRenderer {
   private readonly uAmbPrevTexLoc: WebGLUniformLocation | null;
   private readonly uAmbCropRect: WebGLUniformLocation | null;
   private readonly uAmbAlpha: WebGLUniformLocation | null;
+  private readonly uBezelProj: WebGLUniformLocation | null;
+  private readonly uBezelView: WebGLUniformLocation | null;
+  private readonly uBezelModel: WebGLUniformLocation | null;
+  private readonly uBezelInnerHalf: WebGLUniformLocation | null;
+  private readonly uBezelOuterHalf: WebGLUniformLocation | null;
+  private readonly uBezelScreenZ: WebGLUniformLocation | null;
 
   private previewMode: PreviewMode;
   private depthScale: number;
@@ -4161,6 +4267,7 @@ export class SpatialRenderer {
     this.flowDownsampleProgram = linkProgram(gl, FULLSCREEN_UV_VERT, FLOW_DOWNSAMPLE_FRAG);
     this.flowProgram = linkProgram(gl, FULLSCREEN_UV_VERT, COARSE_FLOW_FRAG);
     this.easuProgram = linkProgram(gl, FULLSCREEN_UV_VERT, EASU_UPSCALER_FRAG);
+    this.bezelProgram = linkProgram(gl, BEZEL_VERT, BEZEL_FRAG);
 
     this.uScreenProj = gl.getUniformLocation(this.screenProgram, 'uProj');
     this.uScreenView = gl.getUniformLocation(this.screenProgram, 'uView');
@@ -4177,6 +4284,7 @@ export class SpatialRenderer {
     this.uDepthContrast = gl.getUniformLocation(this.screenProgram, 'uDepthContrast');
     this.uColorTexel = gl.getUniformLocation(this.screenProgram, 'uColorTexel');
     this.uSrSharpen = gl.getUniformLocation(this.screenProgram, 'uSrSharpen');
+    this.uNoMipPrefilter = gl.getUniformLocation(this.screenProgram, 'uNoMipPrefilter');
     this.uPortalFeather = gl.getUniformLocation(this.screenProgram, 'uPortalFeather');
     this.uScreenBackdrop = gl.getUniformLocation(this.screenProgram, 'uBackdropColor');
     this.uArPassthrough = gl.getUniformLocation(this.screenProgram, 'uArPassthrough');
@@ -4238,6 +4346,13 @@ export class SpatialRenderer {
     this.uAmbPrevTexLoc = gl.getUniformLocation(this.envAmbProgram, 'uPrevAmbTex');
     this.uAmbCropRect = gl.getUniformLocation(this.envAmbProgram, 'uCropRect');
     this.uAmbAlpha = gl.getUniformLocation(this.envAmbProgram, 'uAmbAlpha');
+
+    this.uBezelProj = gl.getUniformLocation(this.bezelProgram, 'uProj');
+    this.uBezelView = gl.getUniformLocation(this.bezelProgram, 'uView');
+    this.uBezelModel = gl.getUniformLocation(this.bezelProgram, 'uModel');
+    this.uBezelInnerHalf = gl.getUniformLocation(this.bezelProgram, 'uInnerHalf');
+    this.uBezelOuterHalf = gl.getUniformLocation(this.bezelProgram, 'uOuterHalf');
+    this.uBezelScreenZ = gl.getUniformLocation(this.bezelProgram, 'uScreenZ');
 
     const { vao, vbo, ebo, indexCount } = this.createScreenMesh(gl);
     this.screenVao = vao;
@@ -5172,19 +5287,48 @@ export class SpatialRenderer {
     this.thermalEmaMs = RENDER_TIER_THRESHOLDS.defaultTargetFrameMs;
     this.thermalDowngradeStreak = 0;
     this.thermalRecoveryStreak = 0;
+    this.xrSteadyCadenceMs = 0;
+    this.xrSteadyCadenceCount = 0;
     this.applyActiveRenderTier(this.renderTier.tier);
+  }
+
+  private resolveXrTargetFrameMs(frameDeltaMs: number): number {
+    const sessionRate = (this.xrSession as (XRSession & { frameRate?: number }) | null)?.frameRate;
+    if (typeof sessionRate === 'number' && Number.isFinite(sessionRate) && sessionRate >= 30) {
+      if (sessionRate <= 240) {
+        return 1000 / sessionRate;
+      }
+    }
+    const candidates = [12.5, 13.89];
+    const matched = candidates.find((c) => Math.abs(frameDeltaMs - c) <= 0.45);
+    if (matched !== undefined) {
+      if (Math.abs(matched - this.xrSteadyCadenceMs) < 0.1) {
+        this.xrSteadyCadenceCount++;
+      } else {
+        this.xrSteadyCadenceMs = matched;
+        this.xrSteadyCadenceCount = 1;
+      }
+      if (this.xrSteadyCadenceCount >= 8) {
+        return this.xrSteadyCadenceMs;
+      }
+    } else if (frameDeltaMs < 11.6 || frameDeltaMs > 14.5) {
+      this.xrSteadyCadenceMs = 0;
+      this.xrSteadyCadenceCount = 0;
+    }
+    return RENDER_TIER_THRESHOLDS.defaultTargetFrameMs;
   }
 
   private updateRuntimeThermalTier(frameDeltaMs: number): void {
     const T = THERMAL_ADAPTATION_CONFIG;
     this.thermalEmaMs += (frameDeltaMs - this.thermalEmaMs) * T.emaAlpha;
+    const targetFrameMs = this.resolveXrTargetFrameMs(frameDeltaMs);
     const rank = (t: RenderQualityTier): number => (t === 'low' ? 0 : t === 'balanced' ? 1 : 2);
     const desired = computeAdaptiveRenderTier({
       platform: this.platformKind,
       hardwareConcurrency: this.hardwareConcurrency,
       maxTextureSize: this.maxTextureSize,
       avgFrameMs: this.thermalEmaMs,
-      targetFrameMs: RENDER_TIER_THRESHOLDS.defaultTargetFrameMs,
+      targetFrameMs,
     });
     const baseRank = rank(this.renderTier.tier);
     const desiredRank = Math.min(baseRank, rank(desired.tier));
@@ -5203,7 +5347,7 @@ export class SpatialRenderer {
     if (
       desiredRank > curRank &&
       curRank < baseRank &&
-      this.thermalEmaMs <= RENDER_TIER_THRESHOLDS.defaultTargetFrameMs * T.recoveryBudgetRatio
+      this.thermalEmaMs <= targetFrameMs * T.recoveryBudgetRatio
     ) {
       this.thermalRecoveryStreak++;
       if (this.thermalRecoveryStreak >= T.recoveryStreakFrames) {
@@ -5387,6 +5531,8 @@ export class SpatialRenderer {
     this.lastXrViewerPos = null;
     this.lastXrViewerYaw = null;
     this.lastXrFrameTimeMs = -1;
+    this.xrSteadyCadenceMs = 0;
+    this.xrSteadyCadenceCount = 0;
     this.hudVisible = true;
     this.hudLastInteractionMs = performance.now();
     if (this.rafId !== null) {
@@ -6491,6 +6637,7 @@ export class SpatialRenderer {
     gl.enable(gl.DEPTH_TEST);
 
     const xrFovBounds = extractXrBinocularFovTangents(pose.views.map((v) => v.projectionMatrix));
+    const xrScreenSize = computeComfortableScreenSize(this.mediaAspect, this.screenDistance, xrFovBounds);
     this.prepareScreenFrame(true, isArPassthrough, xrFovBounds);
     const showHud = this.hudVisible;
     if (showHud) {
@@ -6523,7 +6670,12 @@ export class SpatialRenderer {
       this.rebindScreenPass();
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      this.drawScreenEye(proj, eyeView, modelMatrix);
+      this.drawScreenEye(
+        proj,
+        eyeView,
+        modelMatrix,
+        isArPassthrough ? undefined : { screenSize: xrScreenSize, distance: this.screenDistance },
+      );
       if (showHud || this.hoverHitLocal || this.controllerRays.length > 0) {
         this.drawXrOverlaysForEye(proj, eyeView, modelMatrix, panels, eyePos);
       }
@@ -7116,8 +7268,10 @@ export class SpatialRenderer {
               : 0.42
           : 0.25;
     gl.uniform1f(this.uSrSharpen, srSharpen);
-    // Crisp rectangular frame border in break-out modes; smooth 6.5% portal vignette in VR Comfort.
-    gl.uniform1f(this.uPortalFeather, this.comfortMode ? 0.065 : 0.004);
+    const noMipPrefilter = this.srUpscaleActive ? !this.srUpscaleMipmapped : !this.colorTexMipmapped;
+    gl.uniform1f(this.uNoMipPrefilter, noMipPrefilter ? 1 : 0);
+    // Soft 6.5% portal vignette in VR Comfort; 0.8% in VR (hidden behind bezel), 0.4% on desktop.
+    gl.uniform1f(this.uPortalFeather, this.comfortMode ? 0.065 : isXr ? 0.008 : 0.004);
     gl.uniform3f(this.uScreenBackdrop, BACKDROP_RGB[0], BACKDROP_RGB[1], BACKDROP_RGB[2]);
     gl.uniform1f(this.uArPassthrough, isArPassthrough ? 1 : 0);
     gl.uniform1f(this.uLayer0Fast, this.activeLayer0Fast ? 1 : 0);
@@ -7178,7 +7332,12 @@ export class SpatialRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.bgInpaintTexB);
   }
 
-  private drawScreenEye(proj: Float32Array, view: Float32Array, model: Float32Array): void {
+  private drawScreenEye(
+    proj: Float32Array,
+    view: Float32Array,
+    model: Float32Array,
+    xrBezel?: { screenSize: { width: number; height: number }; distance: number },
+  ): void {
     const gl = this.gl;
     gl.uniformMatrix4fv(this.uScreenProj, false, proj);
     gl.uniformMatrix4fv(this.uScreenView, false, view);
@@ -7191,6 +7350,16 @@ export class SpatialRenderer {
     gl.uniform1f(this.uLayerMode, 0.0);
     gl.drawElements(gl.TRIANGLES, this.screenIndexCount, gl.UNSIGNED_SHORT, 0);
     gl.disable(gl.POLYGON_OFFSET_FILL);
+
+    // Draw the depth-tested 3D cinema bezel between Layer 0 (recessed bg) and Layer 1 (pop-out
+    // foreground) so recessed border pixels stay neatly behind the frame while popped-out people
+    // physically break ahead of it with zero depth-buffer border seams.
+    if (xrBezel) {
+      this.drawXrScreenFrame(proj, view, model, xrBezel.screenSize, xrBezel.distance);
+      this.rebindScreenPass();
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
 
     if (this.activeLayer1Passes === 1) {
       // Low-end / balanced tier: single-pass Layer 1 with 4-tap Tent-RGSS saves 1 full mesh draw/eye.
@@ -7354,6 +7523,37 @@ export class SpatialRenderer {
     gl.enable(gl.DEPTH_TEST);
   }
 
+  /** Draws a depth-tested 3D cinema bezel at `z = -distance` so pop-out subjects break in front. */
+  private drawXrScreenFrame(
+    proj: Float32Array,
+    view: Float32Array,
+    model: Float32Array,
+    screenSize: { width: number; height: number },
+    distance: number,
+  ): void {
+    const gl = this.gl;
+    const F = XR_SCREEN_FRAME_CONSTANTS;
+    const halfW = screenSize.width * 0.5;
+    const halfH = screenSize.height * 0.5;
+    const bezelW = Math.max(
+      F.minWidthMeters,
+      Math.min(F.maxWidthMeters, Math.min(screenSize.width, screenSize.height) * F.widthFrac),
+    );
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(this.bezelProgram);
+    gl.bindVertexArray(this.panelVao);
+    gl.uniformMatrix4fv(this.uBezelProj, false, proj);
+    gl.uniformMatrix4fv(this.uBezelView, false, view);
+    gl.uniformMatrix4fv(this.uBezelModel, false, model);
+    gl.uniform2f(this.uBezelInnerHalf, halfW * (1 - F.innerInsetFrac), halfH * (1 - F.innerInsetFrac));
+    gl.uniform2f(this.uBezelOuterHalf, halfW + bezelW, halfH + bezelW);
+    gl.uniform1f(this.uBezelScreenZ, -distance);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
   public dispose(): void {
     if (this.disposed) {
       return;
@@ -7430,5 +7630,6 @@ export class SpatialRenderer {
     gl.deleteProgram(this.flowDownsampleProgram);
     gl.deleteProgram(this.flowProgram);
     gl.deleteProgram(this.easuProgram);
+    gl.deleteProgram(this.bezelProgram);
   }
 }
