@@ -17,6 +17,12 @@
 - Place source sprites and backgrounds used to composite video fixtures (together with their `.jpg.license` sidecars) in `tests/e2e/fixtures/sources/`.
 - Do not commit ad-hoc screenshots or temporary captures from `scratch/` into the repository.
 
+## Eval-Framework-First Bug-Fix Discipline
+
+- Whenever fixing a visual, geometric, stereo, temporal, WebXR, or performance defect (especially hardware-reported artifacts), first identify why the eval framework (`src/shared/spatial_eval.ts`, `tests/spatial_renderer_xr.test.ts`, `tests/e2e/objective_eval.mjs`, `tests/e2e/visual_quality_eval.mjs`, `tests/e2e/video_patterns_eval.mjs`, `tests/e2e/spatial_e2e.mjs`) missed the failure mode.
+- Add or tighten a quantitative regression guard or assertion in the eval framework that reproduces and catches the missed failure mode alongside the fix, and never relax existing regression thresholds to make a change pass.
+- When diagnosing visual artifacts (tears, aliasing, ghosting, distortion), visually inspect saved zoomed render crops (`--save-dir`) before and after the fix in addition to checking numeric scores.
+
 ## Code Quality & Verification
 
 - Keep lines in `src/`, `tests/`, and `scripts/` at most 110 characters (`npm run lint` runs `biome check .` and `scripts/check-line-length.mjs`).
