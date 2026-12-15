@@ -53,9 +53,9 @@ const OVERLAY_TIMING_CONFIG = {
   videoBreatherMinMs: 8,
   videoBreatherMaxMs: 24,
   videoBreatherInferenceRatio: 0.18,
-  /** Tier-specific minimum intervals between video depth inferences (~15Hz low, ~24Hz balanced). */
-  lowTierMinGapMs: 66,
-  balancedTierMinGapMs: 42,
+  /** Tier-specific minimum intervals between video depth inferences (90Hz headroom with low lag). */
+  lowTierMinGapMs: 33,
+  balancedTierMinGapMs: 22,
   /** Minimum delay before retrying deferred paused/queued video depth inference when not inFlight. */
   pendingPumpMinWaitMs: 4,
   /** Polling cadence and max ticks when watching for replacement <video> elements after NEXT/PREV. */
@@ -1899,6 +1899,9 @@ export class SpatialOverlay {
       }
       const { frame } = capture;
       if (isVideo) {
+        if (capture.sceneCutDetected) {
+          this.renderer.resetDepthState();
+        }
         this.renderer.captureDepthRefSnapshot();
       }
 
@@ -1931,6 +1934,9 @@ export class SpatialOverlay {
       );
 
       if (!result || result.dropped || this.disposed || reqEpoch !== this.depthEpoch) {
+        if (isVideo && !this.disposed) {
+          this.renderer.invalidateFlowRef();
+        }
         return;
       }
       if (
@@ -1939,9 +1945,15 @@ export class SpatialOverlay {
         !this.frameSource.element.srcObject &&
         Math.abs(this.frameSource.element.currentTime - capturedVideoTime) > 0.6
       ) {
+        if (isVideo && !this.disposed) {
+          this.renderer.invalidateFlowRef();
+        }
         return;
       }
       if (result.error) {
+        if (isVideo && !this.disposed) {
+          this.renderer.invalidateFlowRef();
+        }
         this.statusPill.textContent = `Depth error: ${result.error}`;
         return;
       }

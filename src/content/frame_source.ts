@@ -1,4 +1,10 @@
-import { computeModelDimensions, extractRgbU8, uint8ToBase64 } from '../shared/depth_preprocess';
+import {
+  computeModelDimensions,
+  computeRgbSceneStats,
+  extractRgbU8,
+  TEMPORAL_SCENE_CUT_CONSTANTS,
+  uint8ToBase64,
+} from '../shared/depth_preprocess';
 import {
   computeQuickFrameSignature,
   isFrameVisuallyBlank,
@@ -25,6 +31,7 @@ export interface DepthCaptureResult {
   tainted: boolean;
   blank?: boolean;
   unchanged?: boolean;
+  sceneCutDetected?: boolean;
 }
 
 /**
@@ -41,6 +48,7 @@ export class FrameSource {
   private offscreenCaptureCanvas: OffscreenCanvas | null = null;
   private offscreenCaptureCtx: OffscreenCanvasRenderingContext2D | null = null;
   private rawRgbScratch: Uint8Array | null = null;
+  private lastDepthRgbSnapshot: Uint8Array | null = null;
   private fallbackImage: HTMLImageElement | null = null;
   private fallbackCapturedOnce = false;
   private lastCanvasSignature: number | null = null;
@@ -128,6 +136,7 @@ export class FrameSource {
     this.lastCapturedVideoWidth = 0;
     this.videoFramesCaptured = 0;
     this.videoProvenNonBlank = false;
+    this.lastDepthRgbSnapshot = null;
     this.fallbackImage = null;
     this.fallbackCapturedOnce = false;
     this.colorTextureDirty = true;
@@ -136,6 +145,7 @@ export class FrameSource {
   public invalidateDepthCapture(): void {
     this.lastCapturedVideoTime = -1;
     this.lastCapturedVideoWidth = 0;
+    this.lastDepthRgbSnapshot = null;
     this.colorTextureDirty = true;
   }
 
@@ -553,6 +563,17 @@ export class FrameSource {
           this.rawRgbScratch = new Uint8Array(rgbNeeded);
         }
         const rgb = extractRgbU8(rgba, dims.width, dims.height, this.rawRgbScratch);
+        let sceneCutDetected = false;
+        if (this.lastDepthRgbSnapshot && this.lastDepthRgbSnapshot.length === rgb.length) {
+          const rgbStats = computeRgbSceneStats(rgb, this.lastDepthRgbSnapshot);
+          sceneCutDetected =
+            rgbStats.meanDiff >= TEMPORAL_SCENE_CUT_CONSTANTS.hardCutVisualDiffMin &&
+            rgbStats.changedFrac >= TEMPORAL_SCENE_CUT_CONSTANTS.hardCutChangedFracMin;
+        }
+        if (!this.lastDepthRgbSnapshot || this.lastDepthRgbSnapshot.length !== rgb.length) {
+          this.lastDepthRgbSnapshot = new Uint8Array(rgb.length);
+        }
+        this.lastDepthRgbSnapshot.set(rgb);
         const rawRgbBase64 = uint8ToBase64(rgb);
         // Only emit a JPEG dataUrl on frame 0 so optional Gemma auto-tuning still works.
         const dataUrl = this.videoFramesCaptured === 0 ? this.captureCanvas.toDataURL('image/jpeg', 0.9) : '';
@@ -563,6 +584,7 @@ export class FrameSource {
         return {
           frame: { dataUrl, rawRgbBase64, width: dims.width, height: dims.height },
           tainted: false,
+          sceneCutDetected,
         };
       }
 
