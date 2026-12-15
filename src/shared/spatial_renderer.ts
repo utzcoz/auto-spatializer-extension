@@ -113,14 +113,109 @@ export const THERMAL_ADAPTATION_CONFIG = {
   recoveryBudgetRatio: 0.88,
   /** Consecutive under-budget updates required before stepping quality tier back up. */
   recoveryStreakFrames: 45,
-  /** Viewport scale factor applied when thermally throttled down to low tier from a higher tier. */
-  severeThermalViewportScale: 0.85,
+  /** Viewport scale factor under mild thermal throttling (cuts fill rate while preserving passes). */
+  mildThermalViewportScale: 0.85,
+  /** Aggressive viewport scale factor under severe thermal throttling to recover frame time cleanly. */
+  severeThermalViewportScale: 0.72,
+  /** Canonical single-pass BG_INPAINT grid ceiling so 1-pass march always spans >= 12.4% screen. */
+  singlePassInpaintCanonicalW: 192,
+  singlePassInpaintCanonicalH: 108,
   /** Minimum depth crossfade delta triggering BG_INPAINT refresh when color/depth didn't change. */
   inpaintCrossfadeStepThresh: 0.14,
-  /** Coarser crossfade step threshold on low tier so slow depth ramps skip redundant inpaint passes. */
-  lowTierInpaintCrossfadeStepThresh: 0.25,
+  /** Crossfade step threshold on low tier keeping Layer 0 synced closely with moving Layer 1. */
+  lowTierInpaintCrossfadeStepThresh: 0.06,
   /** Update stride for 2.2s EMA ambient mood FBO on low tier (30Hz vs 90Hz). */
   lowTierAmbientUpdateStride: 3,
+  /** Plausible WebXR XRSession.frameRate bounds (Hz) and 90Hz floor preventing 120/144Hz false throttle. */
+  validSessionRateMinHz: 30,
+  validSessionRateMaxHz: 240,
+  preferredMaxTargetHz: 90,
+  /** Known sub-90Hz VSync frame intervals (ms -> 80Hz / 72Hz) locked after cadenceLockFrames. */
+  steadyCadenceCandidatesMs: [12.5, 13.89] as const,
+  cadenceMatchToleranceMs: 0.45,
+  cadenceLockToleranceMs: 0.1,
+  cadenceLockFrames: 8,
+  /** Frame-delta range outside steadyCadenceCandidatesMs resetting locked VSync cadence tracking. */
+  cadenceResetMinMs: 11.6,
+  cadenceResetMaxMs: 14.5,
+} as const;
+
+export const XR_RECENTER_CONSTANTS = {
+  /** Initial XR frames during which an exact (0,0,0) identity pose counts as cold untracked startup. */
+  coldStartZeroPoseMaxFrames: 15,
+  /** Epsilon around origin/identity quaternion components detecting an untracked zero pose. */
+  zeroPoseEps: 1e-4,
+  /** Post-blur return grace window (ms and minimum frames) catching runtime local-floor recenters. */
+  blurReturnWindowMs: 1500,
+  blurReturnMinFrames: 8,
+  blurReturnHardTimeoutMs: 4500,
+  /** Viewer delta yaw (rad) or translation (m) across system-overlay blur triggering auto-recenter. */
+  blurReturnMinDeltaYawRad: 0.08,
+  blurReturnMinDistMeters: 0.08,
+  /** Anchor divergence thresholds when pose snapped back to origin during a blur. */
+  blurReturnAnchorDeltaYawRad: 0.12,
+  blurReturnAnchorDistMeters: 0.1,
+  /** Max XR frame hold duration (ms) tolerated across a direct System/Menu runtime recenter countdown. */
+  originSnapMaxDtMs: 6000,
+  /** Radial (m) and yaw (rad) envelope defining local-floor origin after an OpenXR recenter snap. */
+  originSnapMaxRadiusMeters: 0.35,
+  originSnapMaxAbsYawRad: 0.22,
+  /** Minimum delta yaw/position triggering recenter on a slow (>500ms) snap onto local-floor origin. */
+  originSnapHoldMinDeltaYawRad: 0.18,
+  originSnapHoldMinDistMeters: 0.18,
+  /** Fast single-frame runtime recenter teleport window and minimum angular/linear velocity gates. */
+  fastTeleportMaxDtMs: 500,
+  fastTeleportMinDeltaYawRad: 0.16,
+  fastTeleportMinYawSpeedRadPerSec: 4.5,
+  fastTeleportMinDistMeters: 0.15,
+  fastTeleportMinSpeedMetersPerSec: 3.0,
+  /** Seated off-origin single-frame teleport gates catching runtime recenters away from room center. */
+  anyOriginTeleportMinDeltaYawRad: 0.22,
+  anyOriginTeleportMinYawSpeedRadPerSec: 10.0,
+  anyOriginTeleportMinDistMeters: 0.22,
+  anyOriginTeleportMinSpeedMetersPerSec: 6.0,
+  /** Lower dt clamp (s) preventing velocity blow-up on 120Hz/144Hz frame timestamps. */
+  minDtSecClamp: 0.008,
+} as const;
+
+export const XR_HUD_INTERACTION_CONSTANTS = {
+  /** Wake-up grace windows (ms) preventing wake trigger release from clicking hidden HUD buttons. */
+  wakeSuppressMs: 450,
+  selectWakeSuppressMs: 300,
+  /** Max age (ms) for per-source hover, selectstart recoil preservation, and null-pose click fallback. */
+  selectStartHoverFallbackMs: 180,
+  selectStartRecoilGraceMs: 750,
+  selectNullPoseHoverGraceMs: 250,
+  /** Deduplication window (ms) between native XR `select` events and gamepad fallback trigger release. */
+  nativeSelectDedupMs: 180,
+  hoverExpiryMs: 180,
+  /** Force-touch thumbstick/touchpad press threshold preventing light thumb rest from latching clicks. */
+  thumbstickPressThreshold: 0.85,
+  buttonActiveThreshold: 0.25,
+  axisWakeThreshold: 0.45,
+  /** Laser pointer minimum/overshoot distances (m) and perspective ribbon half-widths (m). */
+  rayMinLengthMeters: 2.6,
+  rayScreenOvershootMeters: 0.6,
+  rayNearHalfWidthMeters: 0.004,
+  rayFarHalfWidthMeters: 0.0065,
+  /** Hover reticle billboard square size (m) and forward Z bias (m) ahead of HUD button quads. */
+  reticleSizeMeters: 0.032,
+  reticleZOffsetMeters: 0.004,
+  /** Seek bar active track horizontal UV inset/span matching drawSeekBarOnCanvas layout. */
+  seekTrackLeftUv: 0.15,
+  seekTrackSpanUv: 0.7,
+  seekHoverHighlight: 0.4,
+  /** HUD depth stepper increment/bounds and auto-disable comfort threshold matching xr_depth scale. */
+  depthStepScale: 0.06,
+  depthScaleMin: 0.06,
+  depthScaleMax: 0.55,
+  comfortAutoDisableScale: 0.32,
+  /** Focus toggle cycle boundaries and stepped convergence presets (`pop` -> `mid` -> `deep`). */
+  focusCyclePopMax: 0.45,
+  focusCycleMidMax: 0.6,
+  focusCyclePopConv: 0.4,
+  focusCycleMidConv: 0.52,
+  focusCycleDeepConv: 0.72,
 } as const;
 
 export const DESKTOP_VIEW_CONFIG = {
@@ -865,7 +960,101 @@ export const VIDEO_TRANSITION_CONFIG = {
   /** Linear scaling factor and additive margin converting inferenceMs to crossfade duration. */
   inferenceRatio: 0.75,
   baseOffsetMs: 15,
+  /** Crossfade snap range on raw depth delta: tight steps prevent multi-frame silhouette shelves. */
+  crossfadeJumpSnapLo: 0.03,
+  crossfadeJumpSnapHi: 0.09,
+  /** Active optical-flow snap range: snaps to current advected depth when motion is non-trivial. */
+  crossfadeFlowSnapLo: 0.0015,
+  crossfadeFlowSnapHi: 0.005,
 } as const;
+
+/**
+ * Coarse 128x72 GPU optical-flow and 5-tap JBU consensus constants.
+ * Paired across `COARSE_FLOW_FRAG` and `JBU_GUIDED_DEPTH_FRAG` so isolated single-block
+ * outliers, chaotic cross-cut matches, and stale references never tear silhouettes.
+ */
+export const OPTICAL_FLOW_CONSTANTS = {
+  /** Max age (ms) from depth ref snapshot before optical flow expires cleanly. */
+  maxFlowRefAgeMs: 550,
+  /** Conservative advection clamp in flow-FBO texels (`<= 0.55 * maxSearchTexels`). */
+  maxFlowTexels: 2.2,
+  /** Half-patch radius and coarse/fine search clamp in flow-FBO texels. */
+  patchRadiusTexels: 2.0,
+  maxSearchTexels: 4.0,
+  /** Zero-shift SAD static deadzone & full-confidence lower ramp. */
+  sadStaticDeadzone: 0.042,
+  sadFullMotion: 0.095,
+  /** Upper SAD taper rejecting newly uncovered background & large occlusion jumps. */
+  sadOcclusionDropLo: 0.22,
+  sadOcclusionDropHi: 0.42,
+  /** Local RGB texture variance gate keeping flat shirts/cheeks from chasing silhouettes. */
+  texVarMin: 0.08,
+  texVarFull: 0.22,
+  /** Best-match vs zero-shift SAD improvement gate (`bestSad / sad0`). */
+  ratioFull: 0.22,
+  ratioMax: 0.48,
+  /** Residual block-match SAD ceiling rejecting uncertain warps. */
+  bestSadFull: 0.038,
+  bestSadMax: 0.085,
+  /** 5-tap JBU consensus stride as fraction of `uMaxFlowUv` and center-tap weight. */
+  consensusStepScale: 0.65,
+  consensusCenterWeight: 2.0,
+  /** Total weighted confidence gate (`fC.b * consensusCenterWeight + nbrSum`). */
+  consensusTotalWMin: 0.55,
+  consensusTotalWMax: 1.85,
+  /** Neighbor-only confidence sum (`fL.b + fR.b + fU.b + fD.b`); blocks isolated 1-block outliers. */
+  consensusNbrWMin: 0.45,
+  consensusNbrWMax: 1.35,
+  /** Spatial vector agreement taper (`smoothstep(Hi, Lo, length(fC.rg - avgEnc))`). */
+  consensusDisagreeLo: 0.12,
+  consensusDisagreeHi: 0.32,
+} as const;
+
+function smoothstepScalar(edge0: number, edge1: number, x: number): number {
+  const span = edge1 - edge0;
+  if (Math.abs(span) < 1e-8) {
+    return x >= edge1 ? 1 : 0;
+  }
+  const t = Math.max(0, Math.min(1, (x - edge0) / span));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Exact TypeScript mirror of `JBU_GUIDED_DEPTH_FRAG`'s 5-tap consensus optical-flow filter.
+ * Ensures isolated rogue block matches (`nbrSum <= consensusNbrWMin`) and chaotic divergent
+ * blocks (`length(center.rg - avgEnc) >= consensusDisagreeHi`) attenuate cleanly toward zero.
+ */
+export function evalOpticalFlowConsensusTs(
+  center: readonly [number, number, number],
+  neighbors: readonly (readonly [number, number, number])[],
+  maxFlowUv: readonly [number, number],
+): [number, number] {
+  const F = OPTICAL_FLOW_CONSTANTS;
+  let nbrSum = 0;
+  let weightedEncX = center[0] * center[2] * F.consensusCenterWeight;
+  let weightedEncY = center[1] * center[2] * F.consensusCenterWeight;
+  for (let i = 0; i < neighbors.length; i++) {
+    const [nx, ny, nc] = neighbors[i];
+    nbrSum += nc;
+    weightedEncX += nx * nc;
+    weightedEncY += ny * nc;
+  }
+  const wSum = center[2] * F.consensusCenterWeight + nbrSum;
+  if (wSum <= F.consensusTotalWMin || nbrSum <= F.consensusNbrWMin) {
+    return [0, 0];
+  }
+  const avgEncX = weightedEncX / wSum;
+  const avgEncY = weightedEncY / wSum;
+  const totalGate = smoothstepScalar(F.consensusTotalWMin, F.consensusTotalWMax, wSum);
+  const nbrGate = smoothstepScalar(F.consensusNbrWMin, F.consensusNbrWMax, nbrSum);
+  const disagree = Math.hypot(center[0] - avgEncX, center[1] - avgEncY);
+  const agreeGate = smoothstepScalar(F.consensusDisagreeHi, F.consensusDisagreeLo, disagree);
+  const consensusGate = totalGate * nbrGate * agreeGate;
+  return [
+    (avgEncX - 0.5) * 2.0 * maxFlowUv[0] * consensusGate,
+    (avgEncY - 0.5) * 2.0 * maxFlowUv[1] * consensusGate,
+  ];
+}
 
 export const LAYER1_VERTEX_GUARD_CONSTANTS = {
   /** Min nbrDepth - nbrBg delta required before neighbor is treated as overhanging foreground. */
@@ -946,6 +1135,15 @@ export const SILHOUETTE_FRAG_CONSTANTS = {
   /** Outer background halo feather band [outerAboveBgMin .. outerAboveBgMax] around Layer 1 mask. */
   outerAboveBgMin: 0.015,
   outerAboveBgMax: 0.095,
+  /** Steep-cliff background-plane bokeh guard: vertex elevation above bg [min .. max]. */
+  bgHaloVertAboveBgMin: 0.04,
+  bgHaloVertAboveBgMax: 0.12,
+  /** Steep-cliff background-plane bokeh guard: JBU local depth cliff [min .. max]. */
+  bgHaloCliffMin: 0.16,
+  bgHaloCliffMax: 0.28,
+  /** Steep-cliff background-plane bokeh guard: Layer 0 inpaint mask [min .. max]. */
+  bgHaloMaskMin: 0.24,
+  bgHaloMaskMax: 0.45,
 } as const;
 
 export const BG_INPAINT_CONSTANTS = {
@@ -1147,22 +1345,33 @@ export function evalFgMemberAlphaTs(
   return 1 - Math.max(Math.max(jr * nearBg, deepDrop), plungeReject);
 }
 
-/** Exact TS mirror of `SCREEN_FRAG`'s outer-cliff triangle rejection using shared constants. */
+/** Exact TS mirror of `SCREEN_FRAG`'s outer-cliff & background bokeh rejection using shared constants. */
 export function evalOuterCliffAlphaTs(
   isRealFg: number,
   cliffLift: number,
   pixelDepth: number,
   pixelBgDepth: number,
+  vertDepth = pixelDepth,
+  pixelCliff = 0,
+  fgMask = 0,
 ): number {
-  if (isRealFg >= 0.001 || cliffLift <= 0.001) return 1;
   const C = SILHOUETTE_FRAG_CONSTANTS;
   const ss = (e0: number, e1: number, x: number): number => {
     const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
     return t * t * (3 - 2 * t);
   };
-  const aboveBgOuter = pixelDepth - pixelBgDepth;
-  const flatSupport = ss(C.flatSupportMin, C.flatSupportMax, cliffLift);
-  const alpha = ss(C.outerAboveBgMin, C.outerAboveBgMax, aboveBgOuter) * flatSupport;
+  const bgHaloReject =
+    (1 - ss(0, 0.001, isRealFg)) *
+    (1 - ss(C.bgHaloVertAboveBgMin, C.bgHaloVertAboveBgMax, Math.max(0, vertDepth - pixelBgDepth))) *
+    ss(C.bgHaloCliffMin, C.bgHaloCliffMax, pixelCliff) *
+    ss(C.bgHaloMaskMin, C.bgHaloMaskMax, fgMask);
+  if (bgHaloReject > 0.98) return 0;
+  let alpha = 1 - bgHaloReject;
+  if (isRealFg < 0.001 && cliffLift > 0.001) {
+    const flatSupport = ss(C.flatSupportMin, C.flatSupportMax, cliffLift);
+    const aboveBgOuter = ss(C.outerAboveBgMin, C.outerAboveBgMax, pixelDepth - pixelBgDepth);
+    alpha *= aboveBgOuter * flatSupport;
+  }
   return alpha < 0.02 ? 0 : alpha;
 }
 
@@ -1663,7 +1872,7 @@ float patchSad(vec2 uv, vec2 shift) {
   vec2 rUv = clamp(uv - shift, 0.0, 1.0);
   // Wider +-2 flow-texel diamond (5 taps, 0 extra cost) prevents flat shirts/faces
   // from chasing random similar-brightness background blocks across the silhouette.
-  vec2 tx = uFlowTexel * 2.0;
+  vec2 tx = uFlowTexel * ${OPTICAL_FLOW_CONSTANTS.patchRadiusTexels.toFixed(1)};
   vec3 d0 = abs(texture(uLiveTex, uv).rgb - texture(uRefTex, rUv).rgb);
   vec3 d1 = abs(
     texture(uLiveTex, clamp(uv + vec2(tx.x, 0.0), 0.0, 1.0)).rgb -
@@ -1689,21 +1898,21 @@ void main() {
   vec2 uv = clamp(vUv, 0.0, 1.0);
   float sad0 = patchSad(uv, vec2(0.0));
   // Strict static deadzone: static pixels emit exact zero motion (0.5, 0.5).
-  if (sad0 < 0.042) {
+  if (sad0 < ${OPTICAL_FLOW_CONSTANTS.sadStaticDeadzone.toFixed(3)}) {
     outColor = vec4(0.5, 0.5, 0.0, 1.0);
     return;
   }
 
   // Texture-variance gate: flat untextured regions (white shirts, smooth cheeks) MUST NOT
   // block-match across silhouettes onto similar-luma walls (causes interior body/eye tears!).
-  vec2 tx = uFlowTexel * 2.0;
+  vec2 tx = uFlowTexel * ${OPTICAL_FLOW_CONSTANTS.patchRadiusTexels.toFixed(1)};
   vec3 c0 = texture(uLiveTex, uv).rgb;
   vec3 cL = texture(uLiveTex, clamp(uv - vec2(tx.x, 0.0), 0.0, 1.0)).rgb;
   vec3 cR = texture(uLiveTex, clamp(uv + vec2(tx.x, 0.0), 0.0, 1.0)).rgb;
   vec3 cU = texture(uLiveTex, clamp(uv - vec2(0.0, tx.y), 0.0, 1.0)).rgb;
   vec3 cD = texture(uLiveTex, clamp(uv + vec2(0.0, tx.y), 0.0, 1.0)).rgb;
   float texVar = length(cR - cL) + length(cD - cU) + length(c0 - 0.25 * (cL + cR + cU + cD));
-  if (texVar < 0.08) {
+  if (texVar < ${OPTICAL_FLOW_CONSTANTS.texVarMin.toFixed(2)}) {
     outColor = vec4(0.5, 0.5, 0.0, 1.0);
     return;
   }
@@ -1726,8 +1935,9 @@ void main() {
   vec2 fineCands[4] = vec2[4](
     vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)
   );
+  float maxSearch = ${OPTICAL_FLOW_CONSTANTS.maxSearchTexels.toFixed(1)};
   for (int i = 0; i < 4; i++) {
-    vec2 cand = clamp(refineBase + fineCands[i], vec2(-4.0), vec2(4.0));
+    vec2 cand = clamp(refineBase + fineCands[i], vec2(-maxSearch), vec2(maxSearch));
     float s = patchSad(uv, cand * uFlowTexel);
     if (s < bestSad) {
       bestSad = s;
@@ -1738,15 +1948,22 @@ void main() {
   // Require clear improvement over zero-shift, real patch texture, low residual error, and
   // moderate occlusion delta so newly uncovered background never drags foreground wake tears.
   float ratio = bestSad / max(sad0, 1e-4);
-  float conf = smoothstep(0.042, 0.095, sad0) *
-               smoothstep(0.42, 0.22, sad0) *
-               smoothstep(0.08, 0.22, texVar) *
-               smoothstep(0.48, 0.22, ratio) *
-               smoothstep(0.085, 0.038, bestSad);
-  vec2 enc = 0.5 + 0.5 * (bestOff * 0.25) * conf;
+  float conf =
+    smoothstep(${OPTICAL_FLOW_CONSTANTS.sadStaticDeadzone.toFixed(3)},
+               ${OPTICAL_FLOW_CONSTANTS.sadFullMotion.toFixed(3)}, sad0) *
+    smoothstep(${OPTICAL_FLOW_CONSTANTS.sadOcclusionDropHi.toFixed(2)},
+               ${OPTICAL_FLOW_CONSTANTS.sadOcclusionDropLo.toFixed(2)}, sad0) *
+    smoothstep(${OPTICAL_FLOW_CONSTANTS.texVarMin.toFixed(2)},
+               ${OPTICAL_FLOW_CONSTANTS.texVarFull.toFixed(2)}, texVar) *
+    smoothstep(${OPTICAL_FLOW_CONSTANTS.ratioMax.toFixed(2)},
+               ${OPTICAL_FLOW_CONSTANTS.ratioFull.toFixed(2)}, ratio) *
+    smoothstep(${OPTICAL_FLOW_CONSTANTS.bestSadMax.toFixed(3)},
+               ${OPTICAL_FLOW_CONSTANTS.bestSadFull.toFixed(3)}, bestSad);
+  vec2 enc = 0.5 + 0.5 * (bestOff / maxSearch) * conf;
   outColor = vec4(clamp(enc, 0.0, 1.0), conf, 1.0);
 }
 `;
+export const SPATIAL_COARSE_FLOW_FRAG_SOURCE = COARSE_FLOW_FRAG;
 
 // Pass 1 (Live 480p -> 720p/1080p GPU Upscaler): 5-tap Hardware-Accelerated Catmull-Rom
 // Bicubic reconstruction. Runs ONCE per uploaded sub-HD frame into a shared HD FBO
@@ -1864,11 +2081,20 @@ float sampleRawDepth(vec2 uv, vec2 flow) {
   if (uDepthLerp >= 0.999) {
     return cur;
   }
-  float prev = texture(uPrevDepthTex, advUv).r;
-  // Crossfade small frame-to-frame depth jitter smoothly; snap large silhouette
-  // jumps (|cur - prev| > 0.12) immediately so moving subjects never drag wake ghosts.
-  float jumpSnap = smoothstep(0.04, 0.12, abs(cur - prev));
-  float effLerp = mix(uDepthLerp, 1.0, jumpSnap);
+  // Sample uPrevDepthTex un-advected: flow maps live RGB -> uDepthTex's reference frame,
+  // NOT uPrevDepthTex, and active motion or sharp silhouette steps snap straight to cur.
+  float prev = texture(uPrevDepthTex, uv).r;
+  float jumpSnap = smoothstep(
+    ${VIDEO_TRANSITION_CONFIG.crossfadeJumpSnapLo.toFixed(2)},
+    ${VIDEO_TRANSITION_CONFIG.crossfadeJumpSnapHi.toFixed(2)},
+    abs(cur - prev)
+  );
+  float flowSnap = smoothstep(
+    ${VIDEO_TRANSITION_CONFIG.crossfadeFlowSnapLo.toFixed(4)},
+    ${VIDEO_TRANSITION_CONFIG.crossfadeFlowSnapHi.toFixed(3)},
+    length(flow)
+  );
+  float effLerp = mix(uDepthLerp, 1.0, max(jumpSnap, flowSnap));
   return mix(prev, cur, effLerp);
 }
 
@@ -1878,27 +2104,38 @@ vec2 toColorUv(vec2 uv) {
 
 void main() {
   vec2 uv = clamp(vUv, 0.0, 1.0);
-  // 5-tap confidence-weighted consensus flow (eliminates single-block outlier flow vectors
-  // that previously punched vertical tears through moving people's shirts, eyes, and faces!).
+  // 5-tap neighbor-supported consensus flow on ALL tiers: requires real neighbor support
+  // AND directional agreement so isolated rogue blocks or chaotic cuts never tear depth.
   vec2 flow = vec2(0.0);
   if (uHasFlow > 0.5) {
     vec3 fC = texture(uFlowTex, uv).rgb;
-    if (uJbuFastMode > 0.5) {
-      if (fC.b > 0.25) {
-        flow = (fC.rg - 0.5) * 2.0 * uMaxFlowUv * smoothstep(0.25, 0.75, fC.b);
-      }
-    } else {
-      vec2 fs = uMaxFlowUv * 0.65;
-      vec3 fL = texture(uFlowTex, clamp(uv - vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
-      vec3 fR = texture(uFlowTex, clamp(uv + vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
-      vec3 fU = texture(uFlowTex, clamp(uv - vec2(0.0, fs.y), 0.0, 1.0)).rgb;
-      vec3 fD = texture(uFlowTex, clamp(uv + vec2(0.0, fs.y), 0.0, 1.0)).rgb;
-      float wSum = fC.b * 2.0 + fL.b + fR.b + fU.b + fD.b;
-      if (wSum > 0.45) {
-        vec2 avgEnc = (fC.rg * fC.b * 2.0 + fL.rg * fL.b + fR.rg * fR.b + fU.rg * fU.b + fD.rg * fD.b) / wSum;
-        float consensusGate = smoothstep(0.45, 1.6, wSum);
-        flow = (avgEnc - 0.5) * 2.0 * uMaxFlowUv * consensusGate;
-      }
+    vec2 fs = uMaxFlowUv * ${OPTICAL_FLOW_CONSTANTS.consensusStepScale.toFixed(2)};
+    vec3 fL = texture(uFlowTex, clamp(uv - vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 fR = texture(uFlowTex, clamp(uv + vec2(fs.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 fU = texture(uFlowTex, clamp(uv - vec2(0.0, fs.y), 0.0, 1.0)).rgb;
+    vec3 fD = texture(uFlowTex, clamp(uv + vec2(0.0, fs.y), 0.0, 1.0)).rgb;
+    float nbrSum = fL.b + fR.b + fU.b + fD.b;
+    float cw = ${OPTICAL_FLOW_CONSTANTS.consensusCenterWeight.toFixed(1)};
+    float wSum = fC.b * cw + nbrSum;
+    if (wSum > ${OPTICAL_FLOW_CONSTANTS.consensusTotalWMin.toFixed(2)} &&
+        nbrSum > ${OPTICAL_FLOW_CONSTANTS.consensusNbrWMin.toFixed(2)}) {
+      vec2 avgEnc = (fC.rg * fC.b * cw + fL.rg * fL.b + fR.rg * fR.b + fU.rg * fU.b + fD.rg * fD.b) / wSum;
+      float totalGate = smoothstep(
+        ${OPTICAL_FLOW_CONSTANTS.consensusTotalWMin.toFixed(2)},
+        ${OPTICAL_FLOW_CONSTANTS.consensusTotalWMax.toFixed(2)},
+        wSum
+      );
+      float nbrGate = smoothstep(
+        ${OPTICAL_FLOW_CONSTANTS.consensusNbrWMin.toFixed(2)},
+        ${OPTICAL_FLOW_CONSTANTS.consensusNbrWMax.toFixed(2)},
+        nbrSum
+      );
+      float agreeGate = smoothstep(
+        ${OPTICAL_FLOW_CONSTANTS.consensusDisagreeHi.toFixed(2)},
+        ${OPTICAL_FLOW_CONSTANTS.consensusDisagreeLo.toFixed(2)},
+        length(fC.rg - avgEnc)
+      );
+      flow = (avgEnc - 0.5) * 2.0 * uMaxFlowUv * (totalGate * nbrGate * agreeGate);
     }
   }
   float dC = sampleRawDepth(uv, flow);
@@ -1955,12 +2192,11 @@ void main() {
     maxOuterNbr = max(maxOuterNbr, dn);
     maxDiff = max(maxDiff, dAbs);
   }
+  // Always run horizontal outer depth guard taps so fast-mode stereo silhouettes mask dark bokeh fringes.
+  vec2 r3 = uDepthTexel * 1.75;
+  maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv - vec2(r3.x, 0.0), 0.0, 1.0), flow));
+  maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv + vec2(r3.x, 0.0), 0.0, 1.0), flow));
   if (uJbuFastMode <= 0.5) {
-    // Tight 4-tap cardinal outer depth guard (1.75 depth texels) erases stray 2px dark hair
-    // wisps on Layer 0 without over-dilating a wide halo cap around subjects.
-    vec2 r3 = uDepthTexel * 1.75;
-    maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv - vec2(r3.x, 0.0), 0.0, 1.0), flow));
-    maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv + vec2(r3.x, 0.0), 0.0, 1.0), flow));
     maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv - vec2(0.0, r3.y), 0.0, 1.0), flow));
     maxOuterNbr = max(maxOuterNbr, sampleRawDepth(clamp(uv + vec2(0.0, r3.y), 0.0, 1.0), flow));
   }
@@ -2009,7 +2245,7 @@ void main() {
     vec2(-0.75, 0.55), vec2(0.75, 0.55)
   );
   float minWide = minNear;
-  int bgTapCount = (uJbuFastMode > 0.5) ? 2 : 6;
+  int bgTapCount = (uJbuFastMode > 0.5) ? 4 : 6;
   for (int i = 0; i < 6; i++) {
     if (i >= bgTapCount) {
       break;
@@ -2261,6 +2497,7 @@ export const SPATIAL_BG_INPAINT_FRAG_SOURCE = BG_INPAINT_FRAG;
 
 const P_GL = SPATIAL_PROJECTION_CONSTANTS;
 const S_GL = SILHOUETTE_FRAG_CONSTANTS;
+const L_GL = LAYER1_VERTEX_GUARD_CONSTANTS;
 const SCREEN_VERT = `#version 300 es
 precision highp float;
 
@@ -2350,7 +2587,7 @@ void main() {
     // onto the coplanar foreground plateau to eliminate mesh-row sawtooth teeth on curved
     // coat/sleeve rims while keeping smooth interior face/shoulder slopes 100% undistorted.
     float rimAlign = (isRealFg && (maxNbrR - minNbrR) > ${S_GL.vertexRimSpanMin.toFixed(2)})
-      ? smoothstep(0.04, 0.12, cliffDrop)
+      ? smoothstep(${L_GL.rimAlignDropMin.toFixed(2)}, ${L_GL.rimAlignDropMax.toFixed(2)}, cliffDrop)
       : 0.0;
     float effectiveLift = isRealFg ? 0.0 : cliffLift;
     rawDepth = mix(gInfo.r, maxNbrR, max(effectiveLift, rimAlign));
@@ -2690,21 +2927,34 @@ void main() {
   float guidedFw = fwidth(gPix.r);
   vec2 uvDx = dFdx(vClampedUv);
   vec2 uvDy = dFdy(vClampedUv);
-  // Anti-aliased double-locked outer-cliff triangle rejection: discards 100% of pure-background
-  // and Ring-1->Ring-2 stretched outer cliff triangles while preserving flat Class-S support.
-  float outerCliffAlpha = 1.0;
+  // Discard steep-cliff Ring-2 background-plane bokeh fringes already covered by Layer 0's
+  // clean inpainting, and double-locked outer-cliff rejection removes Ring-1->Ring-2 stretched
+  // triangles while preserving moderate-overhang facades and elevated foreground spires.
+  float bgHaloReject =
+    (1.0 - smoothstep(0.0, 0.001, vIsRealFg)) *
+    (1.0 - smoothstep(
+      ${S_GL.bgHaloVertAboveBgMin.toFixed(2)},
+      ${S_GL.bgHaloVertAboveBgMax.toFixed(2)},
+      max(0.0, vVertexDepth - gPix.b)
+    )) *
+    smoothstep(${S_GL.bgHaloCliffMin.toFixed(2)}, ${S_GL.bgHaloCliffMax.toFixed(2)}, gPix.g) *
+    smoothstep(${S_GL.bgHaloMaskMin.toFixed(2)}, ${S_GL.bgHaloMaskMax.toFixed(2)}, gPix.a);
+  if (bgHaloReject > 0.98) {
+    discard;
+  }
+  float outerCliffAlpha = 1.0 - bgHaloReject;
   if (vIsRealFg < 0.001 && vCliffLift > 0.001) {
-    float aboveBgOuter = gPix.r - gPix.b;
     float flatSupport = smoothstep(
       ${S_GL.flatSupportMin.toFixed(2)},
       ${S_GL.flatSupportMax.toFixed(3)},
       vCliffLift
     );
-    outerCliffAlpha = smoothstep(
+    float aboveBgOuter = smoothstep(
       ${S_GL.outerAboveBgMin.toFixed(3)},
       ${S_GL.outerAboveBgMax.toFixed(3)},
-      aboveBgOuter
-    ) * flatSupport;
+      gPix.r - gPix.b
+    );
+    outerCliffAlpha *= aboveBgOuter * flatSupport;
     if (outerCliffAlpha < 0.02) {
       discard;
     }
@@ -3947,6 +4197,9 @@ export class SpatialRenderer {
   private hasFlowRef = false;
   private hasFlowPending = false;
   private flowColorDirty = true;
+  private flowPendingCapturedAtMs = 0;
+  private flowRefCapturedAtMs = 0;
+  private lastFlowActive = false;
   private envAmbReadIdx = 0;
   private envAmbSeeded = false;
   private envAmbSnapNext = true;
@@ -4153,6 +4406,10 @@ export class SpatialRenderer {
   private lastNativeSelectMs = -10000;
   private readonly wakeSuppressedSources = new WeakSet<XRInputSource>();
   private readonly selectStartHitBySource = new WeakMap<
+    XRInputSource,
+    { panel: XrControlPanel; u: number; atMs: number }
+  >();
+  private lastHoverBySource = new WeakMap<
     XRInputSource,
     { panel: XrControlPanel; u: number; atMs: number }
   >();
@@ -5063,9 +5320,12 @@ export class SpatialRenderer {
       this.flowPendingIdx ^= 1;
       this.hasFlowPending = false;
       this.hasFlowRef = !options.sceneCut;
+      this.flowRefCapturedAtMs = options.sceneCut ? 0 : this.flowPendingCapturedAtMs || performance.now();
+      this.flowPendingCapturedAtMs = 0;
       this.flowColorDirty = true;
     } else if (options?.sceneCut) {
       this.hasFlowRef = false;
+      this.flowRefCapturedAtMs = 0;
     }
 
     this.depthTexel = [1 / width, 1 / height];
@@ -5117,8 +5377,27 @@ export class SpatialRenderer {
     this.depthTransitionDurationMs = 0;
     this.hasFlowRef = false;
     this.hasFlowPending = false;
+    this.flowPendingCapturedAtMs = 0;
+    this.flowRefCapturedAtMs = 0;
+    this.lastFlowActive = false;
     this.lastGuidedLerp = -1;
     this.lastInpaintLerp = -1;
+    this.guidedBuffersDirty = true;
+    this.inpaintColorDirty = true;
+  }
+
+  /**
+   * Invalidates any active or staged optical-flow reference snapshot cleanly without wiping
+   * the current depth map (used when a video depth request is dropped, stale, or errors).
+   */
+  public invalidateFlowRef(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.hasFlowRef = false;
+    this.hasFlowPending = false;
+    this.flowPendingCapturedAtMs = 0;
+    this.flowRefCapturedAtMs = 0;
     this.guidedBuffersDirty = true;
     this.inpaintColorDirty = true;
   }
@@ -5159,6 +5438,7 @@ export class SpatialRenderer {
     gl.depthMask(true);
     gl.enable(gl.DEPTH_TEST);
     this.hasFlowPending = true;
+    this.flowPendingCapturedAtMs = performance.now();
   }
 
   public setParams(params: {
@@ -5209,6 +5489,7 @@ export class SpatialRenderer {
     this.seekHoverFrac = null;
     this.hoverHitLocal = null;
     this.lastHoverControl = null;
+    this.lastHoverBySource = new WeakMap();
     this.hudLastInteractionMs = performance.now();
   }
 
@@ -5256,28 +5537,37 @@ export class SpatialRenderer {
     const rank = (t: RenderQualityTier): number => (t === 'low' ? 0 : t === 'balanced' ? 1 : 2);
     const cappedTier = rank(tier) > rank(this.renderTier.tier) ? this.renderTier.tier : tier;
     const preset = RENDER_TIER_PRESETS[cappedTier];
+    const thermalFromHigherTier = this.renderTier.tier !== 'low' && cappedTier !== this.renderTier.tier;
+    const mildHighThermal = this.renderTier.tier === 'high' && cappedTier === 'balanced';
+    const nextJbuFast = thermalFromHigherTier ? false : preset.jbuFastMode;
+    const nextInpaintPasses: 1 | 2 = thermalFromHigherTier ? 2 : preset.inpaintPasses;
+    const nextEnableFlow =
+      (mildHighThermal ? true : preset.enableOpticalFlow) && this.renderTier.enableOpticalFlow;
     const passTopologyChanged =
-      this.activeJbuFastMode !== preset.jbuFastMode ||
-      this.activeInpaintPasses !== preset.inpaintPasses ||
-      this.activeEnableOpticalFlow !== preset.enableOpticalFlow;
+      this.activeJbuFastMode !== nextJbuFast ||
+      this.activeInpaintPasses !== nextInpaintPasses ||
+      this.activeEnableOpticalFlow !== nextEnableFlow;
     this.activeTier = cappedTier;
     this.activeSrPasses = preset.srPasses;
-    this.activeLayer1Passes = preset.layer1Passes;
-    this.activeJbuFastMode = preset.jbuFastMode;
-    this.activeInpaintPasses = preset.inpaintPasses;
-    this.activeLayer0Fast = preset.layer0FastPath;
+    this.activeLayer1Passes = thermalFromHigherTier ? 2 : preset.layer1Passes;
+    this.activeJbuFastMode = nextJbuFast;
+    this.activeInpaintPasses = nextInpaintPasses;
+    this.activeLayer0Fast = mildHighThermal ? false : preset.layer0FastPath;
     this.activeLowEndSr = preset.layer1FastSr;
-    this.activeEnableOpticalFlow = preset.enableOpticalFlow && this.renderTier.enableOpticalFlow;
+    this.activeEnableOpticalFlow = nextEnableFlow;
     this.activeLayer1SrTaps = preset.layer1SrTaps;
     this.activeDesktopMaxDpr = preset.desktopMaxDpr;
     this.activeJbuCrossfadeStepThresh = preset.jbuCrossfadeStepThresh;
-    this.activePreferDepth8 = preset.preferDepth8;
+    this.activePreferDepth8 = thermalFromHigherTier ? this.renderTier.preferDepth8 : preset.preferDepth8;
     this.activeInitialDepthMaxDim = preset.initialDepthMaxDim;
-    this.activeXrViewportScale =
-      cappedTier === 'low' && this.renderTier.tier !== 'low'
+    this.activeXrViewportScale = mildHighThermal
+      ? THERMAL_ADAPTATION_CONFIG.mildThermalViewportScale
+      : cappedTier === 'low' && this.renderTier.tier !== 'low'
         ? Math.min(preset.xrViewportScale, THERMAL_ADAPTATION_CONFIG.severeThermalViewportScale)
         : preset.xrViewportScale;
-    if (passTopologyChanged) {
+    if (!nextEnableFlow && (this.hasFlowRef || this.hasFlowPending)) {
+      this.invalidateFlowRef();
+    } else if (passTopologyChanged) {
       this.guidedBuffersDirty = true;
       this.inpaintColorDirty = true;
     }
@@ -5293,27 +5583,45 @@ export class SpatialRenderer {
   }
 
   private resolveXrTargetFrameMs(frameDeltaMs: number): number {
+    const T = THERMAL_ADAPTATION_CONFIG;
     const sessionRate = (this.xrSession as (XRSession & { frameRate?: number }) | null)?.frameRate;
-    if (typeof sessionRate === 'number' && Number.isFinite(sessionRate) && sessionRate >= 30) {
-      if (sessionRate <= 240) {
-        return 1000 / sessionRate;
+    const hasValidSessionRate =
+      typeof sessionRate === 'number' &&
+      Number.isFinite(sessionRate) &&
+      sessionRate >= T.validSessionRateMinHz &&
+      sessionRate <= T.validSessionRateMaxHz;
+    // Detect steady 80Hz/72Hz cadence on unknown-rate runtimes AND half-rate VSync (e.g. 144Hz@72Hz)
+    // before applying the 90Hz floor so half-rate reprojection never trips false severe downgrades.
+    let matched: number | undefined;
+    if (!hasValidSessionRate) {
+      matched = T.steadyCadenceCandidatesMs.find(
+        (c) => Math.abs(frameDeltaMs - c) <= T.cadenceMatchToleranceMs,
+      );
+    } else if (sessionRate > T.preferredMaxTargetHz) {
+      const halfRateMs = 2000 / sessionRate;
+      if (
+        halfRateMs <= T.cadenceResetMaxMs &&
+        Math.abs(frameDeltaMs - halfRateMs) <= T.cadenceMatchToleranceMs
+      ) {
+        matched = halfRateMs;
       }
     }
-    const candidates = [12.5, 13.89];
-    const matched = candidates.find((c) => Math.abs(frameDeltaMs - c) <= 0.45);
     if (matched !== undefined) {
-      if (Math.abs(matched - this.xrSteadyCadenceMs) < 0.1) {
+      if (Math.abs(matched - this.xrSteadyCadenceMs) < T.cadenceLockToleranceMs) {
         this.xrSteadyCadenceCount++;
       } else {
         this.xrSteadyCadenceMs = matched;
         this.xrSteadyCadenceCount = 1;
       }
-      if (this.xrSteadyCadenceCount >= 8) {
+      if (this.xrSteadyCadenceCount >= T.cadenceLockFrames) {
         return this.xrSteadyCadenceMs;
       }
-    } else if (frameDeltaMs < 11.6 || frameDeltaMs > 14.5) {
+    } else if (frameDeltaMs < T.cadenceResetMinMs || frameDeltaMs > T.cadenceResetMaxMs) {
       this.xrSteadyCadenceMs = 0;
       this.xrSteadyCadenceCount = 0;
+    }
+    if (hasValidSessionRate) {
+      return Math.max(RENDER_TIER_THRESHOLDS.defaultTargetFrameMs, 1000 / sessionRate);
     }
     return RENDER_TIER_THRESHOLDS.defaultTargetFrameMs;
   }
@@ -5522,6 +5830,7 @@ export class SpatialRenderer {
     this.xrAnchorWasDefaultZero = false;
     this.xrFramesPresented = 0;
     this.lastHoverControl = null;
+    this.lastHoverBySource = new WeakMap();
     this.stickSeekState = new WeakMap();
     this.xrWasBlurred = false;
     this.xrBlurReturnUntilMs = 0;
@@ -5647,8 +5956,8 @@ export class SpatialRenderer {
         const now = performance.now();
         if (this.xrWasBlurred) {
           this.xrWasBlurred = false;
-          this.xrBlurReturnUntilMs = now + 1500;
-          this.xrBlurReturnFramesLeft = 8;
+          this.xrBlurReturnUntilMs = now + XR_RECENTER_CONSTANTS.blurReturnWindowMs;
+          this.xrBlurReturnFramesLeft = XR_RECENTER_CONSTANTS.blurReturnMinFrames;
         }
         this.hudLastInteractionMs = now;
         this.onXrVisibilityChange?.(vis);
@@ -5663,6 +5972,7 @@ export class SpatialRenderer {
       this.seekHoverFrac = null;
       this.hoverHitLocal = null;
       this.lastHoverControl = null;
+      this.lastHoverBySource = new WeakMap();
       this.xrWasBlurred = false;
       this.xrBlurReturnUntilMs = 0;
       this.xrBlurReturnFramesLeft = 0;
@@ -5672,6 +5982,8 @@ export class SpatialRenderer {
       this.lastXrViewerYaw = null;
       this.lastXrFrameTimeMs = -1;
       this.resetThermalAdaptationState();
+      this.invalidateFlowRef();
+      this.lastFlowActive = false;
       this.controllerRays = [];
       this.wakeSuppressUntilMs = 0;
       this.onXrStateChange?.(false);
@@ -6058,11 +6370,12 @@ export class SpatialRenderer {
   }
 
   private handleXrWakeTrigger(suppressSelectSource?: XRInputSource): void {
+    const H = XR_HUD_INTERACTION_CONSTANTS;
     const now = performance.now();
     if (!this.hudVisible) {
       this.hudVisible = true;
       this.hudLastInteractionMs = now;
-      this.wakeSuppressUntilMs = now + 450;
+      this.wakeSuppressUntilMs = now + H.wakeSuppressMs;
       if (suppressSelectSource) {
         this.wakeSuppressedSources.add(suppressSelectSource);
       }
@@ -6072,6 +6385,7 @@ export class SpatialRenderer {
   }
 
   private handleXrSelectStart(event: XRInputSourceEvent): void {
+    const H = XR_HUD_INTERACTION_CONSTANTS;
     if (!this.hudVisible) {
       this.handleXrWakeTrigger(event.inputSource);
       return;
@@ -6092,10 +6406,16 @@ export class SpatialRenderer {
         hit = { panel: best.panel, u: best.u };
       }
     }
+    if (!hit) {
+      const sourceHover = this.lastHoverBySource.get(event.inputSource);
+      if (sourceHover && now - sourceHover.atMs <= H.selectStartHoverFallbackMs) {
+        hit = { panel: sourceHover.panel, u: sourceHover.u };
+      }
+    }
     if (
       !hit &&
       this.lastHoverControl &&
-      now - this.lastHoverControl.atMs <= 180 &&
+      now - this.lastHoverControl.atMs <= H.selectStartHoverFallbackMs &&
       (!this.lastHoverControl.source || this.lastHoverControl.source === event.inputSource)
     ) {
       hit = { panel: this.lastHoverControl.panel, u: this.lastHoverControl.u };
@@ -6108,6 +6428,7 @@ export class SpatialRenderer {
   }
 
   private executePanelAction(bestPanel: XrControlPanel, bestU: number): void {
+    const H = XR_HUD_INTERACTION_CONSTANTS;
     switch (bestPanel.id) {
       case 'recenter':
         this.recenter();
@@ -6132,7 +6453,7 @@ export class SpatialRenderer {
         return;
       }
       case 'video-seek': {
-        const trackFrac = Math.max(0, Math.min(1, (bestU - 0.15) / 0.7));
+        const trackFrac = Math.max(0, Math.min(1, (bestU - H.seekTrackLeftUv) / H.seekTrackSpanUv));
         this.onVideoAction?.({ type: 'seek-fraction', fraction: trackFrac });
         return;
       }
@@ -6164,21 +6485,26 @@ export class SpatialRenderer {
         return;
       }
       case 'depth-minus': {
-        const nextScale = Number(Math.max(0.06, this.depthScale - 0.06).toFixed(2));
+        const nextScale = Number(Math.max(H.depthScaleMin, this.depthScale - H.depthStepScale).toFixed(2));
         this.applyDepthChangePatch({ depthScale: nextScale });
         return;
       }
       case 'depth-plus': {
-        const nextScale = Number(Math.min(0.55, this.depthScale + 0.06).toFixed(2));
+        const nextScale = Number(Math.min(H.depthScaleMax, this.depthScale + H.depthStepScale).toFixed(2));
         const patch: XrDepthChangePatch = { depthScale: nextScale };
-        if (nextScale > 0.32 && this.comfortMode) {
+        if (nextScale > H.comfortAutoDisableScale && this.comfortMode) {
           patch.comfortMode = false;
         }
         this.applyDepthChangePatch(patch);
         return;
       }
       case 'depth-focus': {
-        const nextConv = this.convergence <= 0.45 ? 0.52 : this.convergence <= 0.6 ? 0.72 : 0.4;
+        const nextConv =
+          this.convergence <= H.focusCyclePopMax
+            ? H.focusCycleMidConv
+            : this.convergence <= H.focusCycleMidMax
+              ? H.focusCycleDeepConv
+              : H.focusCyclePopConv;
         this.applyDepthChangePatch({ convergence: nextConv });
         return;
       }
@@ -6198,6 +6524,7 @@ export class SpatialRenderer {
   }
 
   private handleXrSelect(event: XRInputSourceEvent): void {
+    const H = XR_HUD_INTERACTION_CONSTANTS;
     if (!this.xrRefSpace || !this.xrAnchor) {
       return;
     }
@@ -6209,7 +6536,7 @@ export class SpatialRenderer {
     if (!this.hudVisible) {
       this.hudVisible = true;
       this.hudLastInteractionMs = now;
-      this.wakeSuppressUntilMs = now + 300;
+      this.wakeSuppressUntilMs = now + H.selectWakeSuppressMs;
       return;
     }
     // If selectstart of this exact trigger pull just woke the hidden HUD, consume release cleanly.
@@ -6235,16 +6562,24 @@ export class SpatialRenderer {
         panelHit = { panel: best.panel, u: best.u };
       }
     }
-    if (!panelHit && startHit && now - startHit.atMs <= 750) {
-      // Preserve the button targeted at trigger-press (`selectstart`) so slight wrist recoil on
-      // trigger release never drops a click on small bottom-row buttons like `CENTER`.
-      panelHit = { panel: startHit.panel, u: startHit.u };
+    if (startHit && now - startHit.atMs <= H.selectStartRecoilGraceMs) {
+      // Preserve `CENTER` / trigger-press targets across trigger-release recoil, preventing
+      // slight downward/sideward slip on release from missing or firing adjacent `EXIT`/`FOCUS`.
+      if (!panelHit || (startHit.panel.id === 'recenter' && panelHit.panel.id !== 'recenter')) {
+        panelHit = { panel: startHit.panel, u: startHit.u };
+      }
+    }
+    if (!panelHit && !pose && event.inputSource) {
+      const sourceHover = this.lastHoverBySource.get(event.inputSource);
+      if (sourceHover && now - sourceHover.atMs <= H.selectNullPoseHoverGraceMs) {
+        panelHit = { panel: sourceHover.panel, u: sourceHover.u };
+      }
     }
     if (
       !panelHit &&
       !pose &&
       this.lastHoverControl &&
-      now - this.lastHoverControl.atMs <= 250 &&
+      now - this.lastHoverControl.atMs <= H.selectNullPoseHoverGraceMs &&
       (!event.inputSource ||
         !this.lastHoverControl.source ||
         this.lastHoverControl.source === event.inputSource)
@@ -6259,6 +6594,7 @@ export class SpatialRenderer {
   }
 
   private updateControllerInteractions(frame: XRFrame, frameTimeMs = performance.now()): void {
+    const H = XR_HUD_INTERACTION_CONSTANTS;
     this.hoverControlId = null;
     this.seekHoverFrac = null;
     this.hoverHitLocal = null;
@@ -6295,7 +6631,7 @@ export class SpatialRenderer {
             const btn = buttons[i];
             // Require deliberate click for trackpad/thumbstick (i=2/3) so resting a thumb on
             // force-sensitive touchpads never latches `wasActive=true` and blocks real clicks.
-            const threshold = i === 2 || i === 3 ? 0.85 : 0.25;
+            const threshold = i === 2 || i === 3 ? H.thumbstickPressThreshold : H.buttonActiveThreshold;
             const active = Boolean(
               btn && (btn.pressed || (typeof btn.value === 'number' && btn.value >= threshold)),
             );
@@ -6328,7 +6664,7 @@ export class SpatialRenderer {
           this.prevGamepadButtons.set(source, next);
           const axes = gp.axes ?? [];
           for (let i = 0; i < axes.length; i++) {
-            if (Math.abs(axes[i] ?? 0) >= 0.45) {
+            if (Math.abs(axes[i] ?? 0) >= H.axisWakeThreshold) {
               sourceButtonActive = true;
               sourceButtonRisingEdge = true;
               break;
@@ -6385,9 +6721,10 @@ export class SpatialRenderer {
               y: panel.y + (0.5 - v) * panel.height,
               z: panel.z,
             };
+            this.lastHoverBySource.set(source, { panel, u, atMs: now });
             this.lastHoverControl = { panel, u, atMs: now, source };
             if (panel.id === 'video-seek') {
-              this.seekHoverFrac = Math.max(0, Math.min(1, (u - 0.15) / 0.7));
+              this.seekHoverFrac = Math.max(0, Math.min(1, (u - H.seekTrackLeftUv) / H.seekTrackSpanUv));
             }
           }
         }
@@ -6397,7 +6734,7 @@ export class SpatialRenderer {
           if (!this.hudVisible && sourceButtonRisingEdge) {
             this.hudVisible = true;
             this.hudLastInteractionMs = now;
-            this.wakeSuppressUntilMs = now + 450;
+            this.wakeSuppressUntilMs = now + H.wakeSuppressMs;
             if (sourcePrimaryActive) {
               this.wakeSuppressedSources.add(source);
             }
@@ -6426,9 +6763,8 @@ export class SpatialRenderer {
         } else if (
           this.hudVisible &&
           sourceBestPanel &&
-          (sourcePrimaryReleased || sourceFaceButtonPressed) &&
-          now >= this.wakeSuppressUntilMs &&
-          now - this.lastNativeSelectMs > 180
+          (sourcePrimaryReleased || (sourceFaceButtonPressed && now >= this.wakeSuppressUntilMs)) &&
+          now - this.lastNativeSelectMs > H.nativeSelectDedupMs
         ) {
           if (!pendingGamepadClick) {
             pendingGamepadClick = { panel: sourceBestPanel, u: sourceBestU };
@@ -6436,7 +6772,10 @@ export class SpatialRenderer {
         }
 
         if (pose && o && d && source.targetRayMode !== 'gaze' && this.hudVisible) {
-          const rayLength = bestHitT < Infinity ? bestHitT : Math.max(2.6, this.screenDistance + 0.6);
+          const rayLength =
+            bestHitT < Infinity
+              ? bestHitT
+              : Math.max(H.rayMinLengthMeters, this.screenDistance + H.rayScreenOvershootMeters);
           this.controllerRays.push([
             o.x,
             o.y,
@@ -6449,7 +6788,11 @@ export class SpatialRenderer {
       }
     }
 
-    if (this.hoverControlId === null && this.lastHoverControl && now - this.lastHoverControl.atMs > 180) {
+    if (
+      this.hoverControlId === null &&
+      this.lastHoverControl &&
+      now - this.lastHoverControl.atMs > H.hoverExpiryMs
+    ) {
       this.lastHoverControl = null;
     }
     if (pendingRecenter) {
@@ -6503,17 +6846,19 @@ export class SpatialRenderer {
     }
     this.xrFramesPresented++;
 
+    const R = XR_RECENTER_CONSTANTS;
     const isZeroOriginPose =
-      Math.abs(pose.transform.position.x) < 1e-4 &&
-      Math.abs(pose.transform.position.y) < 1e-4 &&
-      Math.abs(pose.transform.position.z) < 1e-4 &&
-      Math.abs(pose.transform.orientation.x) < 1e-4 &&
-      Math.abs(pose.transform.orientation.y) < 1e-4 &&
-      Math.abs(pose.transform.orientation.z) < 1e-4;
+      Math.abs(pose.transform.position.x) < R.zeroPoseEps &&
+      Math.abs(pose.transform.position.y) < R.zeroPoseEps &&
+      Math.abs(pose.transform.position.z) < R.zeroPoseEps &&
+      Math.abs(pose.transform.orientation.x) < R.zeroPoseEps &&
+      Math.abs(pose.transform.orientation.y) < R.zeroPoseEps &&
+      Math.abs(pose.transform.orientation.z) < R.zeroPoseEps;
     // Only treat an exact (0,0,0) identity pose during cold startup (or emulatedPosition) as
     // untracked; a SteamVR local-floor recenter legitimately lands on (0, eyeY, 0) + identity!
     const isZeroIdentityPose =
-      Boolean(pose.emulatedPosition) || (this.xrFramesPresented <= 15 && isZeroOriginPose);
+      Boolean(pose.emulatedPosition) ||
+      (this.xrFramesPresented <= R.coldStartZeroPoseMaxFrames && isZeroOriginPose);
     const curPos = pose.transform.position;
     const curAnchor = computeAnchorFromViewerTransform(curPos, pose.transform.orientation);
     const wallNowMs = performance.now();
@@ -6525,13 +6870,17 @@ export class SpatialRenderer {
       this.updateRuntimeThermalTier(dtMs);
     }
 
+    const yawSnappedToZero = Math.abs(curAnchor.yaw) < R.originSnapMaxAbsYawRad;
+    const snappedToOrigin = Math.hypot(curPos.x, curPos.z) < R.originSnapMaxRadiusMeters && yawSnappedToZero;
+
     if (this.xrBlurReturnUntilMs > 0 || this.xrBlurReturnFramesLeft > 0) {
       if (this.xrBlurReturnFramesLeft > 0) {
         this.xrBlurReturnFramesLeft--;
       }
       const expired =
         wallNowMs > this.xrBlurReturnUntilMs &&
-        (this.xrBlurReturnFramesLeft <= 0 || wallNowMs > this.xrBlurReturnUntilMs + 4500);
+        (this.xrBlurReturnFramesLeft <= 0 ||
+          wallNowMs > this.xrBlurReturnUntilMs + R.blurReturnHardTimeoutMs);
       if (expired) {
         this.xrBlurReturnUntilMs = 0;
         this.xrBlurReturnFramesLeft = 0;
@@ -6540,19 +6889,37 @@ export class SpatialRenderer {
       } else if (this.xrAnchor && !isZeroIdentityPose) {
         const refPos = this.xrPreBlurPos ?? this.lastXrViewerPos;
         const refYaw = this.xrPreBlurYaw ?? this.lastXrViewerYaw;
+        let shouldBlurRecenter = false;
         if (refPos && refYaw !== null) {
           const rawDiff = curAnchor.yaw - refYaw;
           const deltaYaw = Math.abs(Math.atan2(Math.sin(rawDiff), Math.cos(rawDiff)));
           const distPos = Math.hypot(curPos.x - refPos.x, curPos.y - refPos.y, curPos.z - refPos.z);
-          // When the OpenXR runtime recenters local-floor during a system overlay blur without
-          // emitting XRReferenceSpace.onreset, catch the shift across the post-blur window.
-          if (deltaYaw >= 0.12 || distPos >= 0.1) {
-            this.xrBlurReturnUntilMs = 0;
-            this.xrBlurReturnFramesLeft = 0;
-            this.xrPreBlurPos = null;
-            this.xrPreBlurYaw = null;
-            this.recenter();
+          if (deltaYaw >= R.blurReturnMinDeltaYawRad || distPos >= R.blurReturnMinDistMeters) {
+            shouldBlurRecenter = true;
           }
+        }
+        if (!shouldBlurRecenter && snappedToOrigin) {
+          const anchorYawDiff = Math.abs(
+            Math.atan2(
+              Math.sin(curAnchor.yaw - this.xrAnchor.yaw),
+              Math.cos(curAnchor.yaw - this.xrAnchor.yaw),
+            ),
+          );
+          const anchorDist = Math.hypot(
+            curPos.x - this.xrAnchor.x,
+            curPos.y - this.xrAnchor.y,
+            curPos.z - this.xrAnchor.z,
+          );
+          if (anchorYawDiff >= R.blurReturnAnchorDeltaYawRad || anchorDist >= R.blurReturnAnchorDistMeters) {
+            shouldBlurRecenter = true;
+          }
+        }
+        if (shouldBlurRecenter) {
+          this.xrBlurReturnUntilMs = 0;
+          this.xrBlurReturnFramesLeft = 0;
+          this.xrPreBlurPos = null;
+          this.xrPreBlurYaw = null;
+          this.recenter();
         }
       }
     } else if (
@@ -6561,26 +6928,37 @@ export class SpatialRenderer {
       this.lastXrViewerYaw !== null &&
       !isZeroIdentityPose &&
       dtMs > 0 &&
-      dtMs <= 6000
+      dtMs <= R.originSnapMaxDtMs
     ) {
-      // Direct non-blurring OpenXR runtime recenter (e.g. holding the controller System/Menu
-      // button): viewer pose teleports back onto the local-floor origin in a single XR frame
-      // (tolerating up to 6s xrWaitFrame hold during a runtime recenter countdown ring).
-      const snappedToOrigin = Math.hypot(curPos.x, curPos.z) < 0.25 && Math.abs(curAnchor.yaw) < 0.16;
-      if (snappedToOrigin) {
-        const rawDiff = curAnchor.yaw - this.lastXrViewerYaw;
-        const deltaYaw = Math.abs(Math.atan2(Math.sin(rawDiff), Math.cos(rawDiff)));
-        const distPos = Math.hypot(
-          curPos.x - this.lastXrViewerPos.x,
-          curPos.y - this.lastXrViewerPos.y,
-          curPos.z - this.lastXrViewerPos.z,
-        );
-        const dtSec = Math.max(0.008, dtMs / 1000);
-        const yawTele = deltaYaw >= 0.45 || (dtMs <= 500 && deltaYaw >= 0.16 && deltaYaw / dtSec >= 4.5);
-        const posTele = distPos >= 0.3 || (dtMs <= 500 && distPos >= 0.15 && distPos / dtSec >= 3.0);
-        if (yawTele || posTele) {
-          this.recenter();
-        }
+      // Catch both local-floor origin snaps (slow or fast) and off-origin seated runtime recenters
+      // where the viewer pose teleports instantaneously across a single XR frame.
+      const rawDiff = curAnchor.yaw - this.lastXrViewerYaw;
+      const deltaYaw = Math.abs(Math.atan2(Math.sin(rawDiff), Math.cos(rawDiff)));
+      const distPos = Math.hypot(
+        curPos.x - this.lastXrViewerPos.x,
+        curPos.y - this.lastXrViewerPos.y,
+        curPos.z - this.lastXrViewerPos.z,
+      );
+      const dtSec = Math.max(R.minDtSecClamp, dtMs / 1000);
+      const fastFrame = dtMs <= R.fastTeleportMaxDtMs;
+      const originSnapRecenter =
+        snappedToOrigin &&
+        (deltaYaw >= R.originSnapHoldMinDeltaYawRad ||
+          distPos >= R.originSnapHoldMinDistMeters ||
+          (fastFrame &&
+            ((deltaYaw >= R.fastTeleportMinDeltaYawRad &&
+              deltaYaw / dtSec >= R.fastTeleportMinYawSpeedRadPerSec) ||
+              (distPos >= R.fastTeleportMinDistMeters &&
+                distPos / dtSec >= R.fastTeleportMinSpeedMetersPerSec))));
+      const anyOriginTeleport =
+        yawSnappedToZero &&
+        fastFrame &&
+        ((deltaYaw >= R.anyOriginTeleportMinDeltaYawRad &&
+          deltaYaw / dtSec >= R.anyOriginTeleportMinYawSpeedRadPerSec) ||
+          (distPos >= R.anyOriginTeleportMinDistMeters &&
+            distPos / dtSec >= R.anyOriginTeleportMinSpeedMetersPerSec));
+      if (originSnapRecenter || anyOriginTeleport) {
+        this.recenter();
       }
     }
     if (!isZeroIdentityPose) {
@@ -6589,7 +6967,9 @@ export class SpatialRenderer {
     }
     if (
       !this.xrAnchor ||
-      (this.xrAnchorWasDefaultZero && !isZeroIdentityPose && this.xrFramesPresented <= 15)
+      (this.xrAnchorWasDefaultZero &&
+        !isZeroIdentityPose &&
+        this.xrFramesPresented <= R.coldStartZeroPoseMaxFrames)
     ) {
       this.xrAnchor = curAnchor;
       this.xrAnchorWasDefaultZero = isZeroIdentityPose;
@@ -6849,14 +7229,28 @@ export class SpatialRenderer {
       }
     }
     const cropKey = `${this.cropRect.x}:${this.cropRect.y}:${this.cropRect.width}:${this.cropRect.height}`;
+    // Expire aged optical-flow references automatically so stalled depth requests never
+    // drive stale block-match warps across subsequent live video frames.
+    const flowActive =
+      this.activeEnableOpticalFlow &&
+      this.hasFlowRef &&
+      this.flowRefCapturedAtMs > 0 &&
+      performance.now() - this.flowRefCapturedAtMs <= OPTICAL_FLOW_CONSTANTS.maxFlowRefAgeMs;
+    const flowStateChanged = flowActive !== this.lastFlowActive;
     // Keep 90Hz depth crossfades smooth without ease-out tail snap flicker.
     const lerpChanged =
       Math.abs(depthLerp - this.lastGuidedLerp) > this.activeJbuCrossfadeStepThresh ||
       (depthLerp >= 0.999 && this.lastGuidedLerp < 0.999);
     const cropChanged = cropKey !== this.lastGuidedCropKey;
-    if (!this.guidedBuffersDirty && !lerpChanged && !cropChanged) {
+    if (!this.guidedBuffersDirty && !lerpChanged && !cropChanged && !flowStateChanged) {
       return;
     }
+    if (this.hasFlowRef && !flowActive) {
+      this.hasFlowRef = false;
+      this.flowRefCapturedAtMs = 0;
+      this.inpaintColorDirty = true;
+    }
+    this.lastFlowActive = flowActive;
     this.guidedBuffersDirty = false;
     this.lastGuidedLerp = depthLerp;
     this.lastGuidedCropKey = cropKey;
@@ -6872,7 +7266,6 @@ export class SpatialRenderer {
     // Optional Pass 0 (Live video only): 128x72 GPU coarse optical-flow estimation between
     // the exact depth-reference color snapshot and live `colorTex`. Runs ONLY when a fresh
     // video frame or depth reference arrives (skipping ~67% of redundant 90Hz crossfade passes!).
-    const flowActive = this.activeEnableOpticalFlow && this.hasFlowRef;
     if (flowActive && (this.flowColorDirty || cropChanged)) {
       this.flowColorDirty = false;
       gl.viewport(0, 0, FLOW_FBO_W, FLOW_FBO_H);
@@ -6921,7 +7314,11 @@ export class SpatialRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.flowFieldTex);
     gl.uniform1i(this.uJbuFlowTexLoc, 13);
     gl.uniform1f(this.uJbuHasFlow, flowActive ? 1.0 : 0.0);
-    gl.uniform2f(this.uJbuMaxFlowUv, 2.2 / FLOW_FBO_W, 2.2 / FLOW_FBO_H);
+    gl.uniform2f(
+      this.uJbuMaxFlowUv,
+      OPTICAL_FLOW_CONSTANTS.maxFlowTexels / FLOW_FBO_W,
+      OPTICAL_FLOW_CONSTANTS.maxFlowTexels / FLOW_FBO_H,
+    );
     gl.uniform1f(this.uJbuDepthLerp, depthLerp);
     gl.uniform2f(this.uJbuDepthTexel, this.depthTexel[0], this.depthTexel[1]);
     gl.uniform4f(
@@ -6942,6 +7339,7 @@ export class SpatialRenderer {
         : THERMAL_ADAPTATION_CONFIG.inpaintCrossfadeStepThresh;
     const needInpaint =
       this.activeTier === 'high' ||
+      this.activeInpaintPasses === 2 ||
       this.inpaintColorDirty ||
       cropChanged ||
       Math.abs(depthLerp - this.lastInpaintLerp) >= inpaintStep ||
@@ -6957,7 +7355,15 @@ export class SpatialRenderer {
       gl.activeTexture(gl.TEXTURE0 + 5);
       gl.bindTexture(gl.TEXTURE_2D, this.guidedDepthTex);
       gl.uniform1i(this.uInpaintGuidedTexLoc, 5);
-      gl.uniform2f(this.uInpaintTexel, 1 / this.inpaintFboW, 1 / this.inpaintFboH);
+      const inpaintTexelW =
+        this.activeInpaintPasses === 1
+          ? Math.min(this.inpaintFboW, THERMAL_ADAPTATION_CONFIG.singlePassInpaintCanonicalW)
+          : this.inpaintFboW;
+      const inpaintTexelH =
+        this.activeInpaintPasses === 1
+          ? Math.min(this.inpaintFboH, THERMAL_ADAPTATION_CONFIG.singlePassInpaintCanonicalH)
+          : this.inpaintFboH;
+      gl.uniform2f(this.uInpaintTexel, 1 / inpaintTexelW, 1 / inpaintTexelH);
       gl.uniform4f(
         this.uInpaintCropRect,
         this.cropRect.x,
@@ -7412,10 +7818,10 @@ export class SpatialRenderer {
     sy *= invLen;
     sz *= invLen;
 
-    // Camera-facing laser ribbon half-widths in meters: 4mm at controller origin expanding
-    // slightly to 6.5mm at the far tip for perspective-consistent visibility on high-DPI HMDs.
-    const hw0 = 0.004;
-    const hw1 = 0.0065;
+    // Camera-facing laser ribbon half-widths in meters: narrow at origin, slightly wider at tip.
+    const H = XR_HUD_INTERACTION_CONSTANTS;
+    const hw0 = H.rayNearHalfWidthMeters;
+    const hw1 = H.rayFarHalfWidthMeters;
     const x0 = ox - sx * hw0;
     const y0 = oy - sy * hw0;
     const z0 = oz - sz * hw0;
@@ -7481,6 +7887,7 @@ export class SpatialRenderer {
     gl.uniformMatrix4fv(this.uPanelView, false, view);
     gl.uniformMatrix4fv(this.uPanelModel, false, model);
 
+    const H = XR_HUD_INTERACTION_CONSTANTS;
     gl.activeTexture(gl.TEXTURE2);
     gl.uniform1i(this.uPanelTexLoc, 2);
     for (const panel of panels) {
@@ -7488,21 +7895,20 @@ export class SpatialRenderer {
       gl.uniform3f(this.uPanelOffset, panel.x, panel.y, panel.z);
       gl.uniform2f(this.uPanelSize, panel.width, panel.height);
       const isHovered = this.hoverControlId === panel.id;
-      const highlight = isHovered ? (panel.id === 'video-seek' ? 0.4 : 1) : 0;
+      const highlight = isHovered ? (panel.id === 'video-seek' ? H.seekHoverHighlight : 1) : 0;
       gl.uniform1f(this.uPanelHighlight, highlight);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
     if (this.hoverHitLocal) {
-      const reticleSize = 0.032;
       gl.bindTexture(gl.TEXTURE_2D, this.reticleTex);
       gl.uniform3f(
         this.uPanelOffset,
         this.hoverHitLocal.x,
         this.hoverHitLocal.y,
-        this.hoverHitLocal.z + 0.004,
+        this.hoverHitLocal.z + H.reticleZOffsetMeters,
       );
-      gl.uniform2f(this.uPanelSize, reticleSize, reticleSize);
+      gl.uniform2f(this.uPanelSize, H.reticleSizeMeters, H.reticleSizeMeters);
       gl.uniform1f(this.uPanelHighlight, 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
