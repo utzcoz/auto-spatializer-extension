@@ -32,13 +32,16 @@ import {
   computeRgssSilhouetteCoverage,
   computeTwoLayerStretchAlpha,
   evalFgMemberAlphaTs,
+  evalOpticalFlowConsensusTs,
   evalOuterCliffAlphaTs,
   evaluateDepthTransitionEase,
   fitButtonLayout,
   isStretchedOuterCliffTriangle,
   JBU_GUIDED_CONSTANTS,
+  OPTICAL_FLOW_CONSTANTS,
   SILHOUETTE_FRAG_CONSTANTS,
   SPATIAL_BG_INPAINT_FRAG_SOURCE,
+  SPATIAL_COARSE_FLOW_FRAG_SOURCE,
   SPATIAL_EASU_FRAG_SOURCE,
   SPATIAL_JBU_GUIDED_FRAG_SOURCE,
   SPATIAL_SCREEN_FRAG_SOURCE,
@@ -47,6 +50,7 @@ import {
   shouldAcceptCliffNeighbor,
   simulateBgInpaint2Pass,
   simulateJbuGuidedDepth,
+  VIDEO_TRANSITION_CONFIG,
 } from './spatial_renderer';
 import { DEFAULT_SETTINGS } from './storage';
 import {
@@ -159,6 +163,8 @@ export interface SpatializerEvaluationReport {
       fgOverMidgroundAlpha: number;
       plungeStretchAlpha: number;
       outerCliffTriangleAlpha: number;
+      moderateOverhangPreserved: boolean;
+      bgHaloGhostLeakAlpha: number;
       confettiIslandAlpha: number;
       maxSinglePixelAlphaStep: number;
       intermediateAaSamples: number;
@@ -1482,6 +1488,18 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
         ).toFixed(4),
       )
     : 1.0;
+  // Moderate-overhang facades & steep elevated spires MUST remain opaque on Layer 1, while
+  // steep-cliff Ring-2 background-plane bokeh fringes covered by Layer 0 inpainting MUST discard.
+  const moderateOverhangPreserved =
+    evalOuterCliffAlphaTs(0.0, 0.0, 0.35, 0.31, 0.35, 0.06, 0.75) >= 0.99 &&
+    evalOuterCliffAlphaTs(0.0, 0.0, 0.35, 0.05, 0.35, 0.3, 1.0) >= 0.99 &&
+    evalFgMemberAlphaTs(0.35, 0.31, 0.35, 0.08, 0.096) >= 0.99;
+  const bgHaloGhostLeakAlpha = Number(
+    Math.max(
+      evalOuterCliffAlphaTs(0.0, 0.0, 0.15, 0.15, 0.15, 0.7, 0.96),
+      evalOuterCliffAlphaTs(0.0, 0.0, 0.22, 0.15, 0.15, 0.7, 0.96),
+    ).toFixed(4),
+  );
   // Isolated 1px foreground confetti speckle surrounded by background sub-samples must vanish.
   const confettiIslandAlpha = Number(
     computeRgssSilhouetteCoverage(
@@ -1710,6 +1728,12 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   if (outerCliffTriangleAlpha > 0.01) {
     issues.push(`Outer stretched cliff tip alpha (${outerCliffTriangleAlpha}) leaked > 0.01`);
   }
+  if (!moderateOverhangPreserved) {
+    issues.push('Layer 1 discarded moderate-overhang foreground edge (d=0.35, bg=0.31)');
+  }
+  if (bgHaloGhostLeakAlpha > 0.01) {
+    issues.push(`Layer 1 Ring-2 bokeh halo ghost pixel (${bgHaloGhostLeakAlpha}) leaked > 0.01`);
+  }
   if (confettiIslandAlpha > 0.05) {
     issues.push(`Isolated 1px confetti island alpha (${confettiIslandAlpha}) survived > 0.05`);
   }
@@ -1747,6 +1771,8 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
   if (fgOverMidgroundAlpha > 0.02) score -= 25;
   if (plungeStretchAlpha > 0.02) score -= 20;
   if (outerCliffTriangleAlpha > 0.01) score -= 30;
+  if (!moderateOverhangPreserved) score -= 25;
+  if (bgHaloGhostLeakAlpha > 0.01) score -= 25;
   score -= Math.min(25, Math.max(0, confettiIslandAlpha - 0.02) * 120);
   score -= Math.min(25, Math.max(0, maxSinglePixelAlphaStep - 0.55) * 90);
   if (intermediateAaSamples < 2) score -= 25;
@@ -1769,6 +1795,8 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
       fgOverMidgroundAlpha <= 0.01 &&
       plungeStretchAlpha <= 0.01 &&
       outerCliffTriangleAlpha <= 0.01 &&
+      moderateOverhangPreserved &&
+      bgHaloGhostLeakAlpha <= 0.01 &&
       inpaintFgBleedFrac <= 0.005 &&
       nested3PlaneFgBleedFrac <= 0.005 &&
       nested3PlaneMidCliffAlpha <= 0.01
@@ -1787,6 +1815,8 @@ export function evaluateSilhouetteAntiAliasing(): EvalCategories['silhouetteAnti
       fgOverMidgroundAlpha,
       plungeStretchAlpha,
       outerCliffTriangleAlpha,
+      moderateOverhangPreserved,
+      bgHaloGhostLeakAlpha,
       confettiIslandAlpha,
       maxSinglePixelAlphaStep,
       intermediateAaSamples,
@@ -3177,9 +3207,15 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   // 6. Layer 1 vertex cliff-lift fidelity: smooth interior foreground slope vs Ring-1 background cliff
   //    plus silhouette-border rim coplanar alignment (prevents sawtooth mesh teeth on curved sleeves).
   const smoothSlopeVert = computeLayer1VertexDepth(0.7, 0.45, 0.8, 0.6);
+  const steepRimCliffVert = computeLayer1VertexDepth(0.66, 0.15, 0.86, 0.15);
   const rimAlignVert = computeLayer1VertexDepth(0.74, 0.15, 0.88, 0.15);
   const interiorSlopeFalseLiftError = Number(
-    (Math.abs(smoothSlopeVert.rawDepth - 0.7) + Math.abs(rimAlignVert.rawDepth - 0.88)).toFixed(4),
+    (
+      Math.abs(smoothSlopeVert.rawDepth - 0.7) +
+      Math.abs(steepRimCliffVert.rawDepth - 0.86) +
+      (steepRimCliffVert.isRealFg ? 1 : 0) +
+      Math.abs(rimAlignVert.rawDepth - 0.88)
+    ).toFixed(4),
   );
   const ring1BgVert = computeLayer1VertexDepth(0.25, 0.25, 0.85, 0.25);
   const ring1BgSupportLift = Number(ring1BgVert.cliffLift.toFixed(3));
@@ -3368,10 +3404,12 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   presetMatrixMinJSway = Number(presetMatrixMinJSway.toFixed(3));
   presetMatrixMaxVergenceDeg = Number(presetMatrixMaxVergenceDeg.toFixed(3));
 
-  // 10. Full 3-shader TS -> GLSL constant parity verification (SCREEN_VERT, SCREEN_FRAG, BG_INPAINT_FRAG)
+  // 10. Full TS -> GLSL constant parity verification across all geometry, inpaint, and flow shaders
   const P = SPATIAL_PROJECTION_CONSTANTS;
   const S = SILHOUETTE_FRAG_CONSTANTS;
   const BI = BG_INPAINT_CONSTANTS;
+  const OF = OPTICAL_FLOW_CONSTANTS;
+  const VT = VIDEO_TRANSITION_CONFIG;
   const shaderConstantParity =
     SPATIAL_SCREEN_VERT_SOURCE.includes(P.maxDepthContrast.toFixed(2)) &&
     SPATIAL_SCREEN_VERT_SOURCE.includes(P.curveMaxBendMeters.toFixed(2)) &&
@@ -3393,6 +3431,8 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
     SPATIAL_SCREEN_FRAG_SOURCE.includes(S.plungeMin.toFixed(2)) &&
     SPATIAL_SCREEN_FRAG_SOURCE.includes(S.flatSupportMin.toFixed(2)) &&
     SPATIAL_SCREEN_FRAG_SOURCE.includes(S.flatSupportMax.toFixed(3)) &&
+    SPATIAL_SCREEN_FRAG_SOURCE.includes(S.bgHaloCliffMin.toFixed(2)) &&
+    SPATIAL_SCREEN_FRAG_SOURCE.includes(S.bgHaloMaskMin.toFixed(2)) &&
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.pass0StepScale.toFixed(2)) &&
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.pass1StepScale.toFixed(2)) &&
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.softBgDepthFalloff.toFixed(1)) &&
@@ -3406,7 +3446,57 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorBgDiffMax.toFixed(2)) &&
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorBgDiffMin.toFixed(2)) &&
     SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorSelfOverhangMin.toFixed(2)) &&
-    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorSelfOverhangMax.toFixed(2));
+    SPATIAL_BG_INPAINT_FRAG_SOURCE.includes(BI.midDonorSelfOverhangMax.toFixed(2)) &&
+    SPATIAL_COARSE_FLOW_FRAG_SOURCE.includes(OF.sadStaticDeadzone.toFixed(3)) &&
+    SPATIAL_COARSE_FLOW_FRAG_SOURCE.includes(OF.texVarMin.toFixed(2)) &&
+    SPATIAL_JBU_GUIDED_FRAG_SOURCE.includes(OF.consensusNbrWMin.toFixed(2)) &&
+    SPATIAL_JBU_GUIDED_FRAG_SOURCE.includes(OF.consensusDisagreeLo.toFixed(2)) &&
+    SPATIAL_JBU_GUIDED_FRAG_SOURCE.includes(VT.crossfadeJumpSnapLo.toFixed(2)) &&
+    SPATIAL_JBU_GUIDED_FRAG_SOURCE.includes(VT.crossfadeFlowSnapHi.toFixed(3)) &&
+    !SPATIAL_JBU_GUIDED_FRAG_SOURCE.includes('texture(uPrevDepthTex, advUv)');
+
+  // 11. Optical-flow consensus outlier & coherence guards (prevents rogue block & cross-cut tears)
+  const testMaxFlowUv: [number, number] = [OF.maxFlowTexels / 128, OF.maxFlowTexels / 72];
+  const isolatedOutlierMag = Math.hypot(
+    ...evalOpticalFlowConsensusTs(
+      [1.0, 0.5, 0.9],
+      [
+        [0.5, 0.5, 0],
+        [0.5, 0.5, 0],
+        [0.5, 0.5, 0],
+        [0.5, 0.5, 0],
+      ],
+      testMaxFlowUv,
+    ),
+  );
+  const chaoticDisagreeMag = Math.hypot(
+    ...evalOpticalFlowConsensusTs(
+      [0.95, 0.5, 0.85],
+      [
+        [0.15, 0.5, 0.7],
+        [0.15, 0.5, 0.7],
+        [0.5, 0.5, 0],
+        [0.5, 0.5, 0],
+      ],
+      testMaxFlowUv,
+    ),
+  );
+  const coherentSubjectMag = Math.hypot(
+    ...evalOpticalFlowConsensusTs(
+      [0.9, 0.5, 0.8],
+      [
+        [0.9, 0.5, 0.75],
+        [0.9, 0.5, 0.75],
+        [0.9, 0.5, 0.75],
+        [0.5, 0.5, 0],
+      ],
+      testMaxFlowUv,
+    ),
+  );
+  const flowConsensusOk =
+    isolatedOutlierMag === 0 &&
+    chaoticDisagreeMag <= testMaxFlowUv[0] * 0.05 &&
+    coherentSubjectMag >= testMaxFlowUv[0] * 0.7;
 
   const boostedRipple = computePerceptualLocalDepthBoost(0.72 + 0.008, 0.72, 0.015);
   const localDetailNoiseAmpRatio = Number(((boostedRipple - 0.72) / 0.008).toFixed(3));
@@ -3472,6 +3562,9 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   if (!shaderConstantParity) {
     issues.push('SCREEN_VERT GLSL projection constants drifted from SPATIAL_PROJECTION_CONSTANTS');
   }
+  if (!flowConsensusOk) {
+    issues.push('Optical-flow consensus failed outlier/incoherence rejection or coherent motion');
+  }
   if (maxBorderFoldSlope > 4.2) {
     issues.push(
       `Visible border edge-feather crease slope (${maxBorderFoldSlope} m/m > 4.2 — frame-edge funnel bend)`,
@@ -3507,6 +3600,7 @@ export function evaluateGeometricDistortionFidelity(): GeometricDistortionResult
   score -= Math.min(20, Math.max(0, -presetMatrixMinJSway) * 90);
   score -= Math.min(15, Math.max(0, presetMatrixMaxVergenceDeg - 3.0) * 35);
   if (!shaderConstantParity) score -= 25;
+  if (!flowConsensusOk) score -= 20;
   score -= Math.min(18, Math.max(0, maxBorderFoldSlope - 4.2) * 3.5);
   if (interiorSlopeFalseLiftError > 0.002) {
     score -= Math.min(18, interiorSlopeFalseLiftError * 300);

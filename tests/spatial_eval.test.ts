@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { evaluateSpatializerObjective, formatEvaluationSummary } from '../src/shared/spatial_eval';
-import { computeLayer1VertexDepth, simulateBgInpaint2Pass } from '../src/shared/spatial_renderer';
+import {
+  computeLayer1VertexDepth,
+  evalOpticalFlowConsensusTs,
+  OPTICAL_FLOW_CONSTANTS,
+  simulateBgInpaint2Pass,
+} from '../src/shared/spatial_renderer';
 
 describe('Objective Spatializer Evaluation System', () => {
   it('passes all 12 quantitative quality & performance gates with overall score >= 95', () => {
@@ -94,6 +99,8 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(aa.metrics.fgOverMidgroundAlpha).toBeLessThanOrEqual(0.02);
     expect(aa.metrics.plungeStretchAlpha).toBeLessThanOrEqual(0.02);
     expect(aa.metrics.outerCliffTriangleAlpha).toBeLessThanOrEqual(0.01);
+    expect(aa.metrics.moderateOverhangPreserved).toBe(true);
+    expect(aa.metrics.bgHaloGhostLeakAlpha).toBeLessThanOrEqual(0.01);
     expect(aa.metrics.confettiIslandAlpha).toBeLessThanOrEqual(0.05);
     expect(aa.metrics.maxSinglePixelAlphaStep).toBeLessThanOrEqual(0.62);
     expect(aa.metrics.intermediateAaSamples).toBeGreaterThanOrEqual(2);
@@ -208,6 +215,12 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(smoothSlope.cliffLift).toBe(0);
     expect(smoothSlope.rawDepth).toBeCloseTo(0.7, 4);
 
+    // Steep cliff (drop = 0.20 > deepDropMin) MUST lift onto the coplanar plateau to avoid slits
+    const steepRimCliff = computeLayer1VertexDepth(0.66, 0.15, 0.86, 0.15);
+    expect(steepRimCliff.isRealFg).toBe(false);
+    expect(steepRimCliff.cliffLift).toBe(1);
+    expect(steepRimCliff.rawDepth).toBeCloseTo(0.86, 4);
+
     // Mid-depth background vertex (0.42 over 0.05 far-wall envelope) beside a 0.80 foreground coat
     const midgroundCliff = computeLayer1VertexDepth(0.42, 0.05, 0.8);
     expect(midgroundCliff.isRealFg).toBe(false);
@@ -257,5 +270,50 @@ describe('Objective Spatializer Evaluation System', () => {
     expect(bleedPx).toBe(0);
     expect(maxR).toBeLessThan(60);
     expect(minB).toBeGreaterThan(160);
+  });
+
+  it('rejects isolated single-block and chaotic optical-flow outliers while keeping coherent motion', () => {
+    const maxFlowUv: [number, number] = [
+      OPTICAL_FLOW_CONSTANTS.maxFlowTexels / 128,
+      OPTICAL_FLOW_CONSTANTS.maxFlowTexels / 72,
+    ];
+    // 1. Isolated single rogue block with zero neighbor support must output zero flow.
+    const isolated = evalOpticalFlowConsensusTs(
+      [1.0, 0.5, 0.9],
+      [
+        [0.5, 0.5, 0],
+        [0.5, 0.5, 0],
+        [0.5, 0.5, 0],
+        [0.5, 0.5, 0],
+      ],
+      maxFlowUv,
+    );
+    expect(Math.hypot(isolated[0], isolated[1])).toBe(0);
+
+    // 2. Divergent opposing vectors across neighbors must collapse toward zero.
+    const opposing = evalOpticalFlowConsensusTs(
+      [0.95, 0.5, 0.85],
+      [
+        [0.15, 0.5, 0.7],
+        [0.15, 0.5, 0.7],
+        [0.5, 0.5, 0],
+        [0.5, 0.5, 0],
+      ],
+      maxFlowUv,
+    );
+    expect(Math.hypot(opposing[0], opposing[1])).toBeLessThanOrEqual(maxFlowUv[0] * 0.05);
+
+    // 3. Coherent moving subject across neighborhood must preserve >= 70% advection strength.
+    const coherent = evalOpticalFlowConsensusTs(
+      [0.9, 0.5, 0.8],
+      [
+        [0.9, 0.5, 0.75],
+        [0.9, 0.5, 0.75],
+        [0.9, 0.5, 0.75],
+        [0.5, 0.5, 0],
+      ],
+      maxFlowUv,
+    );
+    expect(coherent[0]).toBeGreaterThanOrEqual(maxFlowUv[0] * 0.7);
   });
 });

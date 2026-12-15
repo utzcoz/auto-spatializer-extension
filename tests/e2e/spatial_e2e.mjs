@@ -287,10 +287,9 @@ function buildWebXrMockScript(supportedModes) {
       const qlen = Math.hypot(qx, qy, qz, qw) || 1;
       return { x: qx / qlen, y: qy / qlen, z: qz / qlen, w: qw / qlen };
     }
-    function makeViewMatrix(eyeOffsetX, headYaw) {
+    function makeViewMatrix(eyeOffsetX, headYaw, headPos = { x: 0, y: 1.65, z: 0 }) {
       const c = Math.cos(-headYaw), s = Math.sin(-headYaw);
-      // Camera at (eyeOffsetX, 1.65, 0) rotated by +headYaw -> inverse matrix:
-      const px = eyeOffsetX, py = 1.65, pz = 0;
+      const px = headPos.x + eyeOffsetX * c, py = headPos.y, pz = headPos.z - eyeOffsetX * s;
       const tx = -(px * c - pz * s);
       const ty = -py;
       const tz = -(px * s + pz * c);
@@ -305,6 +304,7 @@ function buildWebXrMockScript(supportedModes) {
     const state = {
       supportedModes: ${JSON.stringify(supportedModes)},
       headYaw: 0,
+      headPos: { x: 0, y: 1.65, z: 0 },
       controllerOri: { x: 0, y: 0, z: 0, w: 1 },
       sessions: [],
       framesRendered: 0,
@@ -392,23 +392,23 @@ function buildWebXrMockScript(supportedModes) {
             eye,
             projectionMatrix: proj,
             transform: {
-              position: { x: ox, y: 1.65, z: 0 },
+              position: { x: state.headPos.x + ox, y: state.headPos.y, z: state.headPos.z },
               orientation: quatFromForward(-Math.sin(state.headYaw), 0, -Math.cos(state.headYaw)),
-              inverse: { matrix: makeViewMatrix(ox, state.headYaw) },
+              inverse: { matrix: makeViewMatrix(ox, state.headYaw, state.headPos) },
             },
           });
           const frame = {
             session: this,
             getViewerPose: () => ({
               transform: {
-                position: { x: 0, y: 1.65, z: 0 },
+                position: { x: state.headPos.x, y: state.headPos.y, z: state.headPos.z },
                 orientation: quatFromForward(-Math.sin(state.headYaw), 0, -Math.cos(state.headYaw)),
               },
               views: [makeView('left', -halfIpd), makeView('right', halfIpd)],
             }),
             getPose: () => ({
               transform: {
-                position: { x: 0, y: 1.65, z: 0 },
+                position: { x: state.headPos.x, y: state.headPos.y, z: state.headPos.z },
                 orientation: state.controllerOri,
               },
             }),
@@ -440,12 +440,12 @@ function buildWebXrMockScript(supportedModes) {
     state.fireSelectAt = (tx, ty, tz) => {
       const s = state.sessions.at(-1);
       if (!s || s.ended) return false;
-      state.controllerOri = quatFromForward(tx, ty - 1.65, tz);
+      state.controllerOri = quatFromForward(tx, ty - state.headPos.y, tz);
       const frame = {
         session: s,
         getPose: () => ({
           transform: {
-            position: { x: 0, y: 1.65, z: 0 },
+            position: { x: state.headPos.x, y: state.headPos.y, z: state.headPos.z },
             orientation: state.controllerOri,
           },
         }),
@@ -460,22 +460,32 @@ function buildWebXrMockScript(supportedModes) {
     state.fireSelectStartAndRecoil = (sx, sy, sz, ex, ey, ez) => {
       const s = state.sessions.at(-1);
       if (!s || s.ended) return false;
-      const startOri = quatFromForward(sx, sy - 1.65, sz);
+      const startOri = quatFromForward(sx, sy - state.headPos.y, sz);
       state.controllerOri = startOri;
       const startEv = new Event('selectstart');
       startEv.frame = {
         session: s,
-        getPose: () => ({ transform: { position: { x: 0, y: 1.65, z: 0 }, orientation: startOri } }),
+        getPose: () => ({
+          transform: {
+            position: { x: state.headPos.x, y: state.headPos.y, z: state.headPos.z },
+            orientation: startOri,
+          },
+        }),
       };
       startEv.inputSource = s.inputSources[0];
       s.dispatchEvent(startEv);
 
-      const endOri = quatFromForward(ex, ey - 1.65, ez);
+      const endOri = quatFromForward(ex, ey - state.headPos.y, ez);
       state.controllerOri = endOri;
       const selEv = new Event('select');
       selEv.frame = {
         session: s,
-        getPose: () => ({ transform: { position: { x: 0, y: 1.65, z: 0 }, orientation: endOri } }),
+        getPose: () => ({
+          transform: {
+            position: { x: state.headPos.x, y: state.headPos.y, z: state.headPos.z },
+            orientation: endOri,
+          },
+        }),
       };
       selEv.inputSource = s.inputSources[0];
       s.dispatchEvent(selEv);
@@ -1751,6 +1761,61 @@ async function run() {
     );
     await waitXrFrames(2);
     await assertAnchorMovedTo(-0.65, 0.55, '5B-4 trackpad deliberate click after thumb rest');
+
+    // 5B-6: CENTER trigger-press (`selectstart`) that recoils onto adjacent EXIT (`0.91 * vidScale`)
+    //       MUST recenter cleanly to yaw=0.82 AND keep the WebXR session open!
+    const vidExitX = 0.91 * vidScale;
+    const vidCenterAt55 = rotXZ(vidRecenterX, vidZ, 0.55);
+    const vidExitAt55 = rotXZ(vidExitX, vidZ, 0.55);
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: s1ExtCtxId,
+        expression: `(() => {
+          const st = window.__XR_TEST_STATE__;
+          st.headYaw = 0.82;
+          st.fireSelectStartAndRecoil(
+            ${vidCenterAt55.x.toFixed(4)}, ${vidRecenterY.toFixed(4)}, ${vidCenterAt55.z.toFixed(4)},
+            ${vidExitAt55.x.toFixed(4)}, ${vidRecenterY.toFixed(4)}, ${vidExitAt55.z.toFixed(4)}
+          );
+        })()`,
+      },
+      pageSession,
+    );
+    await waitXrFrames(2);
+    assert.equal(
+      (await inspectDomState()).overlays.length,
+      1,
+      '5B-6 CENTER recoil onto EXIT must not close XR',
+    );
+    await assertAnchorMovedTo(0.55, 0.82, '5B-6 CENTER recoil onto EXIT recenters cleanly');
+
+    // 5B-7: Seated off-origin (x=0.65, z=0.45) single-frame runtime recenter yaw teleport back to 0.
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: s1ExtCtxId,
+        expression: 'window.__XR_TEST_STATE__.headPos = { x: 0.65, y: 1.65, z: 0.45 };',
+      },
+      pageSession,
+    );
+    await waitXrFrames(2);
+    await cdp.send(
+      'Runtime.evaluate',
+      { contextId: s1ExtCtxId, expression: 'window.__XR_TEST_STATE__.headYaw = 0;' },
+      pageSession,
+    );
+    await waitXrFrames(2);
+    await assertAnchorMovedTo(0.82, 0, '5B-7 seated off-origin runtime recenter');
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        contextId: s1ExtCtxId,
+        expression: 'window.__XR_TEST_STATE__.headPos = { x: 0, y: 1.65, z: 0 };',
+      },
+      pageSession,
+    );
+    await waitXrFrames(2);
 
     // 5B-5: Controller thumbstick left/right rewinds (-10s) and fast-forwards (+10s) playback.
     await cdp.send(

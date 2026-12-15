@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { computeRgbSceneStats, TEMPORAL_SCENE_CUT_CONSTANTS } from '../src/shared/depth_preprocess';
 import {
   computeAdaptiveVideoTransitionMs,
   computeContinuousTransitionStart16,
@@ -7,6 +8,7 @@ import {
   computePerceptualLocalDepthBoost,
   computeTwoLayerStretchAlpha,
   fitButtonLayout,
+  OPTICAL_FLOW_CONSTANTS,
   SpatialRenderer,
   XR_HUD_AUTO_HIDE_MS,
   XR_STICK_SEEK_CONSTANTS,
@@ -1765,7 +1767,14 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
 
     const videoPanels = buildXrControlPanels(2.8, true);
     const recenterPanel = videoPanels.find((p) => p.id === 'recenter')!;
+    const exitPanel = videoPanels.find((p) => p.id === 'exit')!;
     const playPausePanel = videoPanels.find((p) => p.id === 'video-play-pause')!;
+    const controllerSource2 = {
+      targetRayMode: 'tracked-pointer' as const,
+      targetRaySpace: { kind: 'ray2' } as unknown as XRSpace,
+      gamepad: { buttons: [{ pressed: false, value: 0 }], axes: [0, 0] },
+    } as unknown as XRInputSource;
+    (fakeSession.inputSources as unknown as XRInputSource[]).push(controllerSource2);
 
     // Compute a unit quaternion whose local -Z forward points from (0, 1.6, 0) to (lx, 1.6 + ly, lz).
     const quatLookingAt = (lx: number, ly: number, lz: number) => {
@@ -1788,28 +1797,38 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
       recenterPanel.y + recenterPanel.height * 0.48,
       recenterPanel.z,
     );
+    const rayToExit = quatLookingAt(exitPanel.x, exitPanel.y, exitPanel.z);
+    const rayToPlayPause = quatLookingAt(playPausePanel.x, playPausePanel.y, playPausePanel.z);
 
+    let lastFrameHeadPos = { x: 0, y: 1.6, z: 0 };
     const makeFrame = (
       headQuat: { x: number; y: number; z: number; w: number },
       rayQuat: { x: number; y: number; z: number; w: number } | null,
-    ) => ({
-      getViewerPose: () => ({
-        transform: { position: { x: 0, y: 1.6, z: 0 }, orientation: headQuat },
-        views: [
-          {
-            eye: 'left',
-            projectionMatrix: new Float32Array(16),
-            transform: {
-              position: { x: 0, y: 1.6, z: 0 },
-              orientation: headQuat,
-              inverse: { matrix: new Float32Array(16) },
+      headPos = { x: 0, y: 1.6, z: 0 },
+      ray2Quat: { x: number; y: number; z: number; w: number } | null = null,
+    ) => {
+      lastFrameHeadPos = headPos;
+      return {
+        getViewerPose: () => ({
+          transform: { position: headPos, orientation: headQuat },
+          views: [
+            {
+              eye: 'left',
+              projectionMatrix: new Float32Array(16),
+              transform: {
+                position: headPos,
+                orientation: headQuat,
+                inverse: { matrix: new Float32Array(16) },
+              },
             },
-          },
-        ],
-      }),
-      getPose: () =>
-        rayQuat ? { transform: { position: { x: 0, y: 1.6, z: 0 }, orientation: rayQuat } } : null,
-    });
+          ],
+        }),
+        getPose: (space?: unknown) => {
+          const q = space === controllerSource2.targetRaySpace ? ray2Quat : rayQuat;
+          return q ? { transform: { position: lastFrameHeadPos, orientation: q } } : null;
+        },
+      };
+    };
 
     // Frame 1: anchor established facing -Z.
     xrRaf!(16, makeFrame(headFwd, rayToRecenterTop));
@@ -1887,6 +1906,45 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     padBtn.pressed = true;
     padBtn.value = 1.0;
     xrRaf!(192, makeFrame(headFwd, rayOffPanel));
+    expect(poses.at(-1)!.screenWorldPos.z).toBeLessThan(-2.0);
+    padBtn.pressed = false;
+    padBtn.value = 0;
+
+    // 8. Two-controller active setup: second hand hovers play/pause while first hand presses CENTER
+    //    and recoils onto adjacent EXIT at `select` -> MUST recenter to +X and NEVER exit.
+    xrRaf!(208, makeFrame(headFwd, rayToRecenterTop, undefined, rayToPlayPause));
+    for (const fn of selectStartHandlers) {
+      fn({ inputSource: controllerSource, frame: makeFrame(headFwd, rayToRecenterTop) });
+    }
+    for (const fn of selectHandlers) {
+      fn({ inputSource: controllerSource, frame: makeFrame(headRight90, rayToExit) });
+    }
+    xrRaf!(220, makeFrame(headRight90, rayToExit));
+    expect(renderer.isInXr).toBe(true);
+    expect(videoActions).toEqual([]);
+    expect(poses.at(-1)!.screenWorldPos.x).toBeGreaterThan(2.0);
+
+    // 9. Rapid head movement while facing away (headRight90 at seatedPos) must NOT falsely
+    //    auto-recenter; then single-frame yaw teleport back to headFwd (yaw=0) recenters cleanly.
+    const seatedPos = { x: 0.65, y: 1.6, z: 0.45 };
+    xrRaf!(236, makeFrame(headRight90, null, seatedPos));
+    expect(poses.at(-1)!.screenWorldPos.x).toBeGreaterThan(2.0);
+    xrRaf!(247, makeFrame(headFwd, null, seatedPos));
+    expect(poses.at(-1)!.screenWorldPos.z).toBeLessThan(-1.5);
+
+    // 10. Slow (1500ms) small-angle (0.22 rad) origin-snap recenter triggers recenter cleanly.
+    const yaw22 = { x: 0, y: Math.sin(0.11), z: 0, w: Math.cos(0.11) };
+    xrRaf!(260, makeFrame(yaw22, null, { x: 0.25, y: 1.6, z: 0.15 }));
+    xrRaf!(1760, makeFrame(headFwd, null, { x: 0, y: 1.6, z: 0 }));
+    expect(poses.at(-1)!.screenWorldPos.z).toBeLessThan(-2.0);
+
+    // 11. Post-blur where pose already snapped to origin while xrAnchor was rotated triggers recenter.
+    xrRaf!(1776, makeFrame(headRight90, null));
+    fakeSession.visibilityState = 'visible-blurred';
+    for (const fn of visHandlers) fn({});
+    fakeSession.visibilityState = 'visible';
+    for (const fn of visHandlers) fn({});
+    xrRaf!(1792, makeFrame(headFwd, null));
     expect(poses.at(-1)!.screenWorldPos.z).toBeLessThan(-2.0);
 
     renderer.dispose();
@@ -2025,7 +2083,8 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     expect(hi480.metrics.inpaint).toBe(2);
     expect(hi480.metrics.screen).toBe(6);
 
-    // Sustained over-budget 18ms XR frames step activeTier down to 'low', saving EASU/inpaint/screen draws.
+    // Sustained over-budget 18ms XR frames step activeTier down to 'low', shedding EASU & viewport
+    // scale while preserving anti-tear structural passes (2-pass inpaint, 2-pass Layer 1, R16F JBU).
     let ts = 38;
     for (let i = 0; i < 32; i++) {
       ts += 18;
@@ -2034,16 +2093,18 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
     const throttled = hi480.renderer.getActiveRenderState();
     expect(throttled.activeTier).toBe('low');
     expect(throttled.activeSrPasses).toBe(1);
-    expect(throttled.activeLayer1Passes).toBe(1);
-    expect(throttled.activeInpaintPasses).toBe(1);
-    expect(throttled.activeXrViewportScale).toBeLessThan(1.0);
+    expect(throttled.activeLayer1Passes).toBe(2);
+    expect(throttled.activeInpaintPasses).toBe(2);
+    expect(throttled.activeJbuFastMode).toBe(false);
+    expect(throttled.preferDepth8).toBe(false);
+    expect(throttled.activeXrViewportScale).toBeLessThanOrEqual(0.75);
     hi480.renderer.updateColorTexture({ width: 854, height: 480 } as unknown as HTMLCanvasElement, 854, 480);
     hi480.gl.drawCalls = [];
     ts += 18;
     hi480.xrRaf(ts, hi480.frame);
     expect(hi480.gl.drawCalls.filter((c) => c.program === 'easu').length).toBe(0);
-    expect(hi480.gl.drawCalls.filter((c) => c.program === 'inpaint').length).toBe(1);
-    expect(hi480.gl.drawCalls.filter((c) => c.program === 'screen').length).toBe(4);
+    expect(hi480.gl.drawCalls.filter((c) => c.program === 'inpaint').length).toBe(2);
+    expect(hi480.gl.drawCalls.filter((c) => c.program === 'screen').length).toBe(6);
 
     // Sustained under-budget 8.5ms XR frames recover cleanly back to 'high'.
     for (let i = 0; i < 120; i++) {
@@ -2543,26 +2604,224 @@ describe('SpatialRenderer stereo WebXR rendering', () => {
       return { steady: state, overloaded: state };
     };
 
+    // Assert severe 18ms overload cuts fill rate while preserving anti-tear structural passes.
+    const assertOverloadPreservesAntiTear = (ov: ReturnType<SpatialRenderer['getActiveRenderState']>) => {
+      expect(ov.activeTier).toBe('low');
+      expect(ov.activeXrViewportScale).toBeLessThanOrEqual(0.75);
+      expect(ov.activeSrPasses).toBe(1);
+      expect(ov.activeLayer1Passes).toBe(2);
+      expect(ov.activeInpaintPasses).toBe(2);
+      expect(ov.activeJbuFastMode).toBe(false);
+      expect(ov.preferDepth8).toBe(false);
+      expect(ov.activeEnableOpticalFlow).toBe(false);
+    };
+
     // 1. Explicit 72Hz session.frameRate stays in high tier cleanly across 40 frames.
     const hz72Explicit = await runCadence(13.89, 72);
     expect(hz72Explicit.steady.activeTier).toBe('high');
     expect(hz72Explicit.steady.activeLayer1Passes).toBe(2);
     expect(hz72Explicit.steady.activeXrViewportScale).toBe(1.0);
     expect(hz72Explicit.steady.activeJbuFastMode).toBe(false);
-    expect(hz72Explicit.overloaded.activeTier).toBe('low');
+    assertOverloadPreservesAntiTear(hz72Explicit.overloaded);
 
     // 2. Implicit 72Hz (13.89ms VSync without session.frameRate) stays high, downgrades at 18ms.
     const hz72Implicit = await runCadence(13.89);
     expect(hz72Implicit.steady.activeTier).toBe('high');
     expect(hz72Implicit.steady.activeLayer1Passes).toBe(2);
     expect(hz72Implicit.steady.activeXrViewportScale).toBe(1.0);
-    expect(hz72Implicit.overloaded.activeTier).toBe('low');
+    assertOverloadPreservesAntiTear(hz72Implicit.overloaded);
 
     // 3. Implicit 80Hz (12.5ms VSync without session.frameRate) stays high, downgrades at 18ms.
     const hz80Implicit = await runCadence(12.5);
     expect(hz80Implicit.steady.activeTier).toBe('high');
     expect(hz80Implicit.steady.activeLayer1Passes).toBe(2);
     expect(hz80Implicit.steady.activeXrViewportScale).toBe(1.0);
-    expect(hz80Implicit.overloaded.activeTier).toBe('low');
+    assertOverloadPreservesAntiTear(hz80Implicit.overloaded);
+
+    // 4. High-refresh 120Hz & 144Hz headsets at 90fps (11.1ms) use 90Hz floor and keep 'high' tier.
+    const hz120At90fps = await runCadence(11.1, 120);
+    expect(hz120At90fps.steady.activeTier).toBe('high');
+    expect(hz120At90fps.steady.activeLayer1Passes).toBe(2);
+    expect(hz120At90fps.steady.activeXrViewportScale).toBe(1.0);
+    expect(hz120At90fps.steady.activeEnableOpticalFlow).toBe(true);
+
+    const hz144At90fps = await runCadence(11.1, 144);
+    expect(hz144At90fps.steady.activeTier).toBe('high');
+    expect(hz144At90fps.steady.activeLayer1Passes).toBe(2);
+    expect(hz144At90fps.steady.activeXrViewportScale).toBe(1.0);
+
+    // 5. High-tier mild thermal throttle (12.2ms) drops to 'balanced' without disabling anti-tear stages.
+    const mildThermal = await runCadence(12.2, 120);
+    expect(mildThermal.steady.activeTier).toBe('balanced');
+    expect(mildThermal.steady.activeSrPasses).toBe(1);
+    expect(mildThermal.steady.activeXrViewportScale).toBe(0.85);
+    expect(mildThermal.steady.activeLayer1Passes).toBe(2);
+    expect(mildThermal.steady.activeJbuFastMode).toBe(false);
+    expect(mildThermal.steady.activeInpaintPasses).toBe(2);
+    expect(mildThermal.steady.activeEnableOpticalFlow).toBe(true);
+
+    // 6. 144Hz headset running at steady 72Hz half-rate (13.89ms) locks cadence & stays 'high',
+    //    while genuine 18ms overload still drops to 'low' while keeping anti-tear passes intact.
+    const hz144At72HalfRate = await runCadence(13.89, 144);
+    expect(hz144At72HalfRate.steady.activeTier).toBe('high');
+    expect(hz144At72HalfRate.steady.activeLayer1Passes).toBe(2);
+    expect(hz144At72HalfRate.steady.activeXrViewportScale).toBe(1.0);
+    assertOverloadPreservesAntiTear(hz144At72HalfRate.overloaded);
+  });
+
+  it('expires flow, syncs thermal inpaint, and flags pre-dispatch cuts', async () => {
+    const gl = new MockWebGL2();
+    const canvas = {
+      clientWidth: 1280,
+      clientHeight: 720,
+      width: 1280,
+      height: 720,
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+    let xrRaf: ((t: number, f: unknown) => void) | null = null;
+    const session = {
+      visibilityState: 'visible',
+      frameRate: 90,
+      renderState: { baseLayer: null as unknown },
+      inputSources: [],
+      updateRenderState: (s: { baseLayer?: unknown }) => {
+        if (s.baseLayer) session.renderState.baseLayer = s.baseLayer;
+      },
+      requestReferenceSpace: async () => ({ addEventListener: () => {} }),
+      requestAnimationFrame: (cb: (t: number, f: unknown) => void) => {
+        xrRaf = cb;
+        return 1;
+      },
+      addEventListener: () => {},
+      end: async () => {},
+    };
+    class FakeLayer {
+      public readonly framebuffer = {};
+      static getNativeFramebufferScaleFactor(): number {
+        return 1.0;
+      }
+      getViewport() {
+        return { x: 0, y: 0, width: 1024, height: 1024 };
+      }
+    }
+    setGlobal('XRWebGLLayer', FakeLayer);
+    setGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/145.0.0.0',
+      hardwareConcurrency: 8,
+      xr: { isSessionSupported: async () => true, requestSession: async () => session },
+    });
+    const eyeProj = new Float32Array([1.2, 0, 0, 0, 0, 1.2, 0, 0, 0, 0, -1, -1, 0, 0, -0.1, 0]);
+    const eyeMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const frame = {
+      getViewerPose: () => ({
+        transform: { position: { x: 0, y: 1.6, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
+        views: [
+          {
+            eye: 'left',
+            projectionMatrix: eyeProj,
+            transform: { position: { x: -0.032, y: 1.6, z: 0 }, inverse: { matrix: eyeMat } },
+          },
+          {
+            eye: 'right',
+            projectionMatrix: eyeProj,
+            transform: { position: { x: 0.032, y: 1.6, z: 0 }, inverse: { matrix: eyeMat } },
+          },
+        ],
+      }),
+    };
+
+    let fakeNowMs = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNowMs);
+    const renderer = new SpatialRenderer({
+      canvas,
+      previewMode: 'parallax',
+      depthScale: 0.36,
+      curvature: 0,
+      convergence: 0.445,
+      superResolution: 'gpu',
+    });
+    await renderer.enterXr('immersive-vr');
+    renderer.updateColorTexture({ width: 640, height: 360 } as unknown as TexImageSource, 640, 360);
+    renderer.captureDepthRefSnapshot();
+    const depth = new Uint8Array(64).fill(140);
+    renderer.updateDepthMap(depth, 8, 8, 0, { commitRefSnapshot: true });
+
+    // 1. Fresh optical flow reference enables uHasFlow = 1.0 on initial frame.
+    let xrTs = 16;
+    xrRaf!(xrTs, frame);
+    expect(gl.floatsByProgram.get('jbu')?.uHasFlow).toBe(1.0);
+
+    // 2. Advancing past maxFlowRefAgeMs forces JBU refresh & resets uHasFlow = 0.0 automatically.
+    const jbuCallsBeforeExpiry = gl.drawCalls.filter((c) => c.program === 'jbu').length;
+    fakeNowMs += OPTICAL_FLOW_CONSTANTS.maxFlowRefAgeMs + 25;
+    xrTs += 11.1;
+    xrRaf!(xrTs, frame);
+    expect(gl.drawCalls.filter((c) => c.program === 'jbu').length).toBe(jbuCallsBeforeExpiry + 1);
+    expect(gl.floatsByProgram.get('jbu')?.uHasFlow).toBe(0.0);
+
+    // 3. Explicit invalidateFlowRef() disables active uHasFlow immediately.
+    renderer.captureDepthRefSnapshot();
+    renderer.updateDepthMap(depth, 8, 8, 0, { commitRefSnapshot: true });
+    xrTs += 11.1;
+    xrRaf!(xrTs, frame);
+    expect(gl.floatsByProgram.get('jbu')?.uHasFlow).toBe(1.0);
+    renderer.invalidateFlowRef();
+    xrTs += 11.1;
+    xrRaf!(xrTs, frame);
+    expect(gl.floatsByProgram.get('jbu')?.uHasFlow).toBe(0.0);
+
+    // 4. mildHighThermal (activeTier === 'balanced', activeInpaintPasses === 2) syncs Layer 0
+    //    2-pass BG_INPAINT on every tiny crossfade step (< 0.14) without freezing behind Layer 1.
+    for (let i = 0; i < 20; i++) {
+      xrTs += 12.2;
+      xrRaf!(xrTs, frame);
+    }
+    expect(renderer.getActiveRenderState().activeTier).toBe('balanced');
+    expect(renderer.getActiveRenderState().activeInpaintPasses).toBe(2);
+    renderer.updateDepthMap(new Uint8Array(64).fill(156), 8, 8, 70);
+    const inpaintBefore = gl.drawCalls.filter((c) => c.program === 'inpaint').length;
+    fakeNowMs += 20;
+    xrTs += 12.2;
+    xrRaf!(xrTs, frame);
+    const inpaintAfterStep1 = gl.drawCalls.filter((c) => c.program === 'inpaint').length;
+    expect(inpaintAfterStep1 - inpaintBefore).toBe(2);
+    fakeNowMs += 15;
+    xrTs += 12.2;
+    xrRaf!(xrTs, frame);
+    const inpaintAfterStep2 = gl.drawCalls.filter((c) => c.program === 'inpaint').length;
+    expect(inpaintAfterStep2 - inpaintAfterStep1).toBe(2);
+
+    // 5. Pre-dispatch RGB hard scene cut detection triggers on Scene A -> B, not mild pan.
+    const pxCount = 64 * 36;
+    const sceneA = new Uint8Array(pxCount * 3);
+    const scenePan = new Uint8Array(pxCount * 3);
+    const sceneB = new Uint8Array(pxCount * 3);
+    for (let i = 0; i < pxCount; i++) {
+      sceneA[i * 3] = 20;
+      sceneA[i * 3 + 1] = 35;
+      sceneA[i * 3 + 2] = 60;
+      scenePan[i * 3] = 38;
+      scenePan[i * 3 + 1] = 48;
+      scenePan[i * 3 + 2] = 74;
+      sceneB[i * 3] = 220;
+      sceneB[i * 3 + 1] = 200;
+      sceneB[i * 3 + 2] = 185;
+    }
+    const panStats = computeRgbSceneStats(scenePan, sceneA);
+    expect(
+      panStats.meanDiff >= TEMPORAL_SCENE_CUT_CONSTANTS.hardCutVisualDiffMin &&
+        panStats.changedFrac >= TEMPORAL_SCENE_CUT_CONSTANTS.hardCutChangedFracMin,
+    ).toBe(false);
+    const cutStats = computeRgbSceneStats(sceneB, sceneA);
+    expect(
+      cutStats.meanDiff >= TEMPORAL_SCENE_CUT_CONSTANTS.hardCutVisualDiffMin &&
+        cutStats.changedFrac >= TEMPORAL_SCENE_CUT_CONSTANTS.hardCutChangedFracMin,
+    ).toBe(true);
+
+    nowSpy.mockRestore();
+    renderer.dispose();
   });
 });
